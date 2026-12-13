@@ -89,6 +89,11 @@ ORACLES = {
 # Name-pattern classification of the host binaries.  First match wins for the area;
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
+    (r"^rn_vm_region_cache|^rn_host_import_share", "memory"),
+    (r"^rn_sync_order|^rn_gfx_prio", "sync"),
+    (r"^scanout_rows|^rn_surface_rows", "display"),
+    (r"^rn_surface_writers", "resource-lifetime"),
+    (r"^rn_video_shared_surface", "video"),
     (r"^rn_uapi_contract_test$|^refresh_patch$|^rn_build_inputs|^rn_ffmpeg_manifest", "abi"),
     (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator|^rn_image_cache", "memory"),
     (r"^navi33_smu|^navi33_gfxoff|^navi33_pm_suspend", "services"),
@@ -134,6 +139,9 @@ def extract_host_cases():
             in_test = True
             continue
         if in_test:
+            # Make conditionals are not recipe lines, but they do not end a target.
+            if line.startswith(("#", "ifeq ", "ifneq ", "ifdef ", "ifndef ", "else", "endif")):
+                continue
             if line and not line[0] in " \t@":
                 break
             recipe.append(line)
@@ -203,13 +211,17 @@ def host_cases():
     cases = []
     for b in binaries:
         src = source_for(b)
+        # Foundation-only tests are built conditionally on Darwin. Keep the
+        # portable host lane runnable on Linux and the catalogue deterministic.
+        objc = src and src.endswith(".m")
+        stem = b[:-5] if b.endswith("_test") else b
         cases.append({
-            "id": "host." + b[:-5] if b.endswith("_test") else "host." + b,
+            "id": ("metalhost." + stem.replace("_", "-")) if objc else "host." + stem,
             "area": area_for(b),
             "kinds": kinds_for(b, src),
             "oracle": oracle_for(b),
-            "lane": "host",
-            "run": {"binary": "build/" + b},
+            "lane": "metal-host" if objc else "host",
+            "run": {"shell": f"make build/{b} && ./build/{b}"} if objc else {"binary": "build/" + b},
             "timeout_seconds": 60,
             "expected": "pass",
             "classification_basis": "name-pattern and source scan" if b not in OVERRIDES else "curated override",
@@ -305,7 +317,8 @@ def software_vulkan_cases():
         return cases
     area_map = [
         (r"^metal-(?:archive|native-dynamic|icb|io)$", "metal-api"),
-        (r"visibility|heap-requirements", "memory"), (r"hazard-graph|texture-dependency", "sync"), (r"surface-cache-owner|shared-publish-failure", "resource-lifetime"),
+        (r"visibility|heap-requirements", "memory"), (r"hazard-graph|buffer-blits|texture-dependency", "sync"),
+        (r"surface-cache-owner|shared-publish-failure|atlas-updates|surface-writeback", "resource-lifetime"),
         (r"inline-execute", "air"), (r"^fetch", "rendering"),
         (r"air-fetch", "air"), (r"metal-fetch", "air"), (r"metal-msaa", "air"),
         (r"compute-grid|linked-compute", "air"), (r"depth-compare", "air"), (r"kernel-facts", "air"),
@@ -328,6 +341,10 @@ def software_vulkan_cases():
         kinds = ["positive"]
         if name == "hazard-graph":
             kinds.extend(("randomized", "concurrency"))
+        if name in ("atlas-updates", "surface-writeback"):
+            kinds.append("boundary")
+        if name == "buffer-blits":
+            kinds.extend(("boundary", "negative"))
         if name in ("texture-dependency", "metal-io", "metal-icb"):
             kinds.extend(("negative", "concurrency"))
         if name == "shared-publish-failure" or "unavailable" in name or "unreported" in line:

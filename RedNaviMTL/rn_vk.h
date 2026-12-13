@@ -127,12 +127,16 @@ const char *rn_vk_last_error(const rn_vk *vk);
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
+// Initialize the logical range from data (NULL for zeros) and clear any
+// unused size-class tail before returning the mapping.
+rn_vk_buffer *rn_vk_buffer_create_initialized(rn_vk *vk, size_t bytes, const void *data);
 int rn_vk_supports_buffer_address(const rn_vk *vk);
 rn_vk_buffer *rn_vk_buffer_create_addressable(rn_vk *vk, size_t bytes, int private_storage);
 uint64_t rn_vk_buffer_address(const rn_vk_buffer *buffer);
 // Device-local storage buffer (MTLStorageModePrivate); rn_vk_buffer_contents returns NULL.
 rn_vk_buffer *rn_vk_buffer_create_private(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_private(const rn_vk_buffer *b);
+int rn_vk_buffer_is_external_host(const rn_vk_buffer *b);
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
 // The length the caller asked for (not the rounded size class of a pooled host buffer behind it); every range check uses it.
 size_t rn_vk_buffer_length(const rn_vk_buffer *b);
@@ -238,6 +242,7 @@ int rn_vk_supports_subgroup_ext(const rn_vk *vk);
 int rn_vk_supports_rw_texture_tier2(const rn_vk *vk);
 int rn_vk_supports_timeline_semaphore(const rn_vk *vk);
 int rn_vk_supports_queue_submit2(const rn_vk *vk);
+int rn_vk_supports_host_buffer_import(const rn_vk *vk);
 int rn_vk_supports_host_image_copy(const rn_vk *vk);
 int rn_vk_supports_attachment_shading_rate(const rn_vk *vk);
 int rn_vk_supports_gpl(const rn_vk *vk);
@@ -355,6 +360,9 @@ void rn_vk_image_bind_surface_owner(rn_vk_image *img, const void *owner, size_t 
                                     const void *(*retain)(const void *), void (*release)(const void *));
 int rn_vk_image_mirror_valid(const rn_vk_image *img);
 void rn_vk_image_set_mirror_valid(rn_vk_image *img, int valid);
+// An external edit still needs importing after a partial CPU publication.
+int rn_vk_image_surface_merge_pending(const rn_vk_image *img);
+void rn_vk_image_set_surface_merge_pending(rn_vk_image *img, int pending);
 // Tracks the IOSurface seed when the GPU image holds authoritative rendered pixels (after skipping CPU writeback on direct scanout).
 void rn_vk_image_set_gpu_seed(rn_vk_image *img, uint32_t seed);
 void rn_vk_image_clear_gpu_seed(rn_vk_image *img);
@@ -411,6 +419,7 @@ int rn_vk_image_is_host(rn_vk_image *img);                          // 1: made b
 size_t rn_vk_image_row_bytes(rn_vk_image *img);                     // width * texel bytes, except for a zero-copy image over an IOSurface: the surface's row pitch
 void rn_vk_image_host_wrote(rn_vk_image *img);
 void rn_vk_surface_host_wrote_rows(rn_vk_image *img, uint32_t first, uint32_t end);
+void rn_vk_surface_host_wrote_rect(rn_vk_image *img, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 // The image's content is also copied to a scanout IOSurface after the frame (WindowServer's intermediate
 // surface): evidence for moving that writeback off the critical path. Set on the root, cleared on recycle.
 void rn_vk_image_set_scanout_source(rn_vk_image *img);
@@ -759,6 +768,16 @@ int rn_vk_render_batch_copy_image(rn_vk_render_batch *batch, rn_vk_image *src, r
 // Records GPU-side blit commands directly into an active batch (works for both shared and device-local private resources).
 // Return: 1 recorded, 0 fallback needed (unrepresentable layout/overlap), -1 invalid arguments or error.
 int rn_vk_render_batch_copy_buffer(rn_vk_render_batch *batch, rn_vk_buffer *src, uint64_t src_off, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size);
+// A run of disjoint writes between independent buffers. Zero leaves the
+// batch untouched so the caller can record each operation normally.
+enum { RN_VK_BUFFER_COPY_REGIONS = 64 };
+typedef struct { uint64_t src_off, dst_off, size; } rn_vk_buffer_copy_region;
+int rn_vk_render_batch_try_copy_regions(rn_vk_render_batch *batch, rn_vk_buffer *src, rn_vk_buffer *dst,
+                                        const rn_vk_buffer_copy_region *regions, unsigned count);
+// Same as rn_vk_render_batch_try_copy_regions, but permits externalHost buffers
+// once the caller has verified src and dst do not alias physical pages.
+int rn_vk_render_batch_try_copy_regions_non_alias(rn_vk_render_batch *batch, rn_vk_buffer *src, rn_vk_buffer *dst,
+                                                  const rn_vk_buffer_copy_region *regions, unsigned count);
 int rn_vk_render_batch_fill_buffer(rn_vk_render_batch *batch, rn_vk_buffer *dst, uint64_t dst_off, uint64_t size, uint8_t value, rn_vk_buffer **out_scratch);
 // Blit aspect selector for buffer<->image copies on depth/stencil textures (0: default aspect, 1: depth only, 2: stencil only).
 enum { RN_VK_BLIT_ASPECT_DEFAULT = 0, RN_VK_BLIT_ASPECT_DEPTH = 1, RN_VK_BLIT_ASPECT_STENCIL = 2 };
@@ -829,6 +848,11 @@ void rn_vk_render_batch_skip_readback(rn_vk_render_batch *batch, rn_vk_image *im
 // Suppresses staging readbacks for an intermediate split batch; marks written images hostStale on execution.
 void rn_vk_render_batch_defer_readbacks(rn_vk_render_batch *batch);
 rn_vk_render_batch *rn_vk_render_batch_begin(rn_vk *vk);
+// Keep one managed upload snapshot through retirement. On failure to execute,
+// restore dirty ranges before the next recording; release outside driver locks.
+// A rejected registration leaves ownership with the caller.
+int rn_vk_render_batch_track_managed(rn_vk_render_batch *batch, void *snapshot,
+                                     void (*restore)(void *), void (*release)(void *));
 // Records one pass, or only its clears when there are no draws.
 // 0: success, 4: invalid buffer offset, 5: incompatible pipeline, 6: missing resource.
 int rn_vk_render_pass(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned ntargets, const rn_vk_draw *draws, unsigned ndraws);

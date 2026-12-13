@@ -119,13 +119,15 @@ static void rn_mtl_default_sample_positions(MTLSamplePosition *positions, NSUInt
     }
     const int map = (mode == MTLSparseTextureMappingModeMap) ? 1 : 0;
     if (indirectBuf && indirectBuf->b) {
-        if (indirectOff + 4u > indirectBuf->len)
+        if (rn_buf_user_gone(indirectBuf) || indirectBuf->aliasable)
+            return @"Indirect sparse mapping buffer is no longer accessible";
+        if (indirectOff > indirectBuf->len || indirectBuf->len - indirectOff < 4u)
             return @"Indirect sparse mapping buffer offset out of bounds";
-        const uint8_t *raw = (const uint8_t *)rn_vk_buffer_contents(indirectBuf->b);
+        const uint8_t *raw = indirectBuf->userZeroCopy ? NULL : rn_vk_buffer_contents(indirectBuf->b);
         rn_vk_buffer *staging = NULL;
         size_t availBytes = indirectBuf->len - indirectOff;
         if (!raw) {
-            // Private indirect sparse buffer: copy to host-visible staging buffer first.
+            // Private or imported storage: do not dereference caller pages.
             const size_t capBytes = availBytes > (64u << 10) ? (64u << 10) : availBytes;
             staging = rn_vk_buffer_create(vk, capBytes);
             if (!staging || !rn_vk_buffer_copy(vk, indirectBuf->b, indirectOff, staging, 0, capBytes)) {
@@ -421,8 +423,14 @@ static uint32_t rn_vrs_rate_from_quality(float q) {
     uint8_t *dst = (uint8_t *)b.contents;
     MTLSizeAndAlign sa = [self parameterBufferSizeAndAlign];
     if (!dst || offset > b->len || sa.size > b->len - offset) return;
+    // Publish the header and all layers in one validated transfer. A
+    // read-only tail must not leave the caller with a new layer count.
+    uint8_t local[16 + 2 * 32];
+    uint8_t *data = dst + offset;
+    if (b->userPtr) data = sa.size <= sizeof(local) ? local : malloc(sa.size);
+    if (!data) return;
     uint32_t hdr[4] = {(uint32_t)screenSize_.width, (uint32_t)screenSize_.height, (uint32_t)layerCount_, (uint32_t)granularity_.width};
-    memcpy(dst + offset, hdr, 16);
+    memcpy(data, hdr, sizeof(hdr));
     for (NSUInteger i = 0; i < layerCount_; i++) {
         const RNVrsLayer *L = &layers_[i];
         float vals[8] = {
@@ -431,7 +439,11 @@ static uint32_t rn_vrs_rate_from_quality(float q) {
             L->avgV > 0.0f ? (1.0f / L->avgV) : 1.0f,
             (float)granularity_.width, (float)granularity_.height,
         };
-        memcpy(dst + offset + 16 + i * 32, vals, 32);
+        memcpy(data + 16 + i * 32, vals, sizeof(vals));
+    }
+    if (data != dst + offset) {
+        rn_store_buffer_bytes(b, dst + offset, data, sa.size);
+        if (data != local) free(data);
     }
 }
 - (MTLSize)physicalSizeForLayer:(NSUInteger)layerIndex {

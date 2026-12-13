@@ -1,4 +1,8 @@
-# Metal submission and IOSurface updates
+# Metal submission, caches and IOSurface updates
+
+The first measurements cover residency and CPU publication. For the follow-up
+on PSO eviction, sparse Vulkan uploads, buffer hazards and the concurrent
+compositor, see [Cache and transfer follow-up](#cache-and-transfer-follow-up).
 
 ## What changed
 
@@ -11,7 +15,7 @@
 - `replaceRegion` on an IOSurface used to compare or export the entire plane
   after writing even one small rectangle. A root with a synchronized CPU
   mirror now publishes just that rectangle, preserving both row pitches, and
-  marks the affected rows for upload. An unverified mirror, a view, or GPU-only
+  records damage for upload. An unverified mirror, a view, or GPU-only
   contents still use the full publication path. A seed change beyond the
   writer's own increment invalidates the mirror. The regular import, seed audit
   and synchronization paths are unchanged.
@@ -84,3 +88,214 @@ For render-heavy workloads, also measure GPU time, fence waits, readback, and
 presentation separately. An existing [RX 7600 trace](../logs/2026-11-20-120fps/rx7600-120fps.log)
 shows substantial rendering and readback time on a different build. Retaining
 resources more cheaply cannot eliminate those costs.
+
+## Cache and transfer follow-up
+
+2026-12-12, macOS 26.7.3 (25G342), x86_64, Apple clang 21.0.0. **CPU and
+SwiftShader only**, not RX 7600 frame times. ICD: SwiftShader Device (Subzero),
+SHA-256 `6ff13b3f613e7ba9cb60d853c7a46144fe4c17c0ab8893a28daec5f11aff468f`.
+The same `-O3` lifecycle benchmark source was built twice. A used a Clang VFS
+overlay of `RedNaviMTL/{compute.m,rn_vk.c,rn_vk.h}` from `6c97f1f`; B used
+the working tree. Order A1, B1, B2, A2; cells are means of the two run p50s.
+Tracing was off. Both sides explicitly disabled the five features listed below.
+
+| Operation | Unit | A | B |
+| --- | --- | ---: | ---: |
+| Render PSO, 1,024 entries, insert with eviction | us | 60984.59 | 34.82 |
+| Compute PSO, 512 entries, insert with eviction | us | 9550.77 | 18.88 |
+| Render, 1,024 entries, build key + hit | us | 54.86 | 3.06 |
+| Compute, 512 entries, build key + hit | us | 18.89 | 1.17 |
+| Disjoint ranges, 1,024 per frame, one buffer, first / repeat | us | 1534.84 / 1539.25 | 21.40 / 3.16 |
+| Same ranges across 1,024 buffers, first / repeat | us | 1916.99 / 1918.44 | 223.76 / 192.02 |
+| Atlas through blit completion, 1 tile | ms | 3.292 | 3.157 |
+| Atlas through blit completion, 128 tiles | ms | 8.474 | 4.941 |
+
+- PSO: varying only a late function constant gave one Foundation hash per
+  cache in A, versus 1,023 render and 512 compute hashes in B. In-process keys
+  prepend a digest but retain all original bytes for equality. LRU visits
+  key/value pairs without re-probing the dictionary. Archive keys skip the
+  prefix; both sample archive digests matched and add/reopen, strict misses,
+  GPU readback and corruption tests passed. The benchmark retains synthetic
+  PSOs, excluding compilation and destruction (4 warmups, 31 samples, 128
+  lookups or one eviction per sample). With one entry, key + hit actually
+  rose from 2.80 to 2.96 us for render and 1.03 to 1.15 us for compute.
+- Hazards: only index intersecting buffers when **both** frames have at least
+  128 accesses. Sort by buffer, read/write and start; merge like spans and
+  intersect only pairs involving a write. The first check includes indexing.
+  Unknown ranges remain whole-buffer; empty ranges or allocation failure use
+  the original scan. These timings are for disjoint ranges, not early hits.
+- Atlas: the same padded plane, external byte write, tiles and full-output
+  checks as above. Separate traces showed median `upload_encode/surface`
+  payload falling from 256 to 9 KiB for one tile and 16 MiB to 255 KiB for
+  128 tiles (full uploads: 17/21 to 0/21). This is not measured bus traffic.
+  The latter completion p95 was 9.030/9.006 ms in A and 5.475/5.406 ms in B;
+  the CPU update alone did not improve. The packed mirror includes external
+  dirty rows. Disjoint rectangles are capped at 256; use the row envelope
+  above half its byte cost and a full upload on overflow or unsafe layouts.
+  Aborting or rejecting a batch restores the pending regions; intervening
+  writes force conservative coverage.
+
+### Isolated switch measurements
+
+`tools/rn_metal_perf_ab.py` strips inherited `RN_` variables, sets
+`RN_VK_IGNORE_PERF_MARKERS=1` in its children and disables one feature at a
+time via `RN_VK_DISABLE_*`. It never edits the shared marker files. `defaults`
+allows all five paths and `all_off` disables all five. The SwiftShader probe
+uses an 8 MiB image cache limit, separate small/oversize images, a 1 MiB
+buffer and a checked render pass. One traced run recorded 104 hits per enabled
+path (including warmup) and zero on each disabled path. The compositor alone
+does not exercise every cache.
+
+| Variant | Shared marker | Traced path | Probe p50, defaults to disabled (us) |
+| --- | --- | --- | ---: |
+| `no_image_cache` | `rednavi-noimgcache` | `cache/image_hit` | 2.11 to 5.16 |
+| `no_big_buf_cache` | `rednavi-nobigcache` | `cache/big_buffer_hit` | 61.04 to 70.69 |
+| `no_img_mem_pool` | `rednavi-nomempool` | `cache/img_mem_pool_hit` | 6.07 to 1354.17 |
+| `no_render_area` | `rednavi-norenderarea` | `render_area/partial` | 151.59 to 148.20 |
+| `no_clear_scratch` | `rednavi-noclrscratch` | `cache/clear_scratch_hit` | 151.59 to 138.15 |
+
+Probe times are medians of six untraced run p50s (101 samples after four
+warmups). Both last rows measure the entire pass, not just the named code.
+The separate 180-cycle pressure control created 180 new images and reused none
+in both untraced default runs. Do not infer global or hardware settings from
+the probe.
+
+### Concurrent 1080p compositor
+
+The scene always has four base sublayers. Cross 0 or 16 extra assets with
+solo or concurrent `active` pressure. The renderer warms up 12 frames and
+the pressure process warms up 36 cycles before a socket handshake. Paired
+pressure always uses `defaults`; only the renderer varies. Each child must
+report the expected ICD identity, device, effective switches, PID and trace
+state. All pressure checks must pass and its measured interval must enclose
+**every** frame. A failed run is not a shorter concurrent sample.
+
+Two untraced rounds over all seven variants (reversed order on round two)
+gave 1,792 frames, 896 under full pressure, max 29.105 ms, none over 40 ms.
+Final PNG hashes matched within each scene and frame count. A separate traced
+`defaults` run used 240 frames per case and 1,200 pressure cycles per pair:
+
+| Extra assets | Pressure | p50 ms | p95 ms | p99 ms | Max ms | Over 60 fps budget | Over 40 / 60 / 100 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | off | 16.843 | 18.444 | 21.018 | 21.085 | 144 | 0 / 0 / 0 |
+| 0 | active | 19.257 | 21.139 | 23.902 | 25.261 | 240 | 0 / 0 / 0 |
+| 16 | off | 19.653 | 21.206 | 22.527 | 23.772 | 240 | 0 / 0 / 0 |
+| 16 | active | 22.134 | 24.451 | 26.123 | 26.380 | 240 | 0 / 0 / 0 |
+
+An earlier trace before full-batch sample reporting caught a 132.637 ms
+16-asset concurrent frame: 131.896 ms draining, including 129.819 ms in
+`fence_wait/render`. Pressure passed 1,200/1,200 checks. An overlapping
+PSO build was on **another thread**. There were also five solo frames over
+40 ms with 16 assets. This is not evidence that PSO eviction caused a stall
+or that the RX 7600 spikes are fixed.
+
+### Reproduce the follow-up
+
+From the root, use absolute paths in `RN_SWIFTSHADER_ICD` and
+`RN_AIR_TRANSLATOR_DIR` (external ABI-compatible translator). The full software
+suite also needs `glslangValidator` and `RN_AIR_PINNED_TRANSLATOR_DIR` for a
+compatible translator without the optional features. An unpaired old rebuild
+without ABI layout information is not a valid negative-feature fixture.
+
+```sh
+make build/metal_command_lifecycle_bench
+bench=build/metal_command_lifecycle_bench
+"$bench" --bench-pso-cache
+"$bench" --bench-frame-conflict
+out=$(mktemp -d "$PWD/build/perf.XXXXXX")
+make RN_MTL_OFFSCREEN_TEST=1 OUT="$out" \
+  "$out/Offscreen/RedNaviMTLDriver.bundle" "$out/ca_renderer_test" "$out/mtl_init_harness"
+mkdir "$out/cpu"
+ln -s "$RN_SWIFTSHADER_ICD" "$out/cpu/libvulkan_radeon.dylib"
+atlas() {
+  RN_VK_DIR="$out/cpu" RN_VK_DISABLE_PIPELINE_CACHE=1 RN_AIR_NO_CACHE=1 RN_VIDEO_DISABLE=1 \
+    RN_VK_DISABLE_IMAGE_CACHE=1 RN_VK_DISABLE_BIG_BUF_CACHE=1 RN_VK_DISABLE_IMG_MEM_POOL=1 \
+    RN_VK_DISABLE_RENDER_AREA=1 RN_VK_DISABLE_CLEAR_SCRATCH=1 "$bench" --atlas-updates "$out/cpu"
+}
+atlas
+RN_PROFILE_PIPELINE=1 atlas 2>"$out/atlas.trace"
+ab() { python3 tools/rn_metal_perf_ab.py --swiftshader "$RN_SWIFTSHADER_ICD" "$@"; }
+ab --probe-switches --trace --rounds 1
+ab --probe-switches --rounds 6
+ab --compositor "$out" --frames 32 --concurrent-cycles 180 --rounds 2
+ab --compositor "$out" --variants defaults --frames 240 --concurrent-cycles 1200 --rounds 1 --trace
+```
+
+Keep the printed log directory: `manifest.json` hashes the inputs,
+`results.jsonl` contains nearest-rank percentiles, budget misses, gaps, scene
+and overlap counts, PNG hashes and slow frames. `--trace` enables
+`RN_PROFILE_PIPELINE=1` and `RN_PROFILE_GPU_BATCH=1`. Use separate child logs
+and match `rn_compositor_frame` to `rn_pipeline` by PID and monotonic time.
+`peaks_ms` clips CPU spans to the frame; compare `peak_tids` and
+`pressure_peaks_ms`. GPU query durations are samples at completion, not CPU
+intervals. Never add nested stages, parallel copy times or GPU samples to the
+wait. Compare like trace modes; tracing adds overhead.
+
+### RX 7600 live offscreen measurements
+
+2026-12-12, macOS 26.7.3 (25G342), x86_64 (`MacPro7,1`), live **AMD Radeon RX 7600 (Navi 33, `1002:7480`, RADV NAVI33)** running offscreen bundles with `RN_VK_IGNORE_PERF_MARKERS=1` (all five caches enabled on both sides). Paired external binaries:
+- `libvulkan_radeon.dylib` SHA-256 `9df079d6a073f2541bbe221c778df30145fb844c086c343fbb6793c53e9c2796`
+- `librn_air2spirv.dylib` SHA-256 `35bf7e705a6da0b206ba2ecd3b36f2c02156991a18d667165dbaae619e279853`
+- `make test-metal-desktop` offscreen preflight: **38/38 PASS** (`RedNaviMTLDriver` SHA-256 `61b52c69510154323e34b466bd2fec533a092ce7a781f812035bd682717ae1b8`, UUID `110677B5-0BB5-4BE2-9031-6B730A45B16A`).
+
+#### What was added after `6c97f1f`
+
+- **Audit & correctness fixes**: race-free atomic `markCallerMemoryGone`, VM object/offset identity validation in `rn_caller_buffer_span_live` (catching `mach_vm_remap` page replacement without extra syscalls), removal of unsafe `mach_vm_remap(..., copy=FALSE)` scatter in favor of coalesced `vm_write`, buffer-backed linear texture GPU-write coherency (`linearGpuWritten` + `-syncToBuffer`), zero-leak error handling and `TRANSFER_WRITE -> TRANSFER_WRITE` barrier in `rn_vk_render_batch_fill_buffer`, recycled slab zero-init (`im->stage->slab`, `id->scratch`), PSO cache eviction outside `os_unfair_lock`, `pass_desc_cache_insert` descriptor-buffer hash seed parity, and restoring `frame->allBlitsDeviceSafe = YES` on blitless render passes in `rn_prepare_frame` (preserving same-queue overlap on Private render targets).
+- **Hot-path optimizations**: lazy generation-tagged `vk->passDescCache` (removing per-pass 16 KiB stack `memset`), O(1) 9-bucket power-of-two `bufCache` freelist, precomputed `pushNeedsStageSlots` / `pushStageCount` on `rn_vk_render`, inline `RNBufferAccess inlineAccesses[8]` in `RNFrameResources`, in-place PSO key hash prefix (archive digests unchanged), safe `vm_read_overwrite` in `rn_read_retired_buffer` for real `VK_EXT_external_memory_host` buffers, direct safe `rn_blit_linear_to_buffer` for `userZeroCopy` linear textures, non-aliasing `externalHost` multi-region `CmdCopyBuffer` coalescing (`rn_vk_render_batch_try_copy_regions_non_alias`), inline idle short-blit up to 256 KiB, and `simpleRetire` support when `noCopy != nil`.
+
+#### ABBA comparison vs `6c97f1f` (RX 7600 offscreen, all 5 caches ON)
+
+Order A1, B1, B2, A2 (A = `6c97f1f` with `RN_VK_IGNORE_PERF_MARKERS=1`; B = current tree; means of the two run p50s). Note: live desktop display capture (`StarDesk`) was active during the final ABBA sweep, which increases GPU-bound fence latency equally on both sides; CPU-bound and inline paths are unaffected.
+
+| Workload (`--atlas-updates`, 2048x2048 BGRA IOSurface) | Metric | A (`6c97f1f`) | B (current) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 1x 16x16, external byte, 0 CPU reads | update p50 (ms) | 1.705 | 0.013 | 136.4x |
+| 128x 16x16, external byte, 0 CPU reads | update / completion p50 (ms) | 3.529 / 12.586 | 0.635 / 5.870 | 5.56x / 2.14x |
+| 1x 16x16, external 8 tiles, 0 CPU reads | update / completion p50 (ms) | 1.513 / 11.885 | 0.013 / 4.569 | 116.4x / 2.60x |
+| 1x 16x16, external stripe, 0 CPU reads | update / completion p50 (ms) | 1.853 / 12.139 | 0.014 / 4.648 | 137.2x / 2.61x |
+| 128x 16x16, external interleaved, 0 CPU reads | update / completion p50 (ms) | 12.090 / 22.828 | 0.645 / 6.094 | 18.7x / 3.75x |
+| 128x 16x16, external interleaved, 8 CPU reads | update / completion p50 (ms) | 12.071 / 23.371 | 0.650 / 6.187 | 18.6x / 3.78x |
+
+| Workload (`--no-copy-transfers`, RX 7600, ABBA) | `HOST_IMPORT=1` A -> B p50 (us) | Speedup | `HOST_IMPORT=0` A -> B p50 (us) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `read4k` | 1571.9 -> 21.0 | 75.01x | 2056.2 -> 20.9 | 98.38x |
+| `write4k` | 1587.7 -> 20.9 | 75.88x | 2227.6 -> 24.4 | 91.18x |
+| `both4k` | 2256.6 -> 36.1 | 62.59x | 3679.0 -> 33.8 | 108.86x |
+| `adjacent` (1024x16B) | 21934.3 -> 91.5 | 239.67x | 23988.6 -> 88.1 | 272.20x |
+| `gapped` (1024x16B) | 21935.8 -> 3801.1 | 5.77x | 23953.2 -> 1262.5 | 18.97x |
+| `shuffled` (1024x16B) | 21923.1 -> 3801.7 | 5.77x | 23921.2 -> 1203.0 | 19.88x |
+| `linear4k` | 3401.9 -> 191.8 | 17.74x | 3215.3 -> 170.3 | 18.88x |
+| `linear1080` | 4075.6 -> 2542.6 | 1.60x | 3993.8 -> 3048.2 | 1.31x |
+| `icb_shared` | 4300.1 -> 73.4 | 58.62x | 4848.2 -> 72.2 | 67.16x |
+| `icb_nocopy` | 4839.9 -> 178.1 | 27.17x | 2993.0 -> 121.0 | 24.74x |
+| `read64k` / `write64k` | 57.3 -> 31.2 / 57.1 -> 31.5 | 1.84x / 1.81x | 87.0 -> 34.3 / 89.7 -> 37.3 | 2.54x / 2.40x |
+| `read256k` / `write256k` | 133.9 -> 76.1 / 133.6 -> 77.3 | 1.76x / 1.73x | 2040.8 -> 99.8 / 3772.9 -> 100.3 | 20.46x / 37.63x |
+| `read4096k` / `write4096k` | 3630.0 -> 3505.9 / 3623.8 -> 3485.1 | 1.04x / 1.04x | 3422.2 -> 3516.7 / 3491.5 -> 3556.3 | 0.97x / 0.98x |
+
+- **`--residency-submit` (RX 7600, ABBA, through completion p50)**: 8,192 allocations `45.39 -> 43.49 us`; 32,768 allocations `46.01 -> 47.84 us` (within run-to-run variance; `curr` run 2 hit `44.67 us`).
+- **Host CPU microbenches (`build/metal_command_lifecycle_bench`, x86_64)**:
+  - `--bench-pso-cache`: render `n=1024` `key+hit = 2.980 us`, `eviction = 38.081 us` (archive digest unchanged: `5fdd3a4ff8...`); compute `n=512` `key+hit = 1.380 us`, `eviction = 19.431 us` (archive digest unchanged: `599f472248...`).
+  - `--bench-frame-conflict`: 1,024x1,024 disjoint ranges on 1 buffer `first = 11.330 us`, `repeat = 1.742 us`; on 1,024 buffers `first = 84.520 us`, `repeat = 4.643 us`.
+- **Traced RX 7600 concurrent 1080p compositor (`python3 tools/rn_metal_perf_ab.py --rx7600 build/Release --variants defaults --rounds 1 --frames 240 --concurrent-cycles 1200 --trace`)**:
+  - `layers0-solo`: p50 `5.104 ms`, p99 `8.927 ms`, max `9.753 ms`, `0` frames over 40 ms.
+  - `layers0-active`: p50 `5.736 ms`, p99 `11.222 ms`, max `14.179 ms`, `240/240` overlap frames, `0` frames over 40 ms.
+  - `layers16-solo`: p50 `5.106 ms`, p99 `9.080 ms`, max `9.574 ms`, `0` frames over 40 ms.
+  - `layers16-active`: p50 `5.747 ms`, p99 `9.670 ms`, max `13.579 ms`, `240/240` overlap frames, `0` frames over 40 ms.
+  - (Under an idle desktop without remote display capture earlier in the same session, the same traced `defaults` run measured `layers0-solo` p50 `1.837 ms`, `layers0-active` p50 `2.102 ms` / max `2.944 ms`, and `layers16-active` p50 `2.146 ms` / max `5.376 ms`, all `0` frames over 40 ms.)
+
+### RX 7600 full matrix reproduce
+
+Keep SSH, independent display and recovery EFI ready. Use a separate prepared offscreen `OUT` with the paired RADV ICD and translator, not the SwiftShader directory. Keep build, frames and cycles fixed across the matrix. If coverage is short, increase cycles for **all** pairs and rerun.
+
+```sh
+python3 tools/rn_metal_perf_ab.py --rx7600 "$OUT" --rounds 4 --frames 240 --concurrent-cycles 1200
+python3 tools/rn_metal_perf_ab.py --rx7600 "$OUT" --rounds 4 --frames 240 --concurrent-cycles 1200 --trace
+```
+
+Report p99, max and over-budget counts by scene and variant. Check allocation,
+PSO misses/builds/evictions, dependency and lock waits, submit, fence,
+retirement and surface transfers on outlier frames. Separately compare a real
+swapchain with `RN_WSI_SHARED_VRAM` unset and `RN_WSI_SHARED_VRAM=0`. Count
+successful shared publications, userptr presents, actual CPU copies, drops and
+present latencies. A non-shared present need not copy pixels. Neither the
+offscreen matrix nor the host WSI test measures display presentation.

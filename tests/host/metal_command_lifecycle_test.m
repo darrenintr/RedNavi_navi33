@@ -1,12 +1,20 @@
 // Exercise the production Metal lifecycle and IOSurface copy helpers in a host
 // process. The stub body controls queue acceptance without loading an ICD.
+#import <IOSurface/IOSurface.h>
+static kern_return_t rn_test_surface_lock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
+static kern_return_t rn_test_surface_unlock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
+#define IOSurfaceLock rn_test_surface_lock
+#define IOSurfaceUnlock rn_test_surface_unlock
 #import "../../RedNaviMTL/compute.m"
+#undef IOSurfaceLock
+#undef IOSurfaceUnlock
 #import <CoreVideo/CoreVideo.h>
 #include "rn_vk_video.h"
 #include "rn_vk_video_encode.h"
 #include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
+#include "../../tools/rn_mtl_perf.h"
 #include <assert.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -14,6 +22,18 @@
 
 int rn_diag;
 void rn_log(const char *format, ...) { (void)format; }
+int rn_mtl_atlas_bench(id<MTLDevice> device);
+
+// Only the importing test thread and its chosen surface see an error. Always
+// release a real lock, including when simulating a failed publication.
+static _Thread_local IOSurfaceRef failSurfaceLock, failSurfaceUnlock;
+static kern_return_t rn_test_surface_lock(IOSurfaceRef s, IOSurfaceLockOptions options, uint32_t *seed) {
+    return s == failSurfaceLock ? KERN_FAILURE : IOSurfaceLock(s, options, seed);
+}
+static kern_return_t rn_test_surface_unlock(IOSurfaceRef s, IOSurfaceLockOptions options, uint32_t *seed) {
+    const kern_return_t rc = IOSurfaceUnlock(s, options, seed);
+    return s == failSurfaceUnlock ? KERN_FAILURE : rc;
+}
 
 @interface RNHostCommand : RedNaviMTLCommandBuffer {
 @public
@@ -891,10 +911,12 @@ static void test_reservation(void) {
 @interface RNMockSurfaceTexture : RedNaviMTLTexture {
 @public
     unsigned imports, exports;
+    BOOL rejectBuffer;
 }
 @end
 @implementation RNMockSurfaceTexture
 - (BOOL)syncFromSurface { imports++; return YES; }
+- (BOOL)syncFromBuffer { return !rejectBuffer; }
 - (BOOL)syncToSurface { exports++; return YES; }
 @end
 
@@ -1053,7 +1075,7 @@ static void test_surface_dma_fallback(void) {
 
 static void test_event_boundaries(void) {
     RNMockSurfaceTexture *producer = [RNMockSurfaceTexture new], *consumer = [RNMockSurfaceTexture new];
-    static const uint8_t data;
+    static uint8_t data;
     // Use a client backing for import discovery without opening Vulkan.
     producer->srcRaw = consumer->srcRaw = &data;
     RNBlit *write = [RNBlit new], *read = [RNBlit new];
@@ -1065,6 +1087,8 @@ static void test_event_boundaries(void) {
     assert(producer->imports == 1 && consumer->imports == 0 && [written containsObject:producer]);
     assert(rn_import_segment(work, 2, written));
     assert(producer->imports == 1 && consumer->imports == 1 && !written.count);
+    consumer->rejectBuffer = YES;
+    assert(!rn_import_segment(work, 2, written));
 }
 
 static void test_iosurface_rows(void) {
@@ -1089,7 +1113,8 @@ static void test_iosurface_rows(void) {
     pixels[(rows - 1) * pitch + row - 1] = 2;
     assert(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
     rn_row_damage damage;
-    assert(rn_copy_surface_pixels(mirror, row, pixels, pitch, row, rows, YES, "test", NO, &damage) == 2 * row);
+    const size_t imported = rn_copy_surface_pixels(mirror, row, pixels, pitch, row, rows, YES, "test", NO, &damage);
+    assert(imported >= 2 && imported < 2 * row);
     assert(damage.first == 4 && damage.end == rows && mirror[4 * row] == 1 && mirror[rows * row - 1] == 2);
     assert(!rn_copy_surface_pixels(mirror, row, pixels, pitch, row, rows, YES, "test", NO, &damage));
     assert(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
@@ -1097,7 +1122,8 @@ static void test_iosurface_rows(void) {
 
     assert(IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess);
     mirror[4 * row] = 3;
-    assert(rn_copy_surface_pixels(pixels, pitch, mirror, row, row, rows, YES, "test", YES, &damage) == row);
+    const size_t exported = rn_copy_surface_pixels(pixels, pitch, mirror, row, row, rows, YES, "test", YES, &damage);
+    assert(exported && exported < row);
     assert(IOSurfaceUnlock(surface, 0, NULL) == kIOReturnSuccess);
     assert(pixels[4 * pitch] == 3 && pixels[4 * pitch + row] == 0xa5);
     free(mirror);
@@ -2332,17 +2358,24 @@ static void test_pso_cache_keys_and_lru(void) {
     rn_render_pso_cache_store(k1, p1Refl);
     assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
 
-    // Fill remaining slots and one more to evict the oldest unused entry, while p1Refl stays hot.
+    // Same descriptor and shaders, differing only in a late function constant.
     NSMutableArray<NSData *> *extraKeys = [NSMutableArray new];
     for (unsigned i = 1; i <= RN_MTL_RENDER_PSO_CACHE_CAP; i++) {
-        NSData *ek = [NSData dataWithBytes:&i length:sizeof(i)];
+        uint32_t value = i + 1;
+        vs2->fcs = @[@{@"index":@0, @"data":[NSData dataWithBytes:&value length:sizeof(value)]}];
+        NSData *ek = rn_render_pso_cache_key(nil, (rn_vk *)(uintptr_t)0x1234, d2, vs2, fs);
         RedNaviMTLRenderPipelineState *ep = [RedNaviMTLRenderPipelineState new];
         rn_render_pso_cache_store(ek, ep);
         [extraKeys addObject:ek];
-        if (i == 1) (void)rn_render_pso_cache_lookup(k1, YES); // touch k1 so ek[0] becomes LRU
+        if (i == RN_MTL_RENDER_PSO_CACHE_CAP - 1) {
+            assert(g_render_pso_cache.count == RN_MTL_RENDER_PSO_CACHE_CAP);
+            rn_render_pso_cache_store(k2, p1Refl); // replacing a full-cache entry must not evict another
+            assert(g_render_pso_cache.count == RN_MTL_RENDER_PSO_CACHE_CAP);
+        }
     }
     assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
     assert(rn_render_pso_cache_lookup(extraKeys[0], NO) == nil);
+    assert(rn_render_pso_cache_lookup(extraKeys[1], NO) != nil);
 
     // Dead pipelines and null compute pipelines are never cached.
     RedNaviMTLRenderPipelineState *dead = [RedNaviMTLRenderPipelineState new];
@@ -2359,7 +2392,168 @@ static void test_pso_cache_keys_and_lru(void) {
     cpOk->c = (rn_vk_compute *)(uintptr_t)0x1;
     rn_compute_pso_cache_store(ck1, cpOk);
     assert(rn_compute_pso_cache_lookup(ck1, NO) == cpOk);
+    assert(!rn_compute_pso_cache_lookup(ck1, YES));
+    cpOk->hasReflBindings = YES;
+    rn_compute_pso_cache_store(ck1, cpOk);
+    assert(rn_compute_pso_cache_lookup(ck1, YES) == cpOk);
     cpOk->c = NULL;
+    rn_clear_pso_caches();
+}
+
+enum { RNBenchSamples = 31, RNBenchWarmup = 4 };
+
+static void bench_percentiles(const char *label, uint64_t *times, unsigned iterations) {
+    qsort_b(times, RNBenchSamples, sizeof(*times), ^int(const void *a, const void *b) {
+        uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+        return (x > y) - (x < y);
+    });
+    printf(" %s=%.3f/%.3f", label, times[RNBenchSamples / 2] / (1000.0 * iterations),
+           times[RNBenchSamples * 95 / 100] / (1000.0 * iterations));
+}
+
+// The compositor doesn't necessarily exercise all five switches. Keep the
+// image cache smaller than the large image so only its allocation can hit.
+static int probe_perf_switches(rn_vk *vk) {
+    enum { Side = 256, Area = 128, Bytes = 1 << 20, Samples = 101 };
+    rn_vk_image *target = rn_vk_image_create(vk, RN_VK_BGRA8, Side, Side);
+    // Binding the target selects the scratch path. The solid fragment shader
+    // does not read it, so disabling scratch never creates a feedback loop.
+    const rn_vk_binding binding = {.kind = RN_VK_SAMPLED_IMAGE, .count = 1};
+    const rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .nfbind = 1, .fbinds = &binding, .topology = 3, .ntargets = 1,
+        .target_formats = {RN_VK_BGRA8}, .blend = {{.write_mask = 15}}};
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    const rn_vk_arg arg = {.image = target};
+    const rn_vk_target color = {.image = target, .clear = 1, .color = {0, 0, 1, 1}};
+    const rn_vk_pass_extra partial = {.render_area_w = Area, .render_area_h = Area};
+    int ok = target && pipe;
+    for (unsigned i = 0; ok && i < RNBenchWarmup + Samples; i++) {
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        rn_vk_buffer *b = rn_vk_buffer_create(vk, Bytes);
+        if (!b) { ok = 0; break; }
+        memset(rn_vk_buffer_contents(b), (int)i, Bytes);
+        rn_vk_buffer_destroy(vk, b);
+        const uint64_t buffered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        rn_vk_image *small = rn_vk_image_create_private_swizzle(vk, RN_VK_BGRA8, 128, 128, 1, 1, 1, 1, RN_IMAGE_2D, NULL);
+        if (!small) { ok = 0; break; }
+        rn_vk_image_destroy(vk, small);
+        const uint64_t cached = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        rn_vk_image *large = rn_vk_image_create_private_swizzle(vk, RN_VK_BGRA8, 2048, 2112, 1, 1, 1, 1, RN_IMAGE_2D, NULL);
+        if (!large) { ok = 0; break; }
+        rn_vk_image_destroy(vk, large);
+        const uint64_t pooled = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const rn_vk_draw draw = {.pipe = pipe, .fargs = &arg, .vertex_count = 3, .instance_count = 1,
+            .has_viewport = 1, .viewport = {0, 0, Area, Area, 0, 1},
+            .has_scissor = 1, .scissor = {0, 0, (i & 1) ? Area : 48, Area}};
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        if (!batch) { ok = 0; break; }
+        if (rn_vk_render_pass_ex(batch, &color, 1, NULL, i ? &partial : NULL, &draw, 1)) {
+            rn_vk_render_batch_abort(batch);
+            ok = 0;
+            break;
+        }
+        if (rn_vk_render_batch_finish(batch)) { ok = 0; break; }
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint32_t *px = rn_vk_image_staging(target);
+        ok = px && px[112 * Side + 16] == 0xffff0000u && px[Side * Side - 1] == 0xff0000ffu &&
+             px[112 * Side + 80] == ((i & 1) ? 0xffff0000u : 0xff0000ffu);
+        if (ok && i >= RNBenchWarmup)
+            fprintf(stderr, "rn_switch_sample pid=%d sample=%u buffer=%llu image=%llu memory=%llu pass=%llu\n",
+                    getpid(), i - RNBenchWarmup, buffered - start, cached - buffered, pooled - cached, end - pooled);
+    }
+    if (!ok) fprintf(stderr, "switch probe allocation, submission or pixel check failed: %s\n", rn_vk_last_error(vk));
+    if (pipe) rn_vk_render_destroy(vk, pipe);
+    if (target) rn_vk_image_destroy(vk, target);
+    return ok ? 0 : 1;
+}
+
+// Hold all states outside the cache: time lookup and eviction, not pipeline
+// compilation, object destruction, or Vulkan. Vary only a late function constant.
+static void bench_pso_cache(BOOL render, unsigned n) {
+    enum { Batch = 128 };
+    const BOOL full = n == (render ? RN_MTL_RENDER_PSO_CACHE_CAP : RN_MTL_COMPUTE_PSO_CACHE_CAP);
+    rn_clear_pso_caches();
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.label = @"AnimPass";
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    RedNaviMTLFunction *v = [RedNaviMTLFunction new], *f = [RedNaviMTLFunction new];
+    v->name = @"vert_main"; v->type = MTLFunctionTypeVertex;
+    v->bitcode = [@"vertex-input" dataUsingEncoding:NSUTF8StringEncoding];
+    f->name = render ? @"frag_main" : @"kernel";
+    f->type = render ? MTLFunctionTypeFragment : MTLFunctionTypeKernel;
+    f->bitcode = [@"function-input" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableArray *keys = [NSMutableArray new], *states = [NSMutableArray new], *constants = [NSMutableArray new];
+    NSMutableSet *hashes = [NSMutableSet new];
+    NSData *(^keyFor)(rn_vk *) = ^(rn_vk *vk) {
+        return render ? rn_render_pso_cache_key(nil, vk, desc, v, f) :
+            rn_compute_pso_cache_key(nil, vk, f, @"CompPass", 256, (MTLSize){0}, NO, NO);
+    };
+    void (^save)(NSData *, id) = ^(NSData *k, id p) {
+        if (render) rn_render_pso_cache_store(k, p);
+        else rn_compute_pso_cache_store(k, p);
+    };
+    id (^find)(NSData *) = ^id(NSData *k) {
+        return render ? rn_render_pso_cache_lookup(k, NO) : rn_compute_pso_cache_lookup(k, NO);
+    };
+    rn_vk *tag = (rn_vk *)(uintptr_t)0x1234;
+    for (unsigned i = 0; i < n + RNBenchWarmup + RNBenchSamples; i++) {
+        f->fcs = @[@{@"index":@0, @"data":[NSData dataWithBytes:&i length:sizeof(i)]}];
+        [constants addObject:f->fcs];
+        NSData *key = keyFor(tag);
+        [keys addObject:key];
+        if (render) [states addObject:[RedNaviMTLRenderPipelineState new]];
+        else {
+            RedNaviMTLComputePipelineState *p = [RedNaviMTLComputePipelineState new];
+            p->c = (rn_vk_compute *)(uintptr_t)1; // sentinel, removed before deallocation
+            [states addObject:p];
+        }
+        if (i < n) {
+            [hashes addObject:@([[key copy] hash])];
+            save(key, states[i]);
+        }
+    }
+    if (n == 1) {
+        NSData *digest = rn_archive_digest(keyFor(NULL), render ? 2 : 1);
+        printf("%s archive digest: ", render ? "render" : "compute");
+        for (NSUInteger j = 0; j < digest.length; j++) printf("%02x", ((const uint8_t *)digest.bytes)[j]);
+        puts("");
+    }
+    uint64_t hit[RNBenchSamples], miss[RNBenchSamples], rebuild[RNBenchSamples], evict[RNBenchSamples];
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) @autoreleasepool {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned j = 0; j < Batch; j++) {
+            unsigned i = (j * 73 + (k + RNBenchWarmup) * 137) % n;
+            assert(find(keys[i]) == states[i]);
+        }
+        uint64_t a = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned j = 0; j < Batch; j++) assert(!find(keys[n]));
+        uint64_t b = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned j = 0; j < Batch; j++) {
+            unsigned i = (j * 73 + (k + RNBenchWarmup) * 137) % n;
+            f->fcs = constants[i];
+            assert(find(keyFor(tag)) == states[i]);
+        }
+        uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (k >= 0) { hit[k] = a - start; miss[k] = b - a; rebuild[k] = end - b; }
+    }
+    if (full) for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) {
+        unsigned i = n + RNBenchWarmup + k;
+        NSData *key = keys[i];
+        id value = states[i];
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        save(key, value);
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        if (k >= 0) evict[k] = elapsed;
+        assert((render ? g_render_pso_cache.count : g_compute_pso_cache.count) == n && find(key) == value);
+    }
+    printf("%s n=%u hashes=%lu", render ? "render" : "compute", n, (unsigned long)hashes.count);
+    bench_percentiles("hit", hit, Batch);
+    bench_percentiles("miss", miss, Batch);
+    bench_percentiles("key+hit", rebuild, Batch);
+    if (full) bench_percentiles("eviction", evict, 1);
+    puts("");
+    if (!render) for (RedNaviMTLComputePipelineState *p in states) p->c = NULL;
     rn_clear_pso_caches();
 }
 
@@ -3275,6 +3469,14 @@ static RNInlineOrderCommand *rn_make_inline_order_cmd(id<MTLCommandQueue> queue,
     return cmd;
 }
 
+// The mock publishes Scheduled before it installs and inspects retireThunk.
+// Wait for the serial submit worker, not GPU completion, before reading that observation.
+static void rn_submit_inline_order_cmd(RNInlineOrderCommand *cmd, dispatch_queue_t worker) {
+    [cmd commit];
+    [cmd waitUntilScheduled];
+    dispatch_sync(worker, ^{});
+}
+
 static void test_inline_retire_ordering_and_handlers(void) {
     id<MTLCommandQueue> fakeQueue = (id<MTLCommandQueue>)[NSObject new];
     dispatch_queue_t worker = dispatch_queue_create("test.inline.exec", DISPATCH_QUEUE_SERIAL);
@@ -3290,28 +3492,28 @@ static void test_inline_retire_ordering_and_handlers(void) {
         RNInlineOrderCommand *withCompleted = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
         withCompleted->waiterThread = pthread_self();
         [withCompleted addCompletedHandler:^(id<MTLCommandBuffer> cb) { assert(cb.status == MTLCommandBufferStatusCompleted); }];
-        [withCompleted commit];
+        rn_submit_inline_order_cmd(withCompleted, worker);
         [withCompleted waitUntilCompleted];
         assert(!withCompleted->observedAllowInline && !withCompleted->didRunInline);
 
         RNInlineOrderCommand *withScheduled = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
         withScheduled->waiterThread = pthread_self();
         [withScheduled addScheduledHandler:^(id<MTLCommandBuffer> cb) { (void)cb; }];
-        [withScheduled commit];
+        rn_submit_inline_order_cmd(withScheduled, worker);
         [withScheduled waitUntilCompleted];
         assert(!withScheduled->observedAllowInline && !withScheduled->didRunInline);
 
         RNInlineOrderCommand *withPresent = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
         withPresent->waiterThread = pthread_self();
         [withPresent presentDrawable:[RNRecordingDrawable new]];
-        [withPresent commit];
+        rn_submit_inline_order_cmd(withPresent, worker);
         [withPresent waitUntilCompleted];
         assert(!withPresent->observedAllowInline && !withPresent->didRunInline);
 
         RNInlineOrderCommand *withSignal = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
         withSignal->waiterThread = pthread_self();
         withSignal->addDummyTrailingSignal = YES;
-        [withSignal commit];
+        rn_submit_inline_order_cmd(withSignal, worker);
         [withSignal waitUntilCompleted];
         assert(!withSignal->observedAllowInline && !withSignal->didRunInline);
     }
@@ -3320,6 +3522,8 @@ static void test_inline_retire_ordering_and_handlers(void) {
     // Frame 2 (with a completedHandler) enters frameRetirement behind it. Frame 2 must wait
     // until Frame 1 publishes completion before running its retirement/completedHandler.
     {
+        // Completion is published just before the previous frame leaves the ring.
+        dispatch_sync(frameRetirement, ^{});
         dispatch_semaphore_t gate = dispatch_semaphore_create(0);
         dispatch_async(frameRetirement, ^{
             dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
@@ -3328,8 +3532,7 @@ static void test_inline_retire_ordering_and_handlers(void) {
         RNInlineOrderCommand *cb1 = rn_make_inline_order_cmd(fakeQueue, worker, handlers, texs[0]);
         cb1->enteredRetire = dispatch_semaphore_create(0);
         cb1->allowRetireFinish = dispatch_semaphore_create(0);
-        [cb1 commit];
-        [cb1 waitUntilScheduled];
+        rn_submit_inline_order_cmd(cb1, worker);
         assert(cb1->observedAllowInline);
 
         dispatch_semaphore_t waiterDone = dispatch_semaphore_create(0);
@@ -3350,8 +3553,7 @@ static void test_inline_retire_ordering_and_handlers(void) {
             atomic_store(&cb2HandlerRan, 1);
             dispatch_semaphore_signal(cb2Done);
         }];
-        [cb2 commit];
-        [cb2 waitUntilScheduled];
+        rn_submit_inline_order_cmd(cb2, worker);
         assert(!cb2->observedAllowInline);
 
         // Release frameRetirement gate; cb1's stub must block frameRetirement until cb1 completes.
@@ -3774,6 +3976,74 @@ static RedNaviMTLBuffer *rn_test_range_buffer(NSUInteger length, uintptr_t tag) 
     return buffer;
 }
 
+static void test_blit_run_boundaries(void) {
+    RedNaviMTLBuffer *src = rn_test_range_buffer(128, 0x8510), *dst = rn_test_range_buffer(128, 0x8520);
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:(id)src sourceOffset:0 toBuffer:(id)dst destinationOffset:16 size:8];
+    [blit copyFromBuffer:(id)src sourceOffset:8 toBuffer:(id)dst destinationOffset:24 size:8];
+    assert(cb->records.count == 1);
+    RNFrameResources *frame = rn_frame_resources(cb->records);
+    RNFrameResources *read = [RNFrameResources new];
+    assert(frame && rn_reserve_buffer_range(read, dst, NO, 32, 4));
+    assert(!rn_frame_access_conflict(frame, frame->writes, read, read->reads));
+    assert(rn_reserve_buffer_range(read, dst, NO, 31, 1));
+    assert(rn_frame_access_conflict(frame, frame->writes, read, read->reads));
+
+    [blit updateFence:[[RedNaviMTLFence alloc] initWithDevice:nil]];
+    [blit copyFromBuffer:(id)src sourceOffset:16 toBuffer:(id)dst destinationOffset:32 size:8];
+    [blit copyFromBuffer:(id)src sourceOffset:28 toBuffer:(id)dst destinationOffset:40 size:8];
+    [blit copyFromBuffer:(id)src sourceOffset:36 toBuffer:(id)dst destinationOffset:52 size:8];
+    [blit copyFromBuffer:(id)src sourceOffset:44 toBuffer:(id)dst destinationOffset:60 size:8];
+    assert(cb->records.count == 3); // first copy, fence, packed run
+    RNBlit *run = cb->records.lastObject;
+    assert(run->regionCount == 3 && run->regions[2].size == 16);
+    frame = rn_frame_resources(@[run]);
+    assert(frame && frame->accessCount == 6);
+    // The source and destination holes differ. Neither may cause a false
+    // conflict, and a conflict at the extended tail must not be missed.
+    RNFrameResources *holes = [RNFrameResources new];
+    assert(rn_reserve_buffer_range(holes, src, YES, 24, 4) && rn_reserve_buffer_range(holes, dst, NO, 48, 4));
+    assert(!rn_frame_access_conflict(frame, frame->reads, holes, holes->writes));
+    assert(!rn_frame_access_conflict(frame, frame->writes, holes, holes->reads));
+    assert(rn_reserve_buffer_range(holes, src, YES, 51, 1) && rn_reserve_buffer_range(holes, dst, NO, 67, 1));
+    assert(rn_frame_access_conflict(frame, frame->reads, holes, holes->writes));
+    assert(rn_frame_access_conflict(frame, frame->writes, holes, holes->reads));
+    [blit endEncoding];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:(id)src sourceOffset:52 toBuffer:(id)dst destinationOffset:68 size:8];
+    [blit copyFromBuffer:(id)src sourceOffset:72 toBuffer:(id)dst destinationOffset:72 size:8];
+    assert(cb->records.count == 5); // encoder boundary, then overlapping destination
+    [blit fillBuffer:(id)dst range:NSMakeRange(96, 8) value:1];
+    [blit fillBuffer:(id)dst range:NSMakeRange(104, 8) value:1];
+    [blit fillBuffer:(id)dst range:NSMakeRange(112, 8) value:2];
+    [blit fillBuffer:(id)dst range:NSMakeRange(120, 12) value:2]; // invalid tail
+    assert(cb->records.count == 8 && ((RNBlit *)cb->records.lastObject)->doff == 120);
+    [blit endEncoding];
+
+    NSUInteger (^pair)(NSUInteger, NSUInteger) = ^NSUInteger(NSUInteger offset, NSUInteger size) {
+        RedNaviMTLCommandBuffer *commands = rn_test_command_buffer();
+        id<MTLBlitCommandEncoder> encoder = [commands blitCommandEncoder];
+        [encoder copyFromBuffer:(id)src sourceOffset:offset toBuffer:(id)dst destinationOffset:0 size:size];
+        [encoder copyFromBuffer:(id)src sourceOffset:offset + size toBuffer:(id)dst destinationOffset:size size:8];
+        [encoder endEncoding];
+        return commands->records.count;
+    };
+    assert(pair(0, 8) == 1 && pair(1, 8) == 2 && pair(0, 0) == 2 && pair(NSUIntegerMax - 3, 4) == 2);
+    src->implicitZeroDone = NO;
+    assert(pair(0, 8) == 2);
+    src->implicitZeroDone = YES;
+    src->userPtr = (void *)(uintptr_t)0x10;
+    assert(pair(0, 8) == 2);
+    src->userPtr = NULL;
+    dst->b = src->b;
+    assert(pair(0, 8) == 2);
+    dst->b = (rn_vk_buffer *)(uintptr_t)0x8520;
+    dst->heapOwner = [RedNaviMTLHeap new];
+    assert(pair(0, 8) == 2);
+    src->b = dst->b = NULL;
+}
+
 // Time only frame construction and whole-buffer reservations (no ICD or GPU).
 static void bench_buffer_reservations(unsigned unique, unsigned rounds) {
     RedNaviMTLBuffer *buffers[128];
@@ -3787,7 +4057,7 @@ static void bench_buffer_reservations(unsigned unique, unsigned rounds) {
             for (unsigned i = 0; i < unique; i++)
                 if (!rn_reserve_buffer(frame, buffers[i], NO)) abort();
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-        assert(frame->bufferAccesses.count == unique);
+        assert(frame->accessCount == unique);
         if (sample >= 0) times[sample] = elapsed;
     }
     qsort_b(times, 101, sizeof(*times), ^int(const void *a, const void *b) {
@@ -3796,6 +4066,138 @@ static void bench_buffer_reservations(unsigned unique, unsigned rounds) {
     });
     printf("%u buffers x %u rounds: p50 %.2f us, p95 %.2f us\n",
            unique, rounds, times[50] / 1000.0, times[95] / 1000.0);
+}
+
+// Keep the buffers alive across samples. Time the access log and membership
+// sets separately from the first conflict check, which may build an index.
+static void bench_range_reservations(unsigned count, BOOL distinct) {
+    RedNaviMTLBuffer *buffers[4096];
+    const unsigned unique = distinct ? count : 1;
+    assert(unique <= sizeof(buffers) / sizeof(*buffers));
+    for (unsigned i = 0; i < unique; i++) buffers[i] = rn_test_range_buffer(count * 512, 0);
+    uint64_t build[RNBenchSamples], lifetime[RNBenchSamples];
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) {
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t ready;
+        @autoreleasepool {
+            RNFrameResources *frame = [[RNFrameResources alloc] initFast];
+            for (unsigned i = 0; i < count; i++)
+                assert(rn_reserve_buffer_range(frame, buffers[distinct ? i : 0], YES, i * 512, 256));
+            ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            assert(frame->writes.count == unique);
+        }
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (k >= 0) { build[k] = ready - start; lifetime[k] = end - start; }
+    }
+    printf("%u ranges on %u buffers (p50/p95 us):", count, unique);
+    bench_percentiles("build", build, 1);
+    bench_percentiles("through-release", lifetime, 1);
+    puts("");
+}
+
+// Time only allocation and initialization. Poison the whole logical buffer
+// before returning it, so a cache hit cannot pass by leaving old data intact.
+static void bench_buffer_init(id<MTLDevice> device, NSUInteger bytes, BOOL copy) {
+    NSMutableData *reference = [NSMutableData dataWithLength:bytes];
+    uint8_t *src = reference.mutableBytes;
+    if (copy) for (NSUInteger i = 0; i < bytes; i++) src[i] = (uint8_t)(i * 17u + (i >> 8));
+    uint64_t create[RNBenchSamples];
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) @autoreleasepool {
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        id<MTLBuffer> buffer = copy ? [device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared]
+                                    : [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        assert(buffer.length == bytes && buffer.contents && !memcmp(buffer.contents, src, bytes));
+        memset(buffer.contents, 0xa5, bytes);
+        if (k >= 0) create[k] = end - start;
+    }
+    printf("%lu bytes %s (p50/p95 us):", (unsigned long)bytes, copy ? "copy" : "zero");
+    bench_percentiles("create", create, 1);
+    puts("");
+}
+
+// Leave gaps so the planner must reserve each byte range. SwiftShader supplies
+// valid buffer lengths for dependency checks; nothing is submitted.
+static void bench_blit_frames(id<MTLDevice> device, unsigned count, BOOL distinct, BOOL signal) {
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    const NSUInteger length = distinct ? 256 : count * 512;
+    const unsigned pairs = distinct ? count : 1;
+    for (unsigned i = 0; i < pairs; i++) {
+        id<MTLBuffer> src = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dst = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        assert(src && dst);
+        for (NSUInteger off = 0; off < length; off += 512)
+            [blit copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:off size:256];
+    }
+    [blit endEncoding];
+    if (signal) [cb encodeSignalEvent:[device newEvent] value:1];
+    uint64_t build[RNBenchSamples], lifetime[RNBenchSamples];
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) {
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t ready;
+        @autoreleasepool {
+            RNFrameResources *frame = rn_prepare_frame((id)cb);
+            ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            assert(frame && frame->hasBlit && frame->gpuDependencySafe == signal && frame->accessCount == 2 * count);
+            assert(frame->reads.count == pairs && frame->writes.count == pairs);
+        }
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (k >= 0) { build[k] = ready - start; lifetime[k] = end - start; }
+    }
+    printf("%u copies on %u buffers%s (p50/p95 us):", count, 2 * pairs, signal ? " + signal" : "");
+    bench_percentiles("build", build, 1);
+    bench_percentiles("through-release", lifetime, 1);
+    puts("");
+}
+
+static void bench_blit_runs(id<MTLCommandQueue> queue, unsigned count, BOOL fill, BOOL gaps) {
+    enum { bytes = 256, srcStart = 32, dstStart = 64 };
+    const NSUInteger step = gaps ? 2 * bytes : bytes;
+    const NSUInteger length = dstStart + count * step + 32;
+    id<MTLBuffer> src = [queue.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [queue.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    NSMutableData *expected = [NSMutableData dataWithLength:length];
+    uint8_t *input = src.contents, *output = dst.contents, *want = expected.mutableBytes;
+    assert(input && output && want);
+    for (NSUInteger i = 0; i < length; i++) input[i] = (uint8_t)(i * 17 + (i >> 8));
+    memset(want, 0xa5, length);
+    for (unsigned i = 0; i < count; i++) {
+        if (fill) memset(want + dstStart + i * step, 0x37, bytes);
+        else memcpy(want + dstStart + i * step, input + srcStart + i * step, bytes);
+    }
+    uint64_t encode[RNBenchSamples], complete[RNBenchSamples], released[RNBenchSamples];
+    NSUInteger records = 0;
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) {
+        memset(output, 0xa5, length);
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t ready, end;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (unsigned i = 0; i < count; i++) {
+                if (fill) [blit fillBuffer:dst range:NSMakeRange(dstStart + i * step, bytes) value:0x37];
+                else [blit copyFromBuffer:src sourceOffset:srcStart + i * step toBuffer:dst
+                       destinationOffset:dstStart + i * step size:bytes];
+            }
+            [blit endEncoding];
+            ready = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            [cb commit];
+            [cb waitUntilCompleted];
+            end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            records = ((RedNaviMTLCommandBuffer *)cb)->records.count;
+        }
+        const uint64_t drained = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        assert(!memcmp(output, want, length));
+        if (k >= 0) { encode[k] = ready - start; complete[k] = end - start; released[k] = drained - start; }
+    }
+    printf("%u %s %s, %lu records (p50/p95 us):", count, gaps ? "gapped" : "adjacent", fill ? "fills" : "copies", (unsigned long)records);
+    bench_percentiles("encode", encode, 1);
+    bench_percentiles("through-completion", complete, 1);
+    bench_percentiles("through-pool-drain", released, 1);
+    puts("");
 }
 
 static void bench_frame_conflict(unsigned writes, unsigned reads, BOOL shared, BOOL exact) {
@@ -3841,6 +4243,45 @@ static RNFrameResources *rn_test_buffer_copy_frame(RedNaviMTLBuffer *src, RedNav
     return rn_frame_resources(@[copy]);
 }
 
+typedef enum { RNBenchDisjoint, RNBenchFirstHit, RNBenchSeparate } RNRangeCase;
+
+static void bench_range_checks(unsigned count, BOOL distinct, RNRangeCase scenario) {
+    uint64_t cold[RNBenchSamples], warm[RNBenchSamples], same[RNBenchSamples];
+    const BOOL hit = scenario == RNBenchFirstHit;
+    const unsigned iterations = hit ? 64 : MAX(4u, 131072u / (count * count));
+    for (int k = -RNBenchWarmup; k < RNBenchSamples; k++) @autoreleasepool {
+        RNFrameResources *a = [RNFrameResources new], *b = [RNFrameResources new];
+        RedNaviMTLBuffer *buf = nil;
+        for (unsigned i = 0; i < count; i++) {
+            if (!buf || distinct) buf = rn_test_range_buffer(count * 512, 0);
+            assert(rn_reserve_buffer_range(a, buf, YES, i * 512, 256));
+            RedNaviMTLBuffer *read = scenario == RNBenchSeparate ? rn_test_range_buffer(count * 512, 0) : buf;
+            assert(rn_reserve_buffer_range(b, read, NO, hit && !i ? 0 : i * 512 + 256, 256));
+        }
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        assert(rn_frame_access_conflict(a, a->writes, b, b->reads) == hit);
+        uint64_t first = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned i = 0; i < iterations; i++)
+            assert(rn_frame_access_conflict(a, a->writes, b, b->reads) == hit);
+        uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned i = 0; i < iterations; i++) {
+            BOOL saw = NO;
+            // Mock buffers have no device backing, so a hit cannot chain.
+            assert(rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) == !hit && saw == hit);
+        }
+        uint64_t queued = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (k >= 0) { cold[k] = first - start; warm[k] = end - first; same[k] = queued - end; }
+        assert(rn_reserve_buffer_range(b, buf, NO, count * 512 - 257, 4));
+        assert(rn_frame_access_conflict(a, a->writes, b, b->reads));
+    }
+    printf("%u x %u %s ranges on %u shared buffers (p50/p95 us):", count, count, hit ? "first-hit" : "disjoint",
+           scenario == RNBenchSeparate ? 0 : distinct ? count : 1);
+    bench_percentiles("first", cold, 1);
+    bench_percentiles("repeat", warm, iterations);
+    bench_percentiles("same-queue", same, iterations);
+    puts("");
+}
+
 static RNFrameResources *rn_test_buffer_fill_frame(RedNaviMTLBuffer *dst, NSUInteger offset, NSUInteger size) {
     RNBlit *fill = [RNBlit new];
     fill->kind = 4;
@@ -3857,6 +4298,172 @@ static void rn_test_frame_pair_availability(RNFrameResources *pending, RNFrameRe
     rn_frame_leave(pending);
 }
 
+static void test_buffer_reservation_lifetime(void) {
+    __weak RedNaviMTLBuffer *readRoot = nil;
+    __weak RedNaviMTLBuffer *writeRoot = nil;
+    @autoreleasepool {
+        RNFrameResources *pending = [[RNFrameResources alloc] initFast];
+        @autoreleasepool {
+            RedNaviMTLBuffer *src = rn_test_range_buffer(4096, 0), *dst = rn_test_range_buffer(4096, 0);
+            readRoot = src;
+            writeRoot = dst;
+            for (unsigned i = 0; i < 256; i++) {
+                assert(rn_reserve_buffer_range(pending, src, NO, i * 16, 8));
+                assert(rn_reserve_buffer_range(pending, dst, YES, i * 16, 8));
+            }
+        }
+        // No caller or command record owns these buffers any more.
+        assert(readRoot && writeRoot);
+        RNFrameResources *next = [[RNFrameResources alloc] initFast];
+        for (unsigned i = 0; i < 256; i++)
+            assert(rn_reserve_buffer_range(next, writeRoot, NO, i * 16 + 8, 8));
+        rn_test_frame_pair_availability(pending, next, YES);
+        // Grow an already indexed log, then touch the last byte of a read.
+        assert(rn_reserve_buffer_range(next, readRoot, YES, 4087, 1));
+        rn_test_frame_pair_availability(pending, next, NO);
+    }
+    assert(!readRoot && !writeRoot);
+}
+
+static void test_large_buffer_range_hazards(void) {
+    RedNaviMTLBuffer *shared = rn_test_range_buffer(256 * 256, 0);
+    RNFrameResources *a = [RNFrameResources new], *b = [RNFrameResources new];
+    for (unsigned i = 0; i < 256; i++) {
+        // Adjacent writes, gaps, and overlapping reads in different orders.
+        const NSUInteger x = ((i * 73) % 256) * 256, y = (255 - i) * 256;
+        assert(rn_reserve_buffer_range(a, shared, YES, x + 32, 32));
+        assert(rn_reserve_buffer_range(a, shared, YES, x, 32));
+        assert(rn_reserve_buffer_range(a, shared, NO, x + 64, 128));
+        assert(rn_reserve_buffer_range(b, shared, NO, y + 64, 64));
+        assert(rn_reserve_buffer_range(b, shared, YES, y + 192, 64));
+    }
+    rn_test_frame_pair_availability(a, b, YES);
+    rn_test_frame_pair_availability(b, a, YES);
+    BOOL saw = NO;
+    assert(rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) && !saw);
+    // Adding a reservation after a check must not leave a cached false negative.
+    assert(rn_reserve_buffer_range(b, shared, NO, shared->len - 193, 1));
+    rn_test_frame_pair_availability(a, b, NO);
+    assert(!rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) && saw);
+
+    RNFrameResources *many = [RNFrameResources new], *other = [RNFrameResources new];
+    RedNaviMTLBuffer *last = nil;
+    for (unsigned i = 0; i < 512; i++) {
+        last = rn_test_range_buffer(1024, 0);
+        assert(rn_reserve_buffer_range(many, last, NO, 0, 512));
+        assert(rn_reserve_buffer_range(other, last, YES, 512, 512));
+    }
+    rn_test_frame_pair_availability(many, other, YES);
+    // An overflowing range must cover the entire buffer, even after indexing.
+    assert(rn_reserve_buffer_range(many, last, NO, NSUIntegerMax - 1, 8));
+    rn_test_frame_pair_availability(many, other, NO);
+    // An empty reservation forces a linear check, without losing that conflict.
+    assert(rn_reserve_buffer_range(other, last, YES, 0, 0));
+    rn_test_frame_pair_availability(many, other, NO);
+
+    RNFrameResources *implicit = [RNFrameResources new];
+    for (unsigned i = 0; i < 256; i++) assert(rn_reserve_buffer_range(implicit, last, YES, 512, 1));
+    RNFrameResources *precise = [RNFrameResources new];
+    for (unsigned i = 0; i < 256; i++) assert(rn_reserve_buffer_range(precise, last, NO, 0, 1));
+    rn_test_frame_pair_availability(precise, implicit, YES);
+    last->implicitZeroDone = NO; // The first GPU touch can zero the entire buffer.
+    assert(rn_reserve_buffer_range(precise, last, NO, 0, 1));
+    rn_test_frame_pair_availability(precise, implicit, NO);
+}
+
+static void test_disjoint_buffer_sets(void) {
+    RNFrameResources *a = [[RNFrameResources alloc] initFast], *b = [[RNFrameResources alloc] initFast];
+    RNFrameResources *other = [[RNFrameResources alloc] initFast];
+    RedNaviMTLBuffer *late = rn_test_range_buffer(512, 0x8510);
+    for (unsigned i = 0; i < 192; i++) {
+        RedNaviMTLBuffer *dst = rn_test_range_buffer(512, 0);
+        assert(rn_reserve_buffer_range(a, dst, YES, 0, 64));
+        if (i >= 160) continue;
+        RedNaviMTLBuffer *src = rn_test_range_buffer(512, 0);
+        assert(rn_reserve_buffer_range(a, src, NO, 0, 64));
+        assert(rn_reserve_buffer_range(b, src, NO, 0, 64));
+        assert(rn_reserve_buffer_range(other, rn_test_range_buffer(512, 0), NO, 0, 64));
+    }
+    assert(rn_reserve_buffer_range(a, late, YES, 64, 64));
+    assert(rn_reserve_buffer_range(a, late, YES, 128, 64));
+    // Swapping the smaller set into the scan must not turn shared reads into writes.
+    rn_test_frame_pair_availability(a, b, YES);
+    rn_test_frame_pair_availability(b, a, YES);
+    assert(rn_reserve_buffer_range(b, late, NO, 192, 64));
+    rn_test_frame_pair_availability(a, b, YES);
+    BOOL saw = NO;
+    assert(rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) && !saw);
+    assert(rn_reserve_buffer_range(b, late, NO, 191, 1));
+    rn_test_frame_pair_availability(a, b, NO);
+    assert(rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) && saw);
+    saw = NO;
+    assert(!rn_same_queue_conflict_safe(b, b->reads, a, a->writes, NO, YES, &saw) && saw);
+    late->b = NULL;
+
+    // Two reservations per root can mask a missing key if log length is
+    // mistaken for the number of distinct set members.
+    assert(rn_reserve_buffer_range(other, other->reads.anyObject, NO, 64, 64));
+    rn_test_frame_pair_availability(a, other, YES);
+    [a->writes addObject:@0x8610];
+    [other->reads addObject:@0x8610];
+    rn_test_frame_pair_availability(a, other, NO);
+    assert(!rn_same_queue_conflict_safe(a, a->writes, other, other->reads, YES, NO, &saw));
+}
+
+static void test_indexed_buffer_sets(void) {
+    RNFrameResources *a = [RNFrameResources new], *b = [RNFrameResources new];
+    RedNaviMTLBuffer *roots[256];
+    for (unsigned i = 0; i < 256; i++) {
+        roots[i] = rn_test_range_buffer(256, 0);
+        assert(rn_reserve_buffer_range(a, roots[i], YES, 128, 64));
+        assert(rn_reserve_buffer_range(a, roots[i], YES, 0, 32));
+        if (i % 3) assert(rn_reserve_buffer_range(a, roots[i], NO, 64, 32));
+    }
+    for (unsigned i = 0; i < 256; i++) {
+        RedNaviMTLBuffer *root = roots[(i * 73) % 256];
+        // Overlapping reads and writes adjacent to both sides of a gap.
+        if (i % 5) assert(rn_reserve_buffer_range(b, root, NO, 32, 96));
+        if (i % 7) assert(rn_reserve_buffer_range(b, root, YES, 192, 64));
+    }
+    RedNaviMTLBuffer *raw = rn_test_range_buffer(256, 0x8500);
+    assert(rn_reserve_buffer_range(a, raw, YES, 128, 128));
+    assert(rn_reserve_buffer_range(b, raw, NO, 0, 128));
+    rn_test_frame_pair_availability(a, b, YES);
+    rn_test_frame_pair_availability(b, a, YES);
+    // Reindex only the consumer. A shared-buffer RAW can chain but a WAR
+    // on that same buffer cannot. Other set intersections stay disjoint.
+    assert(rn_reserve_buffer_range(b, raw, NO, 127, 2));
+    rn_test_frame_pair_availability(a, b, NO);
+    assert(!rn_frame_access_conflict(a, a->writes, b, b->writes));
+    assert(!rn_frame_access_conflict(a, a->reads, b, b->writes));
+    BOOL saw = NO;
+    assert(rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw) && saw);
+    saw = NO;
+    assert(!rn_same_queue_conflict_safe(b, b->reads, a, a->writes, NO, YES, &saw) && saw);
+    raw->options = MTLResourceStorageModePrivate;
+    saw = NO;
+    assert(rn_same_queue_conflict_safe(b, b->reads, a, a->writes, NO, YES, &saw) && saw);
+    // An ordered dependency cannot hide another root with no device backing.
+    assert(rn_reserve_buffer_range(b, roots[219], NO, 31, 1));
+    assert(!rn_same_queue_conflict_safe(a, a->writes, b, b->reads, YES, NO, &saw));
+    raw->b = NULL;
+
+    // One probe into an otherwise large frame uses the indexed point lookup.
+    RNFrameResources *narrow = [RNFrameResources new];
+    for (unsigned i = 0; i < 256; i++)
+        assert(rn_reserve_buffer_range(narrow, roots[i], YES, 192, 64));
+    assert(rn_reserve_buffer_range(narrow, roots[127], NO, 32, 96));
+    assert(!rn_frame_access_conflict(a, a->writes, narrow, narrow->reads));
+    assert(rn_reserve_buffer_range(narrow, roots[127], NO, 128, 1));
+    assert(rn_frame_access_conflict(a, a->writes, narrow, narrow->reads));
+
+    // Adding a non-buffer key must not disappear behind existing indexes.
+    [a->reads addObject:@0x8600];
+    [b->writes addObject:@0x8600];
+    assert(rn_frame_access_conflict(a, a->reads, b, b->writes));
+    assert(!rn_same_queue_conflict_safe(a, a->reads, b, b->writes, NO, YES, &saw));
+}
+
 static void test_buffer_range_hazards(void) {
     RedNaviMTLBuffer *sourceA = rn_test_range_buffer(4096, 0x8100);
     RedNaviMTLBuffer *sourceB = rn_test_range_buffer(4096, 0x8200);
@@ -3864,9 +4471,10 @@ static void test_buffer_range_hazards(void) {
     RedNaviMTLBuffer *sink = rn_test_range_buffer(4096, 0x8400);
 
     RNFrameResources *scan = rn_test_buffer_copy_frame(sourceA, shared, 128, 512, 256);
-    assert(scan && scan->bufferAccesses.count == 2);
-    RNBufferAccess *read = nil, *write = nil;
-    for (RNBufferAccess *access in scan->bufferAccesses) {
+    assert(scan && scan->accessCount == 2);
+    const RNBufferAccess *read = NULL, *write = NULL;
+    for (NSUInteger i = 0; i < scan->accessCount; i++) {
+        const RNBufferAccess *access = &scan->bufferAccesses[i];
         if (access->write) write = access;
         else read = access;
     }
@@ -3904,7 +4512,7 @@ static void test_buffer_range_hazards(void) {
     assert(rn_reserve_buffer(mixed, sourceA, NO));
     assert(rn_reserve_buffer_range(mixed, shared, NO, 0, 64));
     assert(rn_reserve_buffer(mixed, sourceA, NO));
-    assert(mixed->bufferAccesses.count == 2);
+    assert(mixed->accessCount == 2);
     rn_test_frame_pair_availability(mixed, between, YES);
     assert(rn_reserve_buffer(mixed, shared, NO));
     assert(rn_reserve_buffer(mixed, shared, NO));
@@ -3912,7 +4520,7 @@ static void test_buffer_range_hazards(void) {
     rn_test_frame_pair_availability(mixed, adjacentRead, YES);
     assert(rn_reserve_buffer(mixed, shared, YES));
     assert(rn_reserve_buffer(mixed, shared, YES));
-    assert(mixed->bufferAccesses.count == 4);
+    assert(mixed->accessCount == 4);
     rn_test_frame_pair_availability(mixed, adjacentRead, NO);
 
     RNFrameResources *zero = rn_test_buffer_fill_frame(shared, 512, 0);
@@ -3920,8 +4528,8 @@ static void test_buffer_range_hazards(void) {
 
     shared->implicitZeroDone = NO;
     RNFrameResources *implicitZero = rn_test_buffer_fill_frame(shared, 256, 256);
-    assert(implicitZero && implicitZero->bufferAccesses.count == 1);
-    assert(!((RNBufferAccess *)implicitZero->bufferAccesses[0])->exact);
+    assert(implicitZero && implicitZero->accessCount == 1);
+    assert(!implicitZero->bufferAccesses[0].exact);
     rn_test_frame_pair_availability(write0, implicitZero, NO);
     shared->implicitZeroDone = YES;
 
@@ -3957,8 +4565,8 @@ static void test_buffer_range_hazards(void) {
     // command will report the invalid range at execution; the planner must not
     // treat it as a precise empty or clipped access.
     RNFrameResources *invalid = rn_test_buffer_fill_frame(shared, 4090, 16);
-    assert(invalid && invalid->bufferAccesses.count == 1);
-    assert(!((RNBufferAccess *)invalid->bufferAccesses[0])->exact);
+    assert(invalid && invalid->accessCount == 1);
+    assert(!invalid->bufferAccesses[0].exact);
     rn_test_frame_pair_availability(write0, invalid, NO);
 
     // Distinct buffer objects can reuse the same range once their heap
@@ -3991,7 +4599,7 @@ static void test_buffer_range_hazards(void) {
     selfDisjoint->doff = 512;
     selfDisjoint->size = 256;
     RNFrameResources *selfFrame = rn_frame_resources(@[selfDisjoint]);
-    assert(selfFrame && selfFrame->bufferAccesses.count == 2);
+    assert(selfFrame && selfFrame->accessCount == 2);
     for (RedNaviMTLBuffer *buffer in @[sourceA, sourceB, shared, sink]) buffer->b = NULL;
 }
 
@@ -4024,16 +4632,15 @@ static void test_sparse_draw_masks_and_nocopy(void) {
     NSSet *used = [cb noCopyBuffersUsedFrom:0];
     assert(used.count == 3 && [used containsObject:vbuf29] && [used containsObject:vbuf2] && [used containsObject:texelBacking]);
 
-    // Check g_nocopy_active atomic tracking when a buffer explicitly leaves noCopyBuffers.
+    // Revocation invalidates a binding, not the need to reject it on retry.
     const unsigned before = atomic_load_explicit(&g_nocopy_active, memory_order_acquire);
-    RedNaviMTLBuffer *tracked = [RedNaviMTLBuffer new];
-    @synchronized([RedNaviMTLBuffer class]) {
-        tracked->trackedNoCopy = YES;
-        atomic_fetch_add_explicit(&g_nocopy_active, 1, memory_order_release);
-        [[RedNaviMTLBuffer noCopyBuffers] addObject:tracked];
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *tracked = [RedNaviMTLBuffer new];
+        [tracked trackCallerStorage];
+        [tracked markCallerMemoryGone];
+        assert(tracked->userGone && !tracked.contents);
+        assert(atomic_load_explicit(&g_nocopy_active, memory_order_acquire) == before + 1);
     }
-    assert(atomic_load_explicit(&g_nocopy_active, memory_order_acquire) == before + 1);
-    [tracked markCallerMemoryGone];
     assert(atomic_load_explicit(&g_nocopy_active, memory_order_acquire) == before);
 }
 
@@ -5424,6 +6031,899 @@ static int hazard_graph_main(const char *dir) {
     }
 }
 
+static void test_buffer_initial_contents(id<MTLCommandQueue> queue) {
+    enum { bytes = 64 * 1024 };
+    id<MTLDevice> device = queue.device;
+    void *input = NULL;
+    assert(!posix_memalign(&input, (size_t)getpagesize(), bytes));
+    for (unsigned i = 0; i < bytes; i++) ((uint8_t *)input)[i] = (uint8_t)(i * 19 + (i >> 8));
+    NSData *saved = [NSData dataWithBytes:input length:bytes];
+    id<MTLBuffer> shared = [device newBufferWithBytes:input length:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> managed = [device newBufferWithBytes:input length:bytes options:MTLResourceStorageModeManaged];
+    id<MTLBuffer> local = [device newBufferWithBytes:input length:bytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> host = [device newBufferWithBytesNoCopy:input length:bytes options:MTLResourceStorageModeShared
+        deallocator:^(void *p, NSUInteger n) { assert(n == bytes); free(p); }];
+    assert(shared && managed && local && host && host.contents == input);
+    memset(input, 0x65, bytes);
+    assert(!memcmp(shared.contents, saved.bytes, bytes) && !memcmp(managed.contents, saved.bytes, bytes));
+    RedNaviMTLBuffer *shadowed = (id)managed;
+    if (shadowed->cpuShadow) {
+        // Discard an encoded upload, with another CPU write pending. The
+        // next submission still needs the entire initial contents.
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
+        assert(batch);
+        assert([RedNaviMTLBuffer flushDirtyManagedInBatch:batch] == 1 && !shadowed->hasDirtyRange_);
+        [managed didModifyRange:NSMakeRange(32, 16)];
+        rn_vk_render_batch_abort(batch);
+        assert(shadowed->hasDirtyRange_ && !shadowed->dirtyLo_ && shadowed->dirtyHi_ == bytes);
+    }
+    id<MTLBuffer> out = [device newBufferWithLength:4 * bytes options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    NSUInteger offset = 0;
+    for (id<MTLBuffer> source in @[shared, managed, local, host]) {
+        [blit copyFromBuffer:source sourceOffset:0 toBuffer:out destinationOffset:offset size:bytes];
+        offset += bytes;
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    const uint8_t *result = out.contents;
+    for (unsigned i = 0; i < 3; i++) assert(!memcmp(result + i * bytes, saved.bytes, bytes));
+    for (unsigned i = 3 * bytes; i < 4 * bytes; i++) assert(result[i] == 0x65);
+    if (shadowed->cpuShadow) assert(!shadowed->hasDirtyRange_);
+}
+
+static void test_managed_upload_retry(id<MTLDevice> device) {
+    enum { bytes = 64 * 1024, count = 8 };
+    rn_vk *vk = rn_vk_shared();
+    RedNaviMTLBuffer *buffers[count];
+    for (unsigned i = 0; i < count; i++) {
+        buffers[i] = (id)[device newBufferWithLength:bytes options:MTLResourceStorageModeManaged];
+        assert(buffers[i] && buffers[i].contents);
+        if (!buffers[i]->cpuShadow) {
+            assert(!rn_env_flags()->privateVram || !rn_env_flags()->managedVram);
+            return;
+        }
+        memset(buffers[i].contents, 0x35 + i, bytes);
+        [buffers[i] didModifyRange:NSMakeRange(4, 8)];
+    }
+    // More than four first writes spill the inline initialization log.
+    // Aborting must undo all of them, including a second CPU modification.
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+    assert(batch && [RedNaviMTLBuffer flushDirtyManagedInBatch:batch] == 1);
+    [buffers[0] didModifyRange:NSMakeRange(12, 4)];
+    rn_vk_render_batch_abort(batch);
+    assert(atomic_load(&g_managed_dirty) == count);
+    for (unsigned i = 0; i < count; i++) {
+        assert(buffers[i]->dirtyLo_ == 4 && buffers[i]->dirtyHi_ == (i ? 12 : 16));
+    }
+    uint64_t serial = rn_vk_submitted_serial(vk);
+    assert([RedNaviMTLBuffer flushDirtyManagedSync:vk] && rn_vk_submitted_serial(vk) == serial + 1);
+    assert([RedNaviMTLBuffer flushDirtyManagedSync:vk] && rn_vk_submitted_serial(vk) == serial + 1);
+    id<MTLBuffer> out = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    assert(out && out.contents);
+    for (unsigned i = 0; i < count; i++) {
+        assert(rn_vk_buffer_copy(vk, buffers[i]->b, 0, ((RedNaviMTLBuffer *)out)->b, 0, bytes));
+        const uint8_t *p = out.contents;
+        for (unsigned j = 0; j < bytes; j++) assert(p[j] == (j >= 4 && j < (i ? 12 : 16) ? 0x35 + i : 0));
+    }
+    // A global upload can include a buffer absent from this frame's records.
+    __weak RedNaviMTLBuffer *weak;
+    @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *owner =
+            (id)[device newBufferWithLength:bytes options:MTLResourceStorageModeManaged];
+        assert(owner && owner->cpuShadow);
+        [owner didModifyRange:NSMakeRange(0, bytes)];
+        weak = owner;
+        batch = rn_vk_render_batch_begin_async(vk);
+        assert(batch && [RedNaviMTLBuffer flushDirtyManagedInBatch:batch] == 1);
+        assert(!rn_vk_render_batch_submit(batch));
+    }
+    @autoreleasepool { assert(weak); }
+    assert(!rn_vk_render_batch_retire(batch) && !weak && !atomic_load(&g_managed_dirty));
+}
+
+static void test_managed_no_copy(id<MTLCommandQueue> queue) {
+    enum { bytes = 64 * 1024 };
+    void *pages = NULL;
+    assert(!posix_memalign(&pages, (size_t)getpagesize(), bytes));
+    memset(pages, 0x61, bytes);
+    id<MTLBuffer> host = [queue.device newBufferWithBytesNoCopy:pages length:bytes options:MTLResourceStorageModeManaged
+        deallocator:^(void *p, NSUInteger n) { assert(n == bytes); free(p); }];
+    assert(host && host.contents == pages && host.storageMode == MTLStorageModeManaged);
+    memset(pages, 0x92, bytes);
+    [host didModifyRange:NSMakeRange(0, bytes)];
+    id<MTLBuffer> out = [queue.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:host sourceOffset:0 toBuffer:out destinationOffset:0 size:bytes];
+    [blit fillBuffer:host range:NSMakeRange(8, 16) value:0x58];
+    [blit synchronizeResource:host];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    const uint8_t *read = out.contents, *published = host.contents;
+    for (unsigned i = 0; i < bytes; i++) {
+        assert(read[i] == 0x92);
+        assert(published[i] == (i >= 8 && i < 24 ? 0x58 : 0x92));
+    }
+}
+
+static void test_no_copy_lifetime(id<MTLCommandQueue> queue) {
+    const size_t bytes = 128u << 10;
+    void *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(pages != MAP_FAILED);
+    dispatch_semaphore_t released = dispatch_semaphore_create(0);
+    __block atomic_uint calls = 0;
+    BOOL imported;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        @autoreleasepool {
+            id<MTLBuffer> buffer = [queue.device newBufferWithBytesNoCopy:pages length:bytes options:0
+                deallocator:^(void *p, NSUInteger n) {
+                    assert(!atomic_fetch_add(&calls, 1) && p == pages && n == bytes);
+                    const uint8_t *data = p;
+                    for (size_t i = 0; i < n; i++) assert(data[i] == (i < 16 || i >= n - 4 ? 0 : 0x83));
+                    assert(!munmap(p, n));
+                    dispatch_semaphore_signal(released);
+                }];
+            assert(buffer && buffer.contents == pages);
+            imported = ((RedNaviMTLBuffer *)buffer)->userZeroCopy;
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit fillBuffer:buffer range:NSMakeRange(16, bytes - 20) value:0x83];
+            [blit endEncoding];
+        }
+        assert(!atomic_load(&calls));
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    assert(!dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    assert(atomic_load(&calls) == 1);
+    printf("No-copy deallocator after writeback (%s): PASS\n", imported ? "imported" : "mirror");
+}
+
+static void test_no_copy_ranges(id<MTLCommandQueue> queue) {
+    if (rn_env_flags()->noCopyHostImport && rn_vk_supports_host_buffer_import(rn_vk_shared())) return;
+    const NSUInteger page = getpagesize(), bytes = 16 * page;
+    uint8_t *pages = mmap(NULL, 2 * bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(pages != MAP_FAILED);
+    memset(pages, 0x88, 2 * bytes);
+    uint8_t *dst = pages + bytes;
+    id<MTLBuffer> input = [queue.device newBufferWithBytesNoCopy:pages length:bytes options:0 deallocator:nil];
+    id<MTLBuffer> output = [queue.device newBufferWithBytesNoCopy:dst length:bytes options:0 deallocator:nil];
+    RedNaviMTLBuffer *a = (id)input, *b = (id)output;
+    assert(a && b && a->callerBacked && b->callerBacked && !a->userZeroCopy && !b->userZeroCopy);
+    NSMutableData *expected = [NSMutableData dataWithLength:bytes];
+    uint8_t *want = expected.mutableBytes;
+    id<MTLEvent> event = [queue.device newEvent];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    const unsigned count = RN_VK_BUFFER_COPY_REGIONS + 5;
+    for (unsigned i = 0; i < count; i++)
+        [blit copyFromBuffer:input sourceOffset:i * 32 toBuffer:output destinationOffset:16 + i * 16 size:8];
+    [blit copyFromBuffer:input sourceOffset:bytes - 8 toBuffer:output destinationOffset:bytes - 12 size:8];
+    [blit endEncoding];
+    [cb encodeSignalEvent:event value:1];
+    [cb encodeWaitForEvent:event value:1];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:output sourceOffset:16 toBuffer:output destinationOffset:18 size:8];
+    [blit fillBuffer:output range:NSMakeRange(31, 5) value:0x37];
+    [blit endEncoding];
+    // CPU writes after encoding must be visible, including the unmodified
+    // holes. Neither endpoint may access an unrelated protected page.
+    for (NSUInteger i = 0; i < bytes; i++) pages[i] = (uint8_t)(i * 11 + (i >> 8));
+    memset(dst, 0x56, bytes);
+    memcpy(want, dst, bytes);
+    for (unsigned i = 0; i < count; i++) memcpy(want + 16 + 16 * i, pages + 32 * i, 8);
+    memcpy(want + bytes - 12, pages + bytes - 8, 8);
+    memmove(want + 18, want + 16, 8);
+    memset(want + 31, 0x37, 5);
+    assert(!mprotect(pages + 2 * page, page, PROT_NONE) && !mprotect(dst + 2 * page, page, PROT_NONE));
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(!mprotect(pages + 2 * page, page, PROT_READ | PROT_WRITE) && !mprotect(dst + 2 * page, page, PROT_READ | PROT_WRITE));
+    assert(cb.status == MTLCommandBufferStatusCompleted && !a->userGone && !b->userGone && !memcmp(dst, want, bytes));
+
+    // A rejected tail must not publish an earlier fill from the abandoned segment.
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit fillBuffer:output range:NSMakeRange(4, 16) value:0xa9];
+    [blit copyFromBuffer:input sourceOffset:0 toBuffer:output destinationOffset:bytes - 4 size:8];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusError && !memcmp(dst, want, bytes));
+
+    // Revoke permission after a successful VM-cache lookup. A read-only
+    // page late in the range must not cause a partial publication.
+    assert(rn_range_live(dst, bytes, true));
+    assert(!mprotect(dst + 12 * page, page, PROT_READ));
+    const long ro = atomic_load(&g_nocopy_ro);
+    memset(rn_vk_buffer_contents(b->b), 0x39, bytes);
+    assert(!rn_sync_no_copy_range(b, NO, 0, bytes));
+    assert(atomic_load(&g_nocopy_ro) == ro + 1 && !b->userGone && !memcmp(dst, want, bytes));
+
+    // A later destination can invalidate a segment, not just the last
+    // chunk of a single fill. Neither another buffer nor a prefix may leak.
+    NSData *saved = [NSData dataWithBytes:pages length:bytes];
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit fillBuffer:input range:NSMakeRange(32, 16) value:0xa3];
+    [blit fillBuffer:output range:NSMakeRange(0, 16) value:0xec];
+    [blit copyFromBuffer:input sourceOffset:0 toBuffer:output destinationOffset:12 * page size:16];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusError && !b->userGone);
+    assert(!memcmp(pages, saved.bytes, bytes) && !memcmp(dst, want, bytes));
+    // An ordinary shared destination is visible immediately, before the
+    // mirrored writeback. Reject the entire segment before either blit runs.
+    id<MTLBuffer> direct = [queue.device newBufferWithLength:64 options:0];
+    assert(direct.contents);
+    memset(direct.contents, 0xcb, 64);
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:input sourceOffset:0 toBuffer:direct destinationOffset:0 size:64];
+    [blit fillBuffer:output range:NSMakeRange(12 * page, 16) value:0xad];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusError && !b->userGone);
+    for (unsigned i = 0; i < 64; i++) assert(((uint8_t *)direct.contents)[i] == 0xcb);
+    // A compute barrier is not a publication boundary. It must not turn
+    // exact blit ranges into whole-buffer shader bindings.
+    for (unsigned retry = 0; retry < 2; retry++) {
+        cb = [queue commandBuffer];
+        blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:input sourceOffset:0 toBuffer:direct destinationOffset:0 size:64];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> barrier = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [barrier memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [barrier endEncoding];
+        blit = [cb blitCommandEncoder];
+        const NSUInteger off = (retry ? 11 : 12) * page;
+        [blit fillBuffer:output range:NSMakeRange(off, 16) value:0xad];
+        [blit endEncoding];
+        if (retry) assert(!mprotect(dst + 5 * page, page, PROT_NONE));
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (retry) {
+            assert(!mprotect(dst + 5 * page, page, PROT_READ | PROT_WRITE));
+            assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(direct.contents, pages, 64));
+            memset(want + off, 0xad, 16);
+        } else {
+            assert(cb.status == MTLCommandBufferStatusError);
+            for (unsigned i = 0; i < 64; i++) assert(((uint8_t *)direct.contents)[i] == 0xcb);
+        }
+        assert(!b->userGone && !memcmp(dst, want, bytes));
+    }
+    assert(!mprotect(dst + 12 * page, page, PROT_READ | PROT_WRITE));
+    assert(rn_sync_no_copy_range(b, NO, bytes - 1, 1));
+    want[bytes - 1] = 0x39;
+    assert(!memcmp(dst, want, bytes));
+
+    // Force multiple vectors. Change the gaps after encoding to catch an
+    // implementation that publishes the bounding rectangle of a vector.
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    for (unsigned i = 0; i < 1024; i++) {
+        const unsigned off = (i * 113 % 1024) * 32;
+        [blit copyFromBuffer:input sourceOffset:off toBuffer:output destinationOffset:32 * i size:16];
+        memcpy(want + 32 * i, pages + off, 16);
+        memset(dst + 32 * i + 16, i, 16);
+        memset(want + 32 * i + 16, i, 16);
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(dst, want, bytes));
+    // Even a dense shuffled read must not bridge a whole untouched page.
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    for (unsigned i = 0; i < 64; i++) {
+        const NSUInteger from = (i % 2) * 2 * page + (i / 2) * (page / 32);
+        [blit copyFromBuffer:input sourceOffset:from toBuffer:output destinationOffset:i * (page / 32) size:page / 32];
+        memcpy(want + i * (page / 32), pages + from, page / 32);
+    }
+    [blit endEncoding];
+    assert(!mprotect(pages + page, page, PROT_NONE));
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(dst, want, bytes));
+    // Losing the source after encoding must not turn yesterday's mirror
+    // into a successful copy. The next command cannot resurrect it either.
+    assert(rn_range_live(pages, bytes, true));
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        cb = [queue commandBuffer];
+        blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:input sourceOffset:0 toBuffer:output destinationOffset:0 size:page * 2];
+        [blit endEncoding];
+        if (!attempt) assert(!mprotect(pages + page, page, PROT_NONE));
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && a->userGone && !a->userPtr && !a.contents);
+        assert(!memcmp(dst, want, bytes));
+    }
+    [b markCallerMemoryGone];
+    assert(!munmap(pages, bytes * 2));
+}
+
+// A truncated file still has a read/write VM entry. A later inaccessible
+// page must not let the first fill escape, even after a VM cache hit.
+static void test_no_copy_truncated_file(id<MTLCommandQueue> queue) {
+    if (rn_env_flags()->noCopyHostImport && rn_vk_supports_host_buffer_import(rn_vk_shared())) return;
+    const size_t page = getpagesize(), bytes = 4 * page;
+    for (int write = 1; write >= 0; write--) @autoreleasepool {
+        FILE *file = tmpfile();
+        assert(file && !ftruncate(fileno(file), bytes));
+        uint8_t *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+        assert(p != MAP_FAILED);
+        memset(p, 0x61, bytes);
+        id<MTLBuffer> client = [queue.device newBufferWithBytesNoCopy:p length:bytes options:0 deallocator:nil];
+        id<MTLBuffer> out = [queue.device newBufferWithLength:64 options:0];
+        assert(client && out.contents);
+        memset(out.contents, 0x53, 64);
+        assert(rn_range_live(p, bytes, true));
+        for (unsigned attempt = 0; attempt < 2; attempt++) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (write) {
+                [blit fillBuffer:client range:NSMakeRange(4, 16) value:0x15];
+                [blit fillBuffer:client range:NSMakeRange(3 * page, 16) value:0x38];
+            } else {
+                p[0] = 0x81;
+                [blit copyFromBuffer:client sourceOffset:0 toBuffer:out destinationOffset:0 size:16];
+                [blit copyFromBuffer:client sourceOffset:3 * page toBuffer:out destinationOffset:0 size:64];
+            }
+            [blit endEncoding];
+            assert(!ftruncate(fileno(file), attempt ? bytes : 2 * page));
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusError);
+            for (unsigned i = 0; i < 64; i++) assert(p[i] == (!write && !i ? 0x81 : 0x61) && ((uint8_t *)out.contents)[i] == 0x53);
+            if (!write) assert(*(uint8_t *)rn_vk_buffer_contents(((RedNaviMTLBuffer *)client)->b) == 0x61);
+            assert(((RedNaviMTLBuffer *)client)->userGone && !client.contents);
+        }
+        assert(!munmap(p, bytes) && !fclose(file));
+    }
+}
+
+// A Vulkan import can retain pinned storage even after its caller loses the
+// mapping. Stand in for those pinned pages with independent SwiftShader storage.
+static void test_no_copy_import_validation(id<MTLCommandQueue> queue) {
+    const NSUInteger page = getpagesize(), bytes = 2 * page;
+    uint8_t *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(p != MAP_FAILED);
+    memset(p, 0x62, bytes);
+    rn_vk_buffer *pinned = rn_vk_buffer_create_initialized(rn_vk_shared(), bytes, p);
+    RedNaviMTLBuffer *client = [[RedNaviMTLBuffer alloc] initWithDevice:queue.device length:bytes
+        options:0 imported:pinned userPtr:p deallocator:nil];
+    id<MTLBuffer> out = [queue.device newBufferWithLength:64 options:0];
+    assert(client && client->userZeroCopy && out.contents);
+    memset(out.contents, 0x91, 64);
+    for (unsigned i = 0; i < 3; i++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!i) [blit fillBuffer:(id)client range:NSMakeRange(page, 64) value:0x84];
+        else [blit copyFromBuffer:(id)client sourceOffset:page toBuffer:out destinationOffset:0 size:64];
+        [blit endEncoding];
+        assert(!mprotect(p + page, page, i == 0 ? PROT_READ : i == 1 ? PROT_NONE : PROT_READ | PROT_WRITE));
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && client->userGone == (i != 0));
+        for (unsigned j = 0; j < 64; j++) {
+            assert(((uint8_t *)rn_vk_buffer_contents(pinned))[page + j] == 0x62);
+            assert(((uint8_t *)out.contents)[j] == 0x91);
+        }
+    }
+    assert(!munmap(p, bytes));
+}
+
+static void test_import_owner(id<MTLDevice> device) {
+    const NSUInteger bytes = getpagesize();
+    uint8_t *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(p != MAP_FAILED);
+    for (unsigned gone = 0; gone < 2; gone++) {
+        __block atomic_uint calls = 0;
+        @autoreleasepool {
+            rn_vk_buffer *pinned = rn_vk_buffer_create_initialized(rn_vk_shared(), bytes, p);
+            __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *client =
+                [[RedNaviMTLBuffer alloc] initWithDevice:device length:bytes options:0 imported:pinned
+                    userPtr:p deallocator:^(void *ptr, NSUInteger n) {
+                        assert(ptr == p && n == bytes);
+                        atomic_fetch_add(&calls, 1);
+                    }];
+            assert(client && client->userZeroCopy);
+            if (gone) [client markCallerMemoryGone];
+            assert(!atomic_load(&calls));
+        }
+        // The VkBuffer owns the callback, but revocation must still cancel
+        // it: the original address may already belong to somebody else.
+        assert(atomic_load(&calls) == !gone);
+    }
+    assert(!munmap(p, bytes));
+    puts("No-copy simulated import owner and revocation: PASS");
+}
+
+// The same address and protection do not prove ownership. Remap one
+// page to a different offset of the same live VM object after recording.
+static void test_no_copy_replaced_page(id<MTLCommandQueue> queue) {
+    const size_t page = getpagesize(), bytes = 3 * page;
+    for (unsigned mode = 0; mode < 4; mode++) {
+        uint8_t *p = mmap(NULL, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(p != MAP_FAILED);
+        memset(p, 0x6a, bytes);
+        memset(p + bytes, 0x9c, page);
+        __block atomic_uint calls = 0;
+        @autoreleasepool {
+            void (^release)(void *, NSUInteger) = ^(void *ptr, NSUInteger n) { atomic_fetch_add(&calls, 1); };
+            id<MTLBuffer> client;
+            if (mode & 2) {
+                rn_vk_buffer *pin = rn_vk_buffer_create_initialized(rn_vk_shared(), bytes, p);
+                client = (id)[[RedNaviMTLBuffer alloc] initWithDevice:queue.device length:bytes options:0
+                    imported:pin userPtr:p deallocator:release];
+            } else {
+                client = [queue.device newBufferWithBytesNoCopy:p length:bytes options:0 deallocator:release];
+            }
+            id<MTLBuffer> out = [queue.device newBufferWithLength:32 options:0];
+            assert(client && out.contents && rn_range_live(p, bytes, true));
+            memset(out.contents, 0x5f, 32);
+            for (unsigned retry = 0; retry < 2; retry++) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit fillBuffer:out range:NSMakeRange(0, 16) value:0x1f];
+                if (mode & 1) [blit fillBuffer:client range:NSMakeRange(page, 16) value:0x82];
+                else [blit copyFromBuffer:client sourceOffset:page toBuffer:out destinationOffset:16 size:16];
+                [blit endEncoding];
+                if (!retry) {
+                    mach_vm_address_t target = (uintptr_t)(p + page);
+                    vm_prot_t cur, max;
+                    assert(mach_vm_remap(mach_task_self(), &target, page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                        mach_task_self(), (uintptr_t)(p + bytes), FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS);
+                    assert(target == (uintptr_t)(p + page) && cur == (VM_PROT_READ | VM_PROT_WRITE));
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusError && !client.contents);
+                for (unsigned i = 0; i < 32; i++) assert(((uint8_t *)out.contents)[i] == 0x5f && p[page + i] == 0x9c);
+            }
+        }
+        assert(!atomic_load(&calls));
+        assert(!munmap(p, bytes + page));
+    }
+}
+
+static void test_no_copy_indirect_range(id<MTLCommandQueue> queue) {
+    const NSUInteger page = getpagesize(), length = 3 * page, offset = page - sizeof(uint32_t);
+    uint8_t *memory = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(memory != MAP_FAILED);
+    MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    d.inheritPipelineState = d.inheritBuffers = YES;
+    id<MTLIndirectCommandBuffer> slots = [queue.device newIndirectCommandBufferWithDescriptor:d maxCommandCount:3 options:0];
+    id<MTLBuffer> buffer = [queue.device newBufferWithBytesNoCopy:memory length:length options:0 deallocator:nil];
+    assert(slots && buffer);
+    RedNaviMTLBuffer *client = (id)buffer;
+    if (!client->userZeroCopy) {
+        assert(!mprotect(memory + 2 * page, page, PROT_NONE));
+        for (unsigned i = 0; i < 4; i++) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (i == 1) {
+                // A preceding producer must retire before the CPU consumes the range.
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit fillBuffer:buffer range:NSMakeRange(offset, sizeof(uint32_t)) value:0];
+                [blit endEncoding];
+            }
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc executeCommandsInBuffer:slots indirectBuffer:buffer indirectBufferOffset:offset];
+            [enc endEncoding];
+            RNICBRangeRead *read = ((RedNaviMTLCommandBuffer *)cb)->records[i == 1];
+            assert([read isKindOfClass:[RNICBRangeRead class]]);
+            if (i < 2) {
+                MTLIndirectCommandBufferExecutionRange selected = {2, 1};
+                memcpy(memory + offset, &selected, sizeof(selected));
+            } else if (i == 2) assert(!mprotect(memory + page, page, PROT_NONE));
+            else assert(!mprotect(memory + page, page, PROT_READ | PROT_WRITE));
+            const uint64_t serial = rn_vk_submitted_serial(rn_vk_shared());
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (i >= 2) {
+                assert(cb.status == MTLCommandBufferStatusError && client->userGone);
+                continue;
+            }
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(NSEqualRanges(read->execution->range, NSMakeRange(i ? 0 : 2, 1)));
+            if (!i) assert(rn_vk_submitted_serial(rn_vk_shared()) == serial);
+        }
+    }
+    [client markCallerMemoryGone];
+    assert(!munmap(memory, length));
+}
+
+static void test_no_copy_order(id<MTLCommandQueue> queue) {
+    if (!rn_async_frames_enabled()) return;
+    const size_t page = getpagesize();
+    uint8_t *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(p != MAP_FAILED);
+    id<MTLBuffer> client = [queue.device newBufferWithBytesNoCopy:p length:page options:0
+        deallocator:^(void *ptr, NSUInteger n) { assert(!munmap(ptr, n)); }];
+    id<MTLBuffer> out = [queue.device newBufferWithLength:32 options:0];
+    assert(client && out.contents);
+    if (((RedNaviMTLBuffer *)client)->userZeroCopy) return;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:client sourceOffset:0 toBuffer:out destinationOffset:0 size:32];
+    [blit endEncoding];
+    // Hold a frame in the ring until the copy reaches its drain. The
+    // backing must be read at execution, not at encoding or reservation.
+    RNFrameResources *older = rn_frame_enter([RNFrameResources new]);
+    assert(older);
+    [cb commit];
+    BOOL waiting = NO;
+    for (unsigned i = 0; !waiting && i < 2000; i++) {
+        [frameCondition lock];
+        waiting = synchronousWaiters != 0;
+        [frameCondition unlock];
+        if (!waiting) usleep(1000);
+    }
+    assert(waiting && cb.status == MTLCommandBufferStatusCommitted && !*(uint8_t *)out.contents);
+    // A second short command may not overtake the queued copy, even if
+    // the ring drains before the worker can claim the synchronous slot.
+    id<MTLCommandBuffer> later = [queue commandBuffer];
+    blit = [later blitCommandEncoder];
+    [blit fillBuffer:client range:NSMakeRange(0, 32) value:0x4c];
+    [blit endEncoding];
+    [later commit];
+    assert(later.status == MTLCommandBufferStatusCommitted && !p[0]);
+    memset(p, 0x97, 32);
+    rn_frame_leave(older);
+    [later waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && later.status == MTLCommandBufferStatusCompleted);
+    for (unsigned i = 0; i < 32; i++) assert(((uint8_t *)out.contents)[i] == 0x97 && p[i] == 0x4c);
+}
+
+static void test_lost_texture_read(id<MTLCommandQueue> queue, id<MTLTexture> texture) {
+    id<MTLBuffer> out = [queue.device newBufferWithLength:64 options:0];
+    assert(out.contents);
+    memset(out.contents, 0x71, 64);
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(16, 1, 1) toBuffer:out destinationOffset:0
+          destinationBytesPerRow:64 destinationBytesPerImage:0];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError);
+        for (unsigned i = 0; i < 64; i++) assert(((uint8_t *)out.contents)[i] == 0x71);
+    }
+}
+
+static void test_no_copy_textures(id<MTLCommandQueue> queue) {
+    if (rn_env_flags()->noCopyHostImport && rn_vk_supports_host_buffer_import(rn_vk_shared())) return;
+    id<MTLDevice> device = queue.device;
+    const size_t page = getpagesize(), bytes = 4u << 20;
+    uint8_t *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(pages != MAP_FAILED);
+    memset(pages, 0x36, bytes);
+    assert(rn_range_live(pages, bytes, true) && !mprotect(pages + bytes - page, page, PROT_NONE));
+    assert(![device newBufferWithBytesNoCopy:pages length:bytes options:0 deallocator:nil]);
+    assert(!mprotect(pages + bytes - page, page, PROT_READ | PROT_WRITE));
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:1024 height:1024 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    RedNaviMTLTexture *client = rn_texture_over_bytes(device, desc, pages, bytes, 0, 4096, nil);
+    assert(client && client->srcSynced && !memcmp(rn_vk_image_staging(client->img), pages, bytes));
+    [client syncFromBuffer];
+    memset(pages, 0x63, bytes);
+    [client syncFromBuffer];
+    assert(!memcmp(rn_vk_image_staging(client->img), pages, bytes));
+    // Revoke a sampled row inside a cached mapping. No worker may dereference
+    // it directly, and a failed scan must leave the old plane intact.
+    assert(rn_range_live(pages, bytes, true));
+    const size_t bad = (client->srcPhase % RN_CLIENT_SAMPLE_STEP * 4096) & ~(page - 1);
+    assert(!mprotect(pages + bad, page, PROT_NONE));
+    [client syncFromBuffer];
+    assert(!client->srcRaw && !mprotect(pages + bad, page, PROT_READ | PROT_WRITE));
+    assert(!memcmp(rn_vk_image_staging(client->img), pages, bytes));
+    test_lost_texture_read(queue, (id)client);
+    assert(!mprotect(pages, page, PROT_NONE));
+    assert(!rn_texture_over_bytes(device, desc, pages, bytes, 0, 4096, nil));
+    assert(!mprotect(pages, page, PROT_READ | PROT_WRITE));
+
+    // Even a page outside this frame's rotating sample must be live.
+    desc.width = page / 4;
+    desc.height = bytes / page;
+    client = rn_texture_over_bytes(device, desc, pages, bytes, 0, page, nil);
+    assert(client && rn_range_live(pages, bytes, false));
+    assert(!mprotect(pages + page, page, PROT_NONE));
+    assert(![client syncFromBuffer] && !client->srcRaw);
+    assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
+    assert(!memcmp(rn_vk_image_staging(client->img), pages, bytes));
+
+    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:pages length:5 * page options:0 deallocator:nil];
+    desc.width = 16;
+    desc.height = 3;
+    id<MTLTexture> linear = [buffer newTextureWithDescriptor:desc offset:0 bytesPerRow:2 * page];
+    assert(linear);
+    uint8_t patch[3 * 64], result[sizeof(patch)];
+    memset(patch, 0x48, sizeof(patch));
+    const MTLRegion rect = MTLRegionMake2D(0, 0, 16, 3);
+    assert(rn_range_live(pages, 5 * page, true));
+    assert(!mprotect(pages + page, page, PROT_NONE)); // padding only
+    [linear getBytes:result bytesPerRow:64 fromRegion:rect mipmapLevel:0];
+    for (size_t i = 0; i < sizeof(result); i++) assert(result[i] == 0x63);
+    assert(!mprotect(pages + 4 * page, page, PROT_READ));
+    [linear replaceRegion:rect mipmapLevel:0 withBytes:patch bytesPerRow:64];
+    for (size_t y = 0; y < 3; y++) assert(pages[y * 2 * page] == 0x63);
+    assert(!mprotect(pages + 4 * page, page, PROT_READ | PROT_WRITE));
+    [linear replaceRegion:rect mipmapLevel:0 withBytes:patch bytesPerRow:64];
+    assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
+    for (size_t i = 0; i < 5 * page; i++) assert(pages[i] == (i % (2 * page) < 64 ? 0x48 : 0x63));
+    pages[2 * page + 4] = 0x82;
+    patch[68] = 0x82;
+    [linear getBytes:result bytesPerRow:64 fromRegion:rect mipmapLevel:0];
+    assert(!memcmp(result, patch, sizeof(patch)));
+    // Copy down one row inside the same backing buffer. The second source
+    // row must be captured before the first destination row replaces it.
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:2 * page sourceBytesPerImage:0
+                  sourceSize:MTLSizeMake(16, 2, 1) toTexture:linear destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 1, 0)];
+        [blit endEncoding];
+        if (!attempt) assert(!mprotect(pages + 4 * page, page, PROT_READ));
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == (attempt ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError));
+        if (!attempt) assert(!mprotect(pages + 4 * page, page, PROT_READ | PROT_WRITE));
+        else memmove(patch + 64, patch, 128);
+        for (unsigned i = 0; i < 3; i++) assert(!memcmp(pages + i * 2 * page, patch + i * 64, 64));
+    }
+    // A view and the backing buffer alias, even with an intervening guard
+    // page. Later reads in this segment must see the earlier fills and copies.
+    id<MTLTexture> view = [linear newTextureViewWithPixelFormat:desc.pixelFormat];
+    id<MTLBuffer> readback = [device newBufferWithLength:sizeof(result) options:0];
+    assert(view && readback.contents);
+    assert(!mprotect(pages + page, page, PROT_NONE));
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit fillBuffer:buffer range:NSMakeRange(4, 12) value:0xee];
+    [blit copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1, 0, 0)
+              sourceSize:MTLSizeMake(3, 1, 1) toTexture:linear destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(3, 1, 0)];
+    [blit copyFromTexture:linear sourceSlice:0 sourceLevel:0 sourceOrigin:rect.origin sourceSize:rect.size
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:0];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
+    memset(patch + 4, 0xee, 12);
+    memset(patch + 64 + 12, 0xee, 12);
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(readback.contents, patch, sizeof(patch)));
+    for (unsigned i = 0; i < 3; i++) assert(!memcmp(pages + i * 2 * page, patch + i * 64, 64));
+    uint32_t green = 0xff00ff00;
+    [view replaceRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0 withBytes:&green bytesPerRow:4];
+    assert(!memcmp(pages + 4 * page + 8, &green, 4));
+    assert(rn_range_live(pages, 5 * page, false));
+    assert(!mprotect(pages + 4 * page, page, PROT_NONE));
+    test_lost_texture_read(queue, linear);
+    assert(!munmap(pages, bytes));
+    memset(result, 0x4a, sizeof(result));
+    [linear getBytes:result bytesPerRow:64 fromRegion:rect mipmapLevel:0];
+    assert(((RedNaviMTLBuffer *)buffer)->userGone && !buffer.contents);
+    for (size_t i = 0; i < sizeof(result); i++) assert(result[i] == 0x4a);
+}
+
+static void test_no_copy_image_blits(id<MTLCommandQueue> queue) {
+    if (rn_env_flags()->noCopyHostImport && rn_vk_supports_host_buffer_import(rn_vk_shared())) return;
+    const NSUInteger page = getpagesize(), length = 12 * page, pitch = 2 * page, plane = 6 * page;
+    const MTLSize size = MTLSizeMake(32, 2, 2);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:size.width height:size.height mipmapped:NO];
+    desc.textureType = MTLTextureType3D;
+    desc.depth = size.depth;
+    id<MTLTexture> texture = [queue.device newTextureWithDescriptor:desc];
+    uint8_t *src = mmap(NULL, 2 * length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(src != MAP_FAILED && texture);
+    uint8_t *dst = src + length;
+    id<MTLBuffer> input = [queue.device newBufferWithBytesNoCopy:src length:length options:0 deallocator:nil];
+    id<MTLBuffer> output = [queue.device newBufferWithBytesNoCopy:dst length:length options:0 deallocator:nil];
+    assert(input && output);
+    for (NSUInteger off = 4; off <= 5; off++) {
+        // Exercise both a direct copy and repacking. Padding pages are not
+        // part of either access, and the source is not a writeback target.
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:input sourceOffset:off sourceBytesPerRow:pitch sourceBytesPerImage:plane sourceSize:size
+                   toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
+                     toBuffer:output destinationOffset:off + 8 destinationBytesPerRow:pitch destinationBytesPerImage:plane];
+        [blit endEncoding];
+        NSMutableData *expected = [NSMutableData dataWithLength:length];
+        memset(dst, 0x35, length);
+        memset(expected.mutableBytes, 0x35, length);
+        for (NSUInteger z = 0; z < size.depth; z++) for (NSUInteger y = 0; y < size.height; y++) {
+            const NSUInteger pos = off + z * plane + y * pitch;
+            memset(src + pos, (int)(off + 10 * z + y), 128);
+            memcpy((uint8_t *)expected.mutableBytes + pos + 8, src + pos, 128);
+        }
+        assert(!mprotect(src, length, PROT_READ));
+        assert(!mprotect(src + page, page, PROT_NONE) && !mprotect(dst + 4 * page, page, PROT_NONE));
+        const long readOnly = atomic_load(&g_nocopy_ro);
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(!mprotect(src, 2 * length, PROT_READ | PROT_WRITE));
+        assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(dst, expected.bytes, length));
+        assert(atomic_load(&g_nocopy_ro) == readOnly);
+    }
+    [(RedNaviMTLBuffer *)input markCallerMemoryGone];
+    [(RedNaviMTLBuffer *)output markCallerMemoryGone];
+    assert(!munmap(src, 2 * length));
+}
+
+static void test_image_blit_boundaries(id<MTLCommandQueue> queue) {
+    enum { w = 256, h = 257, row = w * 4, bytes = row * h };
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:w height:h mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    id<MTLBuffer> input = [queue.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    uint8_t *src = input.contents;
+    assert(src);
+    for (unsigned i = 0; i < bytes; i++) src[i] = (uint8_t)(i * 13 + (i >> 9));
+    const MTLRegion full = MTLRegionMake2D(0, 0, w, h);
+    for (unsigned partial = 0; partial <= 1; partial++) @autoreleasepool {
+        const MTLRegion r = partial ? MTLRegionMake2D(13, 17, 220, 210) : full;
+        const NSUInteger offset = r.origin.y * row + r.origin.x * 4;
+        const NSUInteger pitch = row + partial * 64, head = partial * 8;
+        const NSUInteger length = head + (h - 1) * pitch + row + partial * 3;
+        id<MTLTexture> first = [queue.device newTextureWithDescriptor:desc];
+        id<MTLTexture> second = [queue.device newTextureWithDescriptor:desc];
+        id<MTLBuffer> local = [queue.device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> out = [queue.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        assert(first && second && local && out.contents);
+        NSMutableData *pixels = [NSMutableData dataWithLength:bytes];
+        uint8_t *want = pixels.mutableBytes;
+        memset(want, 0x46, bytes);
+        [first replaceRegion:full mipmapLevel:0 withBytes:want bytesPerRow:row];
+        memset(want, 0x97, bytes);
+        [second replaceRegion:full mipmapLevel:0 withBytes:want bytesPerRow:row];
+        for (NSUInteger y = 0; y < r.size.height; y++)
+            memcpy(want + offset + y * row, src + offset + y * row, r.size.width * 4);
+        NSMutableData *padded = [NSMutableData dataWithLength:length];
+        for (NSUInteger y = 0; y < h; y++)
+            memcpy((uint8_t *)padded.mutableBytes + head + y * pitch, want + y * row, row);
+        memset(out.contents, 0xab, length);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:input sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:bytes sourceSize:r.size
+                   toTexture:first destinationSlice:0 destinationLevel:0 destinationOrigin:r.origin];
+        [blit copyFromTexture:first sourceSlice:0 sourceLevel:0 sourceOrigin:r.origin sourceSize:r.size
+                    toTexture:second destinationSlice:0 destinationLevel:0 destinationOrigin:r.origin];
+        [blit copyFromTexture:second sourceSlice:0 sourceLevel:0 sourceOrigin:full.origin sourceSize:full.size
+                     toBuffer:local destinationOffset:head destinationBytesPerRow:pitch destinationBytesPerImage:0];
+        [blit copyFromBuffer:local sourceOffset:0 toBuffer:out destinationOffset:0 size:length];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(out.contents, padded.bytes, length));
+        [second getBytes:out.contents bytesPerRow:row fromRegion:full mipmapLevel:0];
+        assert(!memcmp(out.contents, want, bytes));
+        [first getBytes:out.contents bytesPerRow:row fromRegion:full mipmapLevel:0];
+        for (NSUInteger y = 0; y < h; y++) for (NSUInteger x = 0; x < row; x++) {
+            const BOOL changed = y >= r.origin.y && y < r.origin.y + r.size.height &&
+                x / 4 >= r.origin.x && x / 4 < r.origin.x + r.size.width;
+            assert(((uint8_t *)out.contents)[y * row + x] == (changed ? src[y * row + x] : 0x46));
+        }
+    }
+}
+
+static void test_buffer_blit_runs(id<MTLDevice> device) {
+    enum { bytes = 8192, count = 2 * RN_VK_BUFFER_COPY_REGIONS + 5 };
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> src = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> snapshot = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLEvent> signal = [device newEvent];
+    uint8_t *input = src.contents, expected[bytes], saved[bytes];
+    assert(queue && input && dst.contents && snapshot.contents && signal);
+    @autoreleasepool { test_managed_no_copy(queue); }
+    @autoreleasepool { test_buffer_initial_contents(queue); }
+    @autoreleasepool { test_managed_upload_retry(device); }
+    @autoreleasepool { test_no_copy_lifetime(queue); }
+    @autoreleasepool { test_no_copy_order(queue); }
+    @autoreleasepool { test_import_owner(device); }
+    @autoreleasepool { test_no_copy_indirect_range(queue); }
+    @autoreleasepool { test_no_copy_replaced_page(queue); }
+    @autoreleasepool { test_no_copy_textures(queue); }
+    @autoreleasepool { test_no_copy_ranges(queue); }
+    @autoreleasepool { test_no_copy_truncated_file(queue); }
+    @autoreleasepool { test_no_copy_import_validation(queue); }
+    @autoreleasepool { test_no_copy_image_blits(queue); }
+    @autoreleasepool { test_image_blit_boundaries(queue); }
+    for (unsigned i = 0; i < bytes; i++) input[i] = (uint8_t)(i * 37 + (i >> 6));
+    memset(dst.contents, 0xa5, bytes);
+    memset(expected, 0xa5, bytes);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (unsigned i = 0; i < count; i++) {
+        [blit copyFromBuffer:src sourceOffset:i * 8 toBuffer:dst destinationOffset:16 + i * 8 size:8];
+        memcpy(expected + 16 + i * 8, input + i * 8, 8);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        const unsigned from = (i * 137 % 103) * 16, to = 2048 + i * 32, n = 4 + (i % 4) * 4;
+        [blit copyFromBuffer:src sourceOffset:from toBuffer:dst destinationOffset:to size:n];
+        memcpy(expected + to, input + from, n);
+    }
+    [blit copyFromBuffer:src sourceOffset:64 toBuffer:dst destinationOffset:2048 size:16];
+    memcpy(expected + 2048, input + 64, 16);
+    [blit copyFromBuffer:dst sourceOffset:0 toBuffer:snapshot destinationOffset:0 size:bytes];
+    memcpy(saved, expected, bytes);
+    // Each self-copy consumes the preceding result. One large memmove is wrong.
+    for (unsigned i = 0; i < 8; i++) {
+        [blit copyFromBuffer:dst sourceOffset:16 + 4 * i toBuffer:dst destinationOffset:20 + 4 * i size:4];
+        memcpy(expected + 20 + 4 * i, expected + 16 + 4 * i, 4);
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        [blit fillBuffer:dst range:NSMakeRange(128 + i * 8, 8) value:i / 4];
+        memset(expected + 128 + i * 8, i / 4, 8);
+    }
+    [blit copyFromBuffer:src sourceOffset:4 toBuffer:dst destinationOffset:bytes - 16 size:4];
+    [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:bytes - 4 size:4];
+    memcpy(expected + bytes - 16, input + 4, 4);
+    memcpy(expected + bytes - 4, input, 4);
+    [blit endEncoding];
+    [cb encodeSignalEvent:signal value:1];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && [(RedNaviMTLSharedEvent *)signal signaledValue] == 1);
+    assert(!memcmp(snapshot.contents, saved, bytes) && !memcmp(dst.contents, expected, bytes));
+
+    // Keep the odd-byte scratch alive through submission and retirement.
+    // The second command exercises both directions of the memmove fallback.
+    id<MTLBuffer> odd = [device newBufferWithLength:31 options:MTLResourceStorageModeShared];
+    uint8_t want[31];
+    memset(want, 0x49, sizeof(want));
+    memset(want + 7, 0x5e, 15);
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit fillBuffer:odd range:NSMakeRange(0, 31) value:0x49];
+    [blit fillBuffer:odd range:NSMakeRange(7, 15) value:0x5e];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(odd.contents, want, sizeof(want)));
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:dst sourceOffset:16 toBuffer:dst destinationOffset:20 size:128];
+    [blit copyFromBuffer:dst sourceOffset:36 toBuffer:dst destinationOffset:8 size:144];
+    memmove(expected + 20, expected + 16, 128);
+    memmove(expected + 8, expected + 36, 144);
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(dst.contents, expected, bytes));
+
+    cb = [queue commandBuffer];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:bytes - 8 size:4];
+    [blit copyFromBuffer:src sourceOffset:8 toBuffer:dst destinationOffset:bytes - 4 size:4];
+    [blit copyFromBuffer:src sourceOffset:12 toBuffer:dst destinationOffset:bytes size:4];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusError);
+    puts("Buffer blits: adjacent, gapped, overlapping writes, self-copy chain, signal, guards and invalid tail: PASS");
+}
+
 static int video_device_main(const char *dir) {
     if (!offscreen_test_radv_dir(dir)) return 2;
     rn_vk_probe_info probe;
@@ -5447,6 +6947,353 @@ static int video_device_main(const char *dir) {
     return ok ? 0 : 1;
 }
 
+static void test_surface_seed_validation(RedNaviMTLTexture *t) {
+    IOSurfaceRef s = t->surf;
+    for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([t syncFromSurface]);
+    assert(!rn_vk_image_has_host_upload(t->img));
+    rn_seed_audit audit;
+    rn_seed_audit_take(&audit);
+    const uint32_t prior = IOSurfaceGetSeed(s);
+    assert(!IOSurfaceLock(s, 0, NULL) && !IOSurfaceUnlock(s, 0, NULL));
+    assert(IOSurfaceGetSeed(s) != prior);
+    atomic_store(&g_seed_sample, 1);
+    for (unsigned i = 0; i < 9; i++) assert([t syncFromSurface]);
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 1 && audit.seed_moved == 1 && !audit.changed_wo_seed);
+    assert(!rn_vk_image_has_host_upload(t->img));
+
+    // A failed periodic audit must not spend the sample and let a retry skip
+    // the check, even if the writer did not advance the seed.
+    const uint32_t seed = IOSurfaceGetSeed(s);
+    uint8_t *base = IOSurfaceGetBaseAddress(s);
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned j = 0; j < RN_SEED_WARMUP; j++) assert([t syncFromSurface]);
+        base[0] ^= 1;
+        atomic_store(&g_seed_sample, 0);
+        failSurfaceLock = s;
+        if (i) {
+            RNDispatch *read = [RNDispatch new];
+            read->pso = [RedNaviMTLComputePipelineState new];
+            read->pso->nbind = 1;
+            read->pso->kind[0] = RN_VK_SAMPLED_IMAGE;
+            read->texs[0] = t;
+            assert(!rn_import_segment(@[read], 0, nil));
+        } else assert(![t syncFromSurface]);
+        failSurfaceLock = NULL;
+        assert(!t->surfSeedValid && !rn_vk_image_surface_seed(t->img, NULL, NULL, NULL));
+        assert(IOSurfaceGetSeed(s) == seed && [t syncFromSurface]);
+        assert(*(uint8_t *)rn_vk_image_staging(t->img) == base[0]);
+    }
+
+    // Simulate a failed host import and a failed unlock after completion
+    // without requiring SwiftShader to import host pointers.
+    for (unsigned done = 0; done < 2; done++) {
+        RNDmaImport dma = {0};
+        assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+        assert(rn_append_dma_import(&dma, 1, (RNDmaEntry){.texture = t, .seed = seed}, (rn_vk_host_copy){0}, 0));
+        if (done) failSurfaceUnlock = s;
+        assert(rn_finish_dma_import(&dma, done) == !done);
+        failSurfaceUnlock = NULL;
+        assert(!t->surfSeedValid && !rn_vk_image_surface_seed(t->img, NULL, NULL, NULL));
+        assert(!rn_vk_image_host_imported(t->img) && [t syncFromSurface]);
+    }
+    puts("IOSurface seed-only change, warm readers and failed direct/segment/DMA audits: PASS");
+}
+
+static void test_surface_retry(RedNaviMTLTexture *t) {
+    IOSurfaceRef s = t->surf;
+    const size_t pitch = t->surfPitch, row = t->w * 4;
+    assert(pitch > row && [t syncFromSurface]);
+    const MTLRegion pixel = MTLRegionMake2D(1, 0, 1, 1);
+    for (unsigned fault = 0; fault < 3; fault++) {
+        const uint32_t marker = 0xffabcdefu - fault;
+        uint32_t *staging = rn_vk_image_staging(t->img);
+        assert(staging && rn_vk_image_mirror_valid(t->img));
+        staging[1] = marker;
+        rn_vk_surface_host_wrote_rect(t->img, 1, 0, 1, 1);
+        if (fault == 0) failSurfaceLock = s;
+        if (fault == 1) failSurfaceUnlock = s;
+        if (fault == 2) t->surfPitch = row - 1;
+        assert(![t writeSurfaceRegion:pixel replacingWith:NULL bytesPerRow:0]);
+        failSurfaceLock = failSurfaceUnlock = NULL;
+        t->surfPitch = pitch;
+        assert(!t->surfSeedValid && !rn_vk_image_surface_seed(t->img, NULL, NULL, NULL));
+        assert(!rn_vk_image_mirror_valid(t->img) && !rn_vk_image_gpu_seed_matches(t->img, IOSurfaceGetSeed(s)));
+        assert(rn_vk_image_has_host_upload(t->img) && [t syncToSurface]);
+        assert(t->surfSeedValid && t->surfSeed == IOSurfaceGetSeed(s));
+
+        // A failed read must not acknowledge the external writer's seed.
+        assert(!IOSurfaceLock(s, 0, NULL));
+        uint8_t *base = IOSurfaceGetBaseAddress(s);
+        assert(((uint32_t *)base)[1] == marker && base[row] == 0xa5);
+        const size_t y = t->h - 1;
+        base[y * pitch + row - 1] = (uint8_t)(fault + 1);
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        if (fault == 0) failSurfaceLock = s;
+        if (fault == 1) failSurfaceUnlock = s;
+        if (fault == 2) t->surfPitch = row - 1;
+        assert(![t syncFromSurface] && (!t->surfSeedValid || t->surfSeed != IOSurfaceGetSeed(s)));
+        failSurfaceLock = failSurfaceUnlock = NULL;
+        t->surfPitch = pitch;
+        assert([t syncFromSurface] && t->surfSeedValid && t->surfSeed == IOSurfaceGetSeed(s));
+        assert(rn_vk_image_mirror_valid(t->img) && rn_vk_image_host_copy_current(t->img));
+        const uint8_t *updated = rn_vk_image_staging(t->img);
+        assert(updated[y * row + row - 1] == fault + 1 && ((const uint32_t *)updated)[1] == marker);
+    }
+    puts("IOSurface lock, unlock and invalid pitch: retry preserved external edits and pending writes: PASS");
+}
+
+static void test_surface_patch_reader(RedNaviMTLTexture *t) {
+    IOSurfaceRef s = t->surf;
+    const size_t pitch = t->surfPitch, row = t->w * 4;
+    for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([t syncFromSurface]);
+    const MTLRegion tile = MTLRegionMake2D(1, 1, 2, 2);
+    const uint32_t pixels[2][3] = {{11, 12, 0xdead}, {21, 22, 0xbeef}};
+    const uint32_t before = IOSurfaceGetSeed(s);
+    [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:7];
+    [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:NSUIntegerMax];
+    assert(IOSurfaceGetSeed(s) == before);
+
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!IOSurfaceLock(s, 0, NULL));
+        uint8_t *base = IOSurfaceGetBaseAddress(s);
+        if (i) assert(!memcmp(base + pitch + 4, pixels[0], 8));
+        *(uint32_t *)(base + (i + 1) * pitch) = 100 + i;
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+        assert(!t->surfSeedValid && !rn_vk_image_surface_seed(t->img, NULL, NULL, NULL));
+        assert(rn_vk_image_has_host_upload(t->img));
+    }
+    assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+    const uint8_t *base = IOSurfaceGetBaseAddress(s);
+    assert(!memcmp(base + pitch * 2 + 4, pixels[1], 8) && base[pitch * 2 + row] == 0xa5);
+    assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+    failSurfaceLock = s;
+    assert(![t syncFromSurface] && rn_vk_image_has_host_upload(t->img));
+    failSurfaceLock = NULL;
+    uint32_t read[2][3] = {0};
+    const uint32_t expected[2][3] = {{100, 11, 12}, {101, 21, 22}};
+    [t getBytes:read bytesPerRow:sizeof(read[0]) fromRegion:MTLRegionMake2D(0, 1, 3, 2) mipmapLevel:0];
+    assert(!memcmp(read, expected, sizeof(read)));
+    unsigned clean = 0;
+    assert(t->surfSeedValid && t->surfSeed == IOSurfaceGetSeed(s));
+    assert(rn_vk_image_surface_seed(t->img, NULL, NULL, &clean) && clean >= RN_SEED_WARMUP);
+
+    rn_seed_audit audit;
+    rn_seed_audit_take(&audit);
+    atomic_store(&g_seed_sample, 1);
+    for (unsigned batch = 0; batch < 8; batch++) {
+        assert(!IOSurfaceLock(s, 0, NULL));
+        *(uint32_t *)IOSurfaceGetBaseAddress(s) = 110 + batch;
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+        assert(!t->surfSeedValid && rn_vk_image_surface_merge_pending(t->img));
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t seen = 0;
+            [t getBytes:&seen bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            assert(seen == 110 + batch && t->surfSeedValid && !rn_vk_image_surface_merge_pending(t->img));
+        }
+    }
+    rn_seed_audit_take(&audit);
+    assert(audit.compared == 8 && audit.seed_moved == 8 && !audit.changed_wo_seed);
+
+    // An explicit re-publication must not copy an older, untouched pixel back.
+    assert(!IOSurfaceLock(s, 0, NULL));
+    *(uint32_t *)IOSurfaceGetBaseAddress(s) = 123;
+    assert(!IOSurfaceUnlock(s, 0, NULL));
+    [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+    assert([t syncToSurface] && !IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+    assert(*(const uint32_t *)IOSurfaceGetBaseAddress(s) == 123);
+    assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+
+    // Losing the diff baseline is not permission to publish stale neighbours.
+    // Exercise a failed second tile as well as a failed first reader.
+    for (unsigned fault = 0; fault < 4; fault++) {
+        for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([t syncFromSurface]);
+        const uint32_t external = 200 + fault;
+        assert(!IOSurfaceLock(s, 0, NULL));
+        *(uint32_t *)IOSurfaceGetBaseAddress(s) = external;
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+        assert(!t->surfSeedValid);
+        if (fault == 0) failSurfaceLock = s;
+        if (fault == 1 || fault == 2) failSurfaceUnlock = s;
+        if (fault == 3) t->surfPitch = row - 1;
+        if (fault < 2) [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+        else assert(![t syncFromSurface]);
+        failSurfaceLock = failSurfaceUnlock = NULL;
+        t->surfPitch = pitch;
+        assert(!t->surfSeedValid && !rn_vk_image_mirror_valid(t->img));
+        assert([t syncToSurface] && !IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+        base = IOSurfaceGetBaseAddress(s);
+        assert(*(const uint32_t *)base == external && !memcmp(base + pitch + 4, pixels[0], 8));
+        assert(base[pitch + row] == 0xa5);
+        assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+    }
+
+    // A GPU handle can be consumed without a subsequent direct texture bind.
+    for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([t syncFromSurface]);
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!IOSurfaceLock(s, 0, NULL));
+        *(uint32_t *)IOSurfaceGetBaseAddress(s) = 300 + i;
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        [t replaceRegion:tile mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+        if (!i) {
+            assert(!t->surfSeedValid);
+            (void)[t gpuResourceID];
+        }
+        assert(t->surfSeedValid && *(uint32_t *)rn_vk_image_staging(t->img) == 300 + i);
+    }
+    puts("IOSurface interleaved patches: immediate publication, first read, warmup, failure recovery and handle exposure: PASS");
+}
+
+static void test_surface_full_replacement(RedNaviMTLTexture *t) {
+    IOSurfaceRef s = t->surf;
+    const size_t pitch = t->surfPitch, row = t->w * 4, rows = t->h;
+    assert(pitch > row && row * rows >= (4u << 20));
+    NSMutableData *snapshot = [NSMutableData dataWithLength:row * rows];
+    uint8_t *input = snapshot.mutableBytes;
+    for (size_t i = 0; i < snapshot.length; i++) input[i] = (uint8_t)(i * 17 + (i >> 10));
+    for (unsigned alias = 0; alias < 3; alias++) {
+        const uint8_t *source = input;
+        mach_vm_address_t remap = 0;
+        if (alias) {
+            // Interpret the padded output of the first replacement as packed
+            // input. A streaming overwrite would clobber a later source row.
+            assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+            source = IOSurfaceGetBaseAddress(s);
+            if (alias == 2) {
+                // Another address in this process can map the very same pages.
+                vm_prot_t cur = VM_PROT_READ, max = VM_PROT_READ;
+                assert(mach_vm_remap(mach_task_self(), &remap, IOSurfaceGetAllocSize(s), 0, VM_FLAGS_ANYWHERE,
+                    mach_task_self(), (uintptr_t)source, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS);
+                assert(remap != (uintptr_t)source);
+                source = (const uint8_t *)remap;
+            }
+            source += 4;
+            memcpy(input, source, snapshot.length);
+            assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+        }
+        [t replaceRegion:MTLRegionMake2D(0, 0, t->w, rows) mipmapLevel:0 withBytes:source bytesPerRow:row];
+        if (remap) assert(mach_vm_deallocate(mach_task_self(), remap, IOSurfaceGetAllocSize(s)) == KERN_SUCCESS);
+        assert(t->surfSeedValid && t->surfSeed == IOSurfaceGetSeed(s));
+        assert(rn_vk_image_has_host_upload(t->img) && !memcmp(rn_vk_image_staging(t->img), input, snapshot.length));
+        assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+        const uint8_t *base = IOSurfaceGetBaseAddress(s);
+        for (size_t y = 0; y < rows; y++) {
+            assert(!memcmp(base + y * pitch, input + y * row, row));
+            for (size_t x = row; x < pitch; x++) assert(base[y * pitch + x] == 0xa5);
+        }
+        assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+    }
+    puts("IOSurface dense replacement: disjoint, overlapping and remapped input, partial last block and row padding: PASS");
+}
+
+// The CPU ICD cannot import an IOSurface. A cold write-only target must
+// publish its pixels in the render submission, not a second host-sync batch.
+static void test_surface_writeback(id<MTLDevice> device, rn_vk *vk) {
+    enum { width = 1025, height = 1027, row = width * 4, pitch = 4160 };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kIOSurfaceWidth: @(width),
+        (__bridge NSString *)kIOSurfaceHeight: @(height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+        (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+    assert(surface && IOSurfaceGetBytesPerRow(surface) == pitch && !IOSurfaceLock(surface, 0, NULL));
+    memset(IOSurfaceGetBaseAddress(surface), 0xa5, pitch * height);
+    uint32_t seed = 0;
+    assert(!IOSurfaceUnlock(surface, 0, &seed));
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:width height:height mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLCommandBuffer> cb = clearFrame([device newCommandQueue], texture, MTLClearColorMake(1, 0, 0, 1));
+    assert(texture && cb);
+    const uint64_t before = rn_vk_submitted_serial(vk);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && rn_vk_submitted_serial(vk) == before + 1);
+    assert(IOSurfaceGetSeed(surface) != seed && !IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL));
+    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    for (size_t y = 0; y < height; y++) {
+        const uint32_t *pixels = (const uint32_t *)(base + y * pitch);
+        for (size_t x = 0; x < width; x++) assert(pixels[x] == 0xffff0000u);
+        for (size_t x = row; x < pitch; x++) assert(base[y * pitch + x] == 0xa5);
+    }
+    assert(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL));
+    test_surface_seed_validation((RedNaviMTLTexture *)texture);
+    test_surface_patch_reader((RedNaviMTLTexture *)texture);
+    test_surface_retry((RedNaviMTLTexture *)texture);
+    test_surface_full_replacement((RedNaviMTLTexture *)texture);
+    CFRelease(surface);
+    puts("IOSurface cold writeback: one submission, published seed, pixels and row padding: PASS");
+}
+
+static BOOL upload_gpu_only(RedNaviMTLTexture *texture, const void *pixels) {
+    const size_t row = texture->w * texture->texel, length = texture->h * row;
+    __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
+        initWithDevice:nil length:length options:MTLResourceStorageModeShared];
+    if (!upload.contents) return NO;
+    memcpy(upload.contents, pixels, length);
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
+    if (!batch) return NO;
+    if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, row, length,
+            texture->img, 0, 0, 0, 0, 0, (uint32_t)texture->w, (uint32_t)texture->h, 1) != 1 ||
+        !rn_vk_render_batch_writes_image(batch, texture->img)) {
+        rn_vk_render_batch_abort(batch);
+        return NO;
+    }
+    rn_vk_render_batch_skip_readback(batch, texture->img);
+    return rn_vk_render_batch_finish(batch) == 0;
+}
+
+static void test_surface_patch_rewrap(void) {
+    enum { width = 512, height = 129, row = width * 4, pitch = row + 64 };
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch)});
+    assert(s && !IOSurfaceLock(s, 0, NULL));
+    memset(IOSurfaceGetBaseAddress(s), 0xa5, pitch * height);
+    assert(!IOSurfaceUnlock(s, 0, NULL));
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:width height:height mipmapped:NO];
+    rn_vk_image *cached;
+    const uint32_t marker = 0x12345678;
+    @autoreleasepool {
+        RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:s plane:0];
+        assert(t && upload_gpu_only(t, [NSMutableData dataWithLength:row * height].bytes) && [t syncToSurface]);
+        for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([t syncFromSurface]);
+        assert(!IOSurfaceLock(s, 0, NULL));
+        *(uint32_t *)IOSurfaceGetBaseAddress(s) = 42;
+        assert(!IOSurfaceUnlock(s, 0, NULL));
+        [t replaceRegion:MTLRegionMake2D(1, 0, 1, 1) mipmapLevel:0 withBytes:&marker bytesPerRow:4];
+        assert(!t->surfSeedValid);
+        failSurfaceLock = s;
+        [t replaceRegion:MTLRegionMake2D(2, 0, 1, 1) mipmapLevel:0 withBytes:&marker bytesPerRow:4];
+        failSurfaceLock = NULL;
+        assert(!rn_vk_image_mirror_valid(t->img));
+        cached = t->img;
+    }
+    RedNaviMTLTexture *next = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:s plane:0];
+    assert(next && next->img == cached && [next syncToSurface]);
+    assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL));
+    uint32_t *base = IOSurfaceGetBaseAddress(s);
+    assert(base[0] == 42 && base[1] == marker && !base[2] && base[width] == 0xa5a5a5a5);
+    assert(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL));
+
+    // Deliberately emulate a producer modifying pixels without a seed bump.
+    for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([next syncFromSurface]);
+    const uint32_t seed = IOSurfaceGetSeed(s);
+    atomic_store(&g_seed_sample, 0);
+    for (unsigned i = 0; i < 3; i++) {
+        base[0] = 43 + i;
+        assert(IOSurfaceGetSeed(s) == seed && [next syncFromSurface]);
+        assert(next->seedUntrusted && *(uint32_t *)rn_vk_image_staging(next->img) == base[0]);
+    }
+    CFRelease(s);
+    puts("surface-cache-owner: pending edits survived failed patch and rewrap; untrusted seed rechecked every read");
+}
+
 static int surface_cache_owner_main(const char *dir, BOOL hardware) {
     @autoreleasepool {
         if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
@@ -5468,20 +7315,7 @@ static int surface_cache_owner_main(const char *dir, BOOL hardware) {
             surfaceID = IOSurfaceGetID(surface);
             RedNaviMTLTexture *texture = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:surface plane:0];
             CFRelease(surface);
-            if (!texture) return 1;
-            __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
-                initWithDevice:nil length:sizeof(want) options:MTLResourceStorageModeShared];
-            if (!upload.contents) return 1;
-            memcpy(upload.contents, want, sizeof(want));
-            rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
-            if (!batch) return 1;
-            if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, width * 4, sizeof(want),
-                    texture->img, 0, 0, 0, 0, 0, width, height, 1) != 1) {
-                rn_vk_render_batch_abort(batch);
-                return 1;
-            }
-            rn_vk_render_batch_skip_readback(batch, texture->img);
-            if (rn_vk_render_batch_finish(batch) || ![texture advanceSurfaceSeedOnly]) return 1;
+            if (!texture || !upload_gpu_only(texture, want) || ![texture advanceSurfaceSeedOnly]) return 1;
             seed = texture->surfSeed;
             if (!rn_vk_image_gpu_seed_matches(texture->img, seed)) return 1;
         }
@@ -5513,6 +7347,26 @@ static int surface_cache_owner_main(const char *dir, BOOL hardware) {
         if (IOSurfaceUnlock(next->surf, kIOSurfaceLockReadOnly, NULL) || !matches) {
             fprintf(stderr, "surface-cache-owner: region write lost GPU-authoritative surrounding pixels\n");
             return 1;
+        }
+        if (!hardware) {
+            // A rejected full overwrite must leave GPU-only pixels authoritative.
+            // A successful retry must not download the image it is replacing.
+            assert(upload_gpu_only(next, want) && [next advanceSurfaceSeedOnly]);
+            const uint32_t gpuSeed = next->surfSeed;
+            const uint64_t before = rn_vk_submitted_serial(rn_vk_shared());
+            const MTLRegion full = MTLRegionMake2D(0, 0, width, height);
+            for (unsigned i = 0; i < width * height; i++) want[i] ^= 0x00ffff00;
+            failSurfaceLock = next->surf;
+            [next replaceRegion:full mipmapLevel:0 withBytes:want bytesPerRow:0];
+            failSurfaceLock = NULL;
+            assert(rn_vk_image_gpu_seed_matches(next->img, gpuSeed) && !rn_vk_image_host_copy_current(next->img));
+            [next replaceRegion:full mipmapLevel:0 withBytes:want bytesPerRow:0];
+            assert(!rn_vk_image_gpu_seed_matches(next->img, gpuSeed) && rn_vk_image_has_host_upload(next->img));
+            assert(rn_vk_image_mirror_valid(next->img) && next->surfSeedValid && next->surfSeed == IOSurfaceGetSeed(next->surf));
+            [next getBytes:seen bytesPerRow:width * 4 fromRegion:full mipmapLevel:0];
+            assert(!memcmp(seen, want, sizeof(want)) && rn_vk_submitted_serial(rn_vk_shared()) == before);
+            puts("surface-cache-owner: full replacement after a failed lock needed no readback");
+            test_surface_patch_rewrap();
         }
         puts("surface-cache-owner: cached GPU authority retained the IOSurface and preserved the rewrapped pixels");
         return 0;
@@ -5654,22 +7508,9 @@ static int shared_publish_failure_main(const char *dir, BOOL hardware) {
         memset(IOSurfaceGetBaseAddress(texture->surf), 0xa5, height * pitch);
         if (IOSurfaceUnlock(texture->surf, 0, NULL)) return 1;
 
-        __attribute__((objc_precise_lifetime)) RedNaviMTLBuffer *upload = [[RedNaviMTLBuffer alloc]
-            initWithDevice:nil length:height * row options:MTLResourceStorageModeShared];
-        if (!upload.contents) return 1;
         uint8_t want[height * row];
         for (unsigned i = 0; i < sizeof(want); i++) want[i] = i ^ 0x3c;
-        memcpy(upload.contents, want, sizeof(want));
-        rn_vk_render_batch *batch = rn_vk_render_batch_begin(rn_vk_shared());
-        if (!batch) return 1;
-        if (rn_vk_render_batch_copy_buffer_to_image(batch, upload->b, 0, row, height * row,
-                texture->img, 0, 0, 0, 0, 0, width, height, 1) != 1 ||
-            !rn_vk_render_batch_writes_image(batch, texture->img)) {
-            rn_vk_render_batch_abort(batch);
-            return 1;
-        }
-        rn_vk_render_batch_skip_readback(batch, texture->img);
-        if (rn_vk_render_batch_finish(batch)) return 1;
+        if (!upload_gpu_only(texture, want)) return 1;
 
         // Simulate a completed shared export whose connection disappears
         // before publication. The previous generation must lose authority.
@@ -5711,11 +7552,35 @@ static int texture_dependency_main(const char *dir, BOOL hardware) {
         // A synchronous commit waits on the calling thread, so it must commit the producer first.
         int result = rn_test_texture_dependency((id)producer, (id)consumer, (id)event, (id)texture, (id)upload, (id)download, rn_async_frames_enabled(),
             ^BOOL(id<MTLCommandBuffer> command) {
-                RedNaviMTLCommandBuffer *cb = (id)command;
-                RNFrameResources *frame = rn_frame_resources(cb->records);
-                return (frame && rn_gpu_dependency_frame(frame, cb)) == direct;
+                RNFrameResources *frame = rn_prepare_frame((id)command);
+                return (frame && frame->gpuDependencySafe && frame->allBlitsDeviceSafe) == direct;
             });
         if (result || !direct) return result;
+
+        // Without an event, a later host-side buffer fill must still prevent
+        // the texture upload from chaining. Only inspect these plans.
+        id<MTLCommandBuffer> mixed = [producer commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [mixed blitCommandEncoder];
+        [blit copyFromBuffer:(id)upload sourceOffset:0 sourceBytesPerRow:RNTestTexturePitch sourceBytesPerImage:RNTestTextureSlot
+            sourceSize:MTLSizeMake(4, 4, 1) toTexture:(id)texture destinationSlice:1 destinationLevel:1 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit fillBuffer:(id)download range:NSMakeRange(0, 4) value:0];
+        [blit endEncoding];
+        RedNaviMTLCommandBuffer *cb = (id)mixed;
+        RNFrameResources *aligned = rn_prepare_frame(cb);
+        if (!aligned || aligned->gpuDependencySafe || !aligned->allBlitsDeviceSafe) return 1;
+        RNBlit *fill = cb->records.lastObject;
+        fill->size = 3;
+        RNFrameResources *unaligned = rn_prepare_frame(cb);
+        if (!unaligned || unaligned->allBlitsDeviceSafe) return 1;
+        RNFrameResources *reader = [RNFrameResources new];
+        reader->allBlitsDeviceSafe = YES;
+        BOOL saw = NO;
+        if (!rn_reserve_texture(reader, texture, NO) ||
+            !rn_same_queue_conflict_safe(aligned, aligned->writes, reader, reader->reads, YES, NO, &saw) || !saw ||
+            rn_same_queue_conflict_safe(unaligned, unaligned->writes, reader, reader->reads, YES, NO, &saw)) {
+            fprintf(stderr, "texture-dependency: a buffer fallback changed texture ordering\n");
+            return 1;
+        }
         RNFrameResources *frame = [RNFrameResources new];
         if (!rn_reserve_texture(frame, texture, NO) || !rn_gpu_dependency_resources(frame) ||
             !rn_vk_image_ensure_staging(rn_vk_shared(), texture->img) || rn_gpu_dependency_resources(frame)) {
@@ -5731,6 +7596,8 @@ static int texture_dependency_main(const char *dir, BOOL hardware) {
 @end
 @implementation RNMetal3TestDevice
 - (uint64_t)registryID { return 0x1234; }
+// rn_compute_install overrides the queue factories found on the superclass.
+- (id<MTLCommandQueue>)newCommandQueue { return nil; }
 @end
 
 static id<MTLDevice> rn_test_metal3_device(void) {
@@ -6545,6 +8412,20 @@ static void test_metal3_full_features(void) {
     assert(vrs && vrs.layerCount == 1 && vrs->coarseRate[0] == 2u && vrs->coarseRate[1] == 2u);
     MTLSize phys = [vrs physicalSizeForLayer:0];
     assert(phys.width == 960 && phys.height == 540);
+    const size_t page = getpagesize();
+    uint8_t *pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(pages != MAP_FAILED);
+    memset(pages, 0x59, page * 2);
+    RedNaviMTLBuffer *params = rn_test_inline_buffer(nil, pages, 2 * page, 0);
+    assert(!mprotect(pages + page, page, PROT_READ));
+    [vrs copyParameterDataToBuffer:(id)params offset:page - 16];
+    for (unsigned i = 0; i < 48; i++) assert(pages[page - 16 + i] == 0x59);
+    assert(!mprotect(pages + page, page, PROT_READ | PROT_WRITE));
+    [vrs copyParameterDataToBuffer:(id)params offset:page - 16];
+    assert(*(uint32_t *)(pages + page - 16) == 1920 && *(float *)(pages + page) == 960);
+    assert(pages[page - 17] == 0x59 && pages[page + 32] == 0x59);
+    [params markCallerMemoryGone];
+    assert(!munmap(pages, page * 2));
     MTLCoordinate2D mapped = [vrs mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(100.0f, 200.0f) forLayer:0];
     assert(fabsf(mapped.x - 50.0f) < 0.01f && fabsf(mapped.y - 100.0f) < 0.01f);
     MTLSamplePosition sp[4];
@@ -6932,13 +8813,13 @@ static void test_merged_mtl3_bugfix_regressions(void) {
 
 static void test_vm_cache_and_render_area_descriptor(void) {
     // 1. rn_range_live() caches verified VM regions, respects RO vs RW, and invalidates cleanly.
-    const size_t page = 4096;
+    const size_t page = getpagesize();
     void *mem = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(mem != MAP_FAILED);
     rn_range_cache_invalidate(mem, page);
     assert(rn_range_live(mem, page, true));
     assert(rn_vm_region_cache_lookup(&g_vm_region_cache, (uintptr_t)mem, page, 1,
-        rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == 1);
+        rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == rn_vm_region_cache_enabled());
     rn_range_cache_invalidate(mem, page);
     assert(rn_vm_region_cache_lookup(&g_vm_region_cache, (uintptr_t)mem, page, 1,
         rn_profile_now(), RN_VM_REGION_CACHE_TTL_NS) == 0);
@@ -7127,9 +9008,251 @@ static void test_phase1_icb_tile_and_mtl4_regressions(void) {
     }
 }
 
+static void test_audit_metal_regressions(void) {
+    // 1. noCopyBuffersUsedFrom: includes rp->timestamps, stored linear RT, and bl->st linear backing;
+    //    callerBackedOnly:YES skips all non-callerBacked buffers (returning nil when none exist).
+    RedNaviMTLBuffer *tsBuf = [RedNaviMTLBuffer new];
+    RedNaviMTLBuffer *rtLinearBuf = [RedNaviMTLBuffer new];
+    RedNaviMTLBuffer *blitSrcBuf = [RedNaviMTLBuffer new];
+    RedNaviMTLBuffer *blitDstTexelBuf = [RedNaviMTLBuffer new];
+    RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+
+    RNRenderPass *pass = [RNRenderPass new];
+    pass->nt = 1;
+    pass->store[0] = YES;
+    RedNaviMTLTexture *rtTex = [RedNaviMTLTexture new];
+    rtTex->srcBuf = rtLinearBuf;
+    pass->tex[0] = rtTex;
+    RNRenderTimestamp *ts = [RNRenderTimestamp new];
+    ts->buffer = tsBuf;
+    pass->timestamps = [NSMutableArray arrayWithObject:ts];
+    [cb->records addObject:pass];
+
+    RNBlit *blit = [RNBlit new];
+    RedNaviMTLTexture *srcLin = [RedNaviMTLTexture new];
+    srcLin->srcBuf = blitSrcBuf;
+    blit->st = srcLin;
+    blit->dt = rn_test_texel_texture(blitDstTexelBuf);
+    [cb->records addObject:blit];
+
+    NSSet *allUsed = [cb noCopyBuffersUsedFrom:0];
+    assert([allUsed containsObject:tsBuf]);
+    assert([allUsed containsObject:rtLinearBuf]);
+    assert([allUsed containsObject:blitSrcBuf]);
+    assert([allUsed containsObject:blitDstTexelBuf]);
+    assert([cb noCopyBuffersUsedFrom:0 callerBackedOnly:YES] == nil);
+
+    tsBuf->callerBacked = YES;
+    NSSet *onlyCaller = [cb noCopyBuffersUsedFrom:0 callerBackedOnly:YES];
+    assert(onlyCaller.count == 1 && [onlyCaller containsObject:tsBuf]);
+    tsBuf->callerBacked = NO;
+
+    // 2. Concurrent markCallerMemoryGone is race-free, never calls userDealloc, and clears userPtr atomically.
+    __block atomic_int deallocCalled = 0;
+    uint8_t fakeMem[64] = {0};
+    RedNaviMTLBuffer *raceBuf = [RedNaviMTLBuffer new];
+    raceBuf->userPtr = fakeMem;
+    raceBuf->len = sizeof(fakeMem);
+    raceBuf->userDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; atomic_fetch_add(&deallocCalled, 1); };
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        (void)i;
+        [raceBuf markCallerMemoryGone];
+    });
+    assert(rn_buf_user_gone(raceBuf) && rn_buf_user_ptr(raceBuf) == NULL && atomic_load(&deallocCalled) == 0);
+
+    // 3. rn_scatter_no_copy safely ignores revoked/null buffers without dereferencing NULL.
+    RNNoCopySpan spans[128];
+    for (size_t i = 0; i < 128; i++) spans[i] = (RNNoCopySpan){.buffer = raceBuf, .lo = i * 4, .hi = i * 4 + 4};
+    BOOL handled = NO;
+    assert(rn_scatter_no_copy(spans, 128, &handled) == YES && handled == NO);
+
+    // 4. linearGpuWritten prevents rn_blit_linear_region(..., write=NO) from overwriting GPU-rendered stage bytes.
+    uint8_t srcBytes[16], stageBytes[16];
+    memset(srcBytes, 0xAA, sizeof(srcBytes));
+    memset(stageBytes, 0x55, sizeof(stageBytes));
+    RedNaviMTLBuffer *linBuf = [RedNaviMTLBuffer new];
+    linBuf->len = sizeof(srcBytes);
+    RedNaviMTLTexture *linTex = [RedNaviMTLTexture new];
+    linTex->srcBuf = linBuf;
+    linTex->w = 2; linTex->h = 2; linTex->texel = 4; linTex->srcBpr = 8;
+    linTex->linearGpuWritten = YES;
+    assert(rn_blit_linear_region(linTex, stageBytes, MTLOriginMake(0, 0, 0), MTLSizeMake(2, 2, 1), NO) == YES);
+    for (size_t i = 0; i < sizeof(stageBytes); i++) assert(stageBytes[i] == 0x55);
+
+    // 5. bindBuffer no-op early-out preserves stageBindGen and resourceGen.
+    RedNaviMTLRenderCommandEncoder *enc = [RedNaviMTLRenderCommandEncoder new];
+    enc->pass = [RNRenderPass new];
+    enc->resourceGen = 1;
+    enc->stageBindGen[0] = 1;
+    RedNaviMTLBuffer *vb = [RedNaviMTLBuffer new];
+    [enc bindBuffer:(id<MTLBuffer>)vb offset:16 index:0 stage:0];
+    const uint32_t rg1 = enc->resourceGen, sg1 = enc->stageBindGen[0];
+    [enc bindBuffer:(id<MTLBuffer>)vb offset:16 index:0 stage:0];
+    assert(enc->resourceGen == rg1 && enc->stageBindGen[0] == sg1);
+    [enc bindBuffer:(id<MTLBuffer>)vb offset:32 index:0 stage:0];
+    assert(enc->resourceGen == rg1 && enc->stageBindGen[0] == sg1 + 1);
+
+    // 6. In-place PSO cache key hash prefix (vk != NULL) vs archive serialization (vk == NULL).
+    RedNaviMTLFunction *fn1 = [RedNaviMTLFunction new];
+    fn1->name = @"k_main"; fn1->bitcode = [@"BC_A" dataUsingEncoding:NSUTF8StringEncoding];
+    RedNaviMTLFunction *fn2 = [RedNaviMTLFunction new];
+    fn2->name = @"k_main"; fn2->bitcode = [@"BC_B" dataUsingEncoding:NSUTF8StringEncoding];
+    rn_vk *fakeVk = (rn_vk *)(uintptr_t)0x1000;
+    NSData *k1 = rn_compute_pso_cache_key(nil, fakeVk, fn1, @"lbl", 256, MTLSizeMake(0, 0, 0), NO, NO);
+    NSData *k2 = rn_compute_pso_cache_key(nil, fakeVk, fn2, @"lbl", 256, MTLSizeMake(0, 0, 0), NO, NO);
+    NSData *ka = rn_compute_pso_cache_key(nil, NULL, fn1, @"lbl", 256, MTLSizeMake(0, 0, 0), NO, NO);
+    assert(k1.length == ka.length + sizeof(rn_surface_digest));
+    assert(memcmp(k1.bytes, k2.bytes, sizeof(rn_surface_digest)) != 0);
+
+    // 7. rn_caller_pages_live handles split anonymous regions without failing, and catches PROT_NONE.
+    const size_t pg = vm_page_size;
+    uint8_t *split = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(split != MAP_FAILED);
+    assert(mprotect(split + pg, pg, PROT_READ) == 0); // splits into 3 anonymous VM regions (RW | RO | RW)
+    assert(rn_caller_pages_live(split, 3 * pg, NO) == YES);
+    assert(rn_caller_pages_live(split, 3 * pg, YES) == NO);
+    assert(mprotect(split + pg, pg, PROT_NONE) == 0);
+    assert(rn_caller_pages_live(split, 3 * pg, NO) == NO);
+    munmap(split, 3 * pg);
+
+    // 8. rn_prepare_frame sets allBlitsDeviceSafe=YES when a frame has no blits
+    //    so same-queue overlap on Private render textures is preserved.
+    {
+        RedNaviMTLTexture *privTex = [RedNaviMTLTexture new];
+        privTex->storageMode_ = MTLStorageModePrivate;
+        RNRenderPass *rp = [RNRenderPass new];
+        rp->nt = 1;
+        rp->tex[0] = privTex;
+        rp->store[0] = YES;
+        id fakeQueue = [NSObject new];
+        RedNaviMTLCommandBuffer *cb1 = [RedNaviMTLCommandBuffer new];
+        cb1->records = [NSMutableArray arrayWithObject:rp];
+        cb1->queue = fakeQueue;
+        RNFrameResources *f1 = rn_prepare_frame(cb1);
+        assert(f1 && !f1->hasBlit && f1->hasTexture && f1->allBlitsDeviceSafe);
+        RNFrameResources *f2 = rn_prepare_frame(cb1);
+        assert(f2 && f2->allBlitsDeviceSafe);
+    }
+
+    // 9. RNFrameResources uses inlineAccesses[8] without heap allocation for <=8
+    //    accesses and grows cleanly to heap beyond 8 accesses.
+    {
+        RNFrameResources *fr = [[RNFrameResources alloc] initFast];
+        NSMutableArray<RedNaviMTLBuffer *> *bufs = [NSMutableArray array];
+        for (unsigned i = 0; i < 12; i++) {
+            RedNaviMTLBuffer *b = [RedNaviMTLBuffer new];
+            b->len = 256;
+            b->implicitZeroDone = YES;
+            [bufs addObject:b];
+            assert(rn_reserve_buffer_range(fr, b, NO, 0, 64));
+            if (i < 8) assert(fr->bufferAccesses == fr->inlineAccesses);
+            else assert(fr->bufferAccesses != fr->inlineAccesses);
+        }
+        assert(fr->accessCount == 12);
+        for (unsigned i = 0; i < 12; i++) {
+            assert(fr->bufferAccesses[i].buffer == bufs[i] && fr->bufferAccesses[i].end == 64);
+        }
+    }
+
+    // 10. rn_caller_buffer_span_live catches mach_vm_remap page replacement (same
+    //     VM object, different offset) while allowing mprotect-split regions.
+    {
+        uint8_t *p = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(p != MAP_FAILED);
+        memset(p, 0x6a, 4 * pg);
+        RedNaviMTLBuffer *nb = [RedNaviMTLBuffer new];
+        nb->userPtr = p;
+        nb->len = 3 * pg;
+        [nb trackCallerStorage];
+        assert(nb->userVmObj != 0);
+        BOOL replaced = NO;
+        assert(rn_caller_buffer_span_live(nb, pg, 16, YES, &replaced) == YES && !replaced);
+        assert(mprotect(p + pg, pg, PROT_READ) == 0);
+        assert(rn_caller_buffer_span_live(nb, 0, 3 * pg, NO, &replaced) == YES && !replaced);
+        assert(rn_caller_buffer_span_live(nb, pg, 16, YES, &replaced) == NO && !replaced);
+        assert(mprotect(p + pg, pg, PROT_READ | PROT_WRITE) == 0);
+        mach_vm_address_t target = (uintptr_t)(p + pg);
+        vm_prot_t cur, max;
+        assert(mach_vm_remap(mach_task_self(), &target, pg, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            mach_task_self(), (uintptr_t)(p + 3 * pg), FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS);
+        assert(rn_caller_buffer_span_live(nb, pg, 16, YES, &replaced) == NO && replaced == YES);
+        assert(rn_caller_buffer_span_live(nb, 0, 3 * pg, NO, &replaced) == NO && replaced == YES);
+        nb->userPtr = NULL;
+        atomic_fetch_sub_explicit(&g_nocopy_active, 1, memory_order_release);
+        munmap(p, 4 * pg);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
+    if (argc == 3 && (!strcmp(argv[1], "--atlas-updates") || !strcmp(argv[1], "--capture-pressure") ||
+                      !strcmp(argv[1], "--surface-writeback") || !strcmp(argv[1], "--probe-switches") ||
+                      !strcmp(argv[1], "--bench-blit-frames") || !strcmp(argv[1], "--buffer-blits") ||
+                      !strcmp(argv[1], "--bench-buffer-init"))) {
+        const BOOL probe = !strcmp(argv[1], "--probe-switches");
+        if (probe) setenv("RN_VK_IMAGE_CACHE_MB", "8", 1);
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        setenv("RN_METAL_COMPUTE", "1", 1);
+        alarm(60);
+        @autoreleasepool {
+            id<MTLDevice> device = rn_test_metal3_device();
+            rn_vk *vk = rn_vk_shared();
+            if (!vk || !strstr(rn_vk_device_name(vk), "SwiftShader")) return 2;
+            printf("ICD: %s\n", rn_vk_device_name(vk));
+            if (probe) return probe_perf_switches(vk);
+            if (!strcmp(argv[1], "--buffer-blits")) { test_buffer_blit_runs(device); return 0; }
+            if (!strcmp(argv[1], "--surface-writeback")) { test_surface_writeback(device, vk); return 0; }
+            if (!strcmp(argv[1], "--atlas-updates")) return rn_mtl_atlas_bench(device);
+            if (!strcmp(argv[1], "--bench-buffer-init")) {
+                const unsigned sizes[] = {256, 64u << 10, 128u << 10, 1000u << 10, 1u << 20, 4u << 20, 8u << 20};
+                for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) @autoreleasepool {
+                    bench_buffer_init(device, sizes[i], NO);
+                    bench_buffer_init(device, sizes[i], YES);
+                }
+                return 0;
+            }
+            if (!strcmp(argv[1], "--bench-blit-frames")) {
+                if (!rn_env_flags()->gpuBlits || !rn_env_flags()->gpuSync) return 2;
+                const unsigned sizes[] = {1, 8, 32, 128, 1024, 4096};
+                for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) @autoreleasepool {
+                    bench_blit_frames(device, sizes[i], NO, NO);
+                    if (sizes[i] > 1 && sizes[i] <= 1024) bench_blit_frames(device, sizes[i], YES, NO);
+                    if (sizes[i] >= 128) bench_blit_frames(device, sizes[i], NO, YES);
+                }
+                id<MTLCommandQueue> queue = [device newCommandQueue];
+                for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) @autoreleasepool {
+                    bench_blit_runs(queue, sizes[i], NO, NO);
+                    bench_blit_runs(queue, sizes[i], YES, NO);
+                    if (sizes[i] > 1) bench_blit_runs(queue, sizes[i], NO, YES);
+                }
+                return 0;
+            }
+            int rc = capturePressure(device, ^{
+                __atomic_store_n(&rn_vk_imgstat[0], 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&rn_vk_imgstat[1], 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&rn_vk_bufstat[0], 0, __ATOMIC_RELAXED);
+            });
+            printf("rn_cache images_new=%llu images_reused=%llu buffers_reused=%llu\n",
+                   __atomic_load_n(&rn_vk_imgstat[1], __ATOMIC_RELAXED), __atomic_load_n(&rn_vk_imgstat[0], __ATOMIC_RELAXED),
+                   __atomic_load_n(&rn_vk_bufstat[0], __ATOMIC_RELAXED));
+            return rc;
+        }
+    }
     if (argc == 3 && (!strcmp(argv[1], "--video-plane-import") || !strcmp(argv[1], "--video-plane-import-radv")))
         return video_plane_import_main(argv[2], !strcmp(argv[1], "--video-plane-import-radv"));
+    // These host-only modes return before the default lifecycle entry point.
+    if (argc > 1 && (!strncmp(argv[1], "--bench-", 8) || !strcmp(argv[1], "--read-library") ||
+                     !strcmp(argv[1], "--inline-air") || !strcmp(argv[1], "--inline-air-unavailable") ||
+                     !strcmp(argv[1], "--signal-shared-event") || !strcmp(argv[1], "--type=gpu-process"))) {
+        if (setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1)) return 2;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--bench-pso-cache")) {
+        puts("p50/p95 microseconds: 31 samples after 4 warmups; 128 lookups per sample, 1 eviction per sample");
+        for (unsigned i = 0; i < 2; i++) {
+            const unsigned sizes[] = {1, 16, 256, i ? RN_MTL_COMPUTE_PSO_CACHE_CAP : RN_MTL_RENDER_PSO_CACHE_CAP};
+            for (unsigned j = 0; j < 4; j++) @autoreleasepool { bench_pso_cache(!i, sizes[j]); }
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench-frame-conflict")) {
         @autoreleasepool {
             bench_frame_conflict(1, 1, YES, NO);
@@ -7141,6 +9264,16 @@ int main(int argc, char **argv, char **envp) {
             bench_frame_conflict(1, 128, NO, YES);
             bench_frame_conflict(1, 1, NO, YES);
             bench_frame_conflict(128, 128, YES, YES);
+            const unsigned sizes[] = {4, 8, 31, 32, 64, 127, 128, 256, 512, 1024, 4096};
+            for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+                bench_range_checks(sizes[i], NO, RNBenchDisjoint);
+                bench_range_checks(sizes[i], YES, RNBenchDisjoint);
+                if (sizes[i] >= 128) {
+                    bench_range_checks(sizes[i], NO, RNBenchFirstHit);
+                    bench_range_checks(sizes[i], YES, RNBenchFirstHit);
+                    bench_range_checks(sizes[i], YES, RNBenchSeparate);
+                }
+            }
         }
         return 0;
     }
@@ -7159,11 +9292,15 @@ int main(int argc, char **argv, char **envp) {
             bench_buffer_reservations(8, 64);
             bench_buffer_reservations(64, 16);
             bench_buffer_reservations(128, 16);
+            const unsigned sizes[] = {1, 4, 8, 32, 64, 128, 256, 512, 1024, 4096};
+            for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+                bench_range_reservations(sizes[i], NO);
+                if (sizes[i] != 1) bench_range_reservations(sizes[i], YES);
+            }
         }
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--bench-parallel-merge")) {
-        setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1);
         bench_parallel_merge(256, 0);
         bench_parallel_merge(192, 32);
         bench_parallel_merge(160, 160);
@@ -7247,7 +9384,7 @@ int main(int argc, char **argv, char **envp) {
     }
 #endif
     // Pure host mode must not accidentally load a system-installed Vulkan ICD.
-    setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 0);
+    if (setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1)) return 2;
     alarm(15);
     @autoreleasepool {
         assert(rn_async_frames_enabled());
@@ -7311,7 +9448,12 @@ int main(int argc, char **argv, char **envp) {
         test_cross_process_event_listeners(argv[0], envp);
         test_sync_dependency_contract();
         test_frame_hazard_matrix();
+        test_blit_run_boundaries();
         test_buffer_range_hazards();
+        test_buffer_reservation_lifetime();
+        test_large_buffer_range_hazards();
+        test_disjoint_buffer_sets();
+        test_indexed_buffer_sets();
         test_sparse_draw_masks_and_nocopy();
         test_input_attachment_index();
         assert(rn_air_mix_features(1234, 0) == 1234 && rn_air_mix_features(1234, RN_AIR_VK_ORDERED_COLOR) != 1234);   // old keys stay, ordered mode gets its own
@@ -7328,6 +9470,7 @@ int main(int argc, char **argv, char **envp) {
         test_vm_cache_and_render_area_descriptor();
         test_draw_stage_and_resource_generations();
         test_phase1_icb_tile_and_mtl4_regressions();
+        test_audit_metal_regressions();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;

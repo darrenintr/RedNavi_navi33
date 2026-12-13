@@ -321,6 +321,7 @@ rn_vk_heap *rn_vk_sparse_heap_create(rn_vk *vk, uint64_t size, uint32_t page_siz
     rn_vk_heap *heap = calloc(1, sizeof(*heap));
     if (!heap) return NULL;
     if (pthread_mutex_init(&heap->lock, NULL)) { free(heap); return NULL; }
+    atomic_init(&heap->refs, 1u);
     const uint32_t pageCount = (uint32_t)pageCount64;
     const size_t words = (pageCount + 63u) / 64u;
     heap->sparsePageBits = calloc(words, sizeof(uint64_t));
@@ -438,6 +439,7 @@ rn_vk_image *rn_vk_image_create_sparse(rn_vk *vk, rn_vk_heap *heap, int fmt, rn_
     im->storage = canStore;
     im->color = asp == VK_IMAGE_ASPECT_COLOR_BIT;
     im->heap = heap;
+    heap_retain(heap);
     im->isSparse = 1;
     im->sparseTileW = tw; im->sparseTileH = th; im->sparseTileD = td;
     im->sparseFirstMipInTail = firstTail;

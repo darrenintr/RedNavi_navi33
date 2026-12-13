@@ -719,24 +719,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (NSString * _Nullable)readOnDevice:(rn_vk *)vk {
     if (!rangeBuffer->b || rangeBuffer->aliasable || rangeBuffer->userGone)
         return @"Indirect command range buffer is no longer available";
-    if (rangeBuffer->userPtr && !rangeBuffer->userZeroCopy)
-        [RedNaviMTLBuffer syncNoCopyIn:YES forBuffers:[NSSet setWithObject:rangeBuffer]];
-    if (rangeBuffer->userGone) return @"Indirect command range buffer lost its caller memory";
+    if (!rn_sync_no_copy_range(rangeBuffer, YES, offset, sizeof(MTLIndirectCommandBufferExecutionRange)))
+        return @"Indirect command range buffer lost its caller memory";
 
-    // The dependency boundary has retired preceding work. Copy through a
-    // Vulkan staging buffer so even a private, GPU-written range is usable.
-    rn_vk_buffer *scratch = rn_vk_upload_acquire(vk, sizeof(MTLIndirectCommandBufferExecutionRange));
-    if (!scratch) return @"Could not allocate staging storage for an indirect command range";
-    const int copied = rn_vk_buffer_copy(vk, rangeBuffer->b, offset, scratch, 0,
-                                         sizeof(MTLIndirectCommandBufferExecutionRange));
-    const void *bytes = copied ? rn_vk_buffer_contents(scratch) : NULL;
-    if (!bytes) {
-        rn_vk_buffer_destroy(vk, scratch);
-        return @"Could not read the indirect command execution range";
-    }
     MTLIndirectCommandBufferExecutionRange range;
-    memcpy(&range, bytes, sizeof(range));
-    rn_vk_upload_release(vk, scratch);
+    if (!rn_read_retired_buffer(vk, rangeBuffer, offset, &range, sizeof(range)))
+        return @"Could not read the indirect command execution range";
     const NSRange resolved = NSMakeRange(range.location, range.length);
     if (!rn_icb_range_fits(resolved, execution->buffer.size))
         return @"GPU selected an out-of-bounds indirect command range";

@@ -13,6 +13,7 @@
 #import <assert.h>
 #import <dlfcn.h>
 #import <stdio.h>
+#import <stdlib.h>
 #import <string.h>
 
 @interface RNFakeNSScreen : NSObject
@@ -125,6 +126,8 @@ static void mock_ro_host_import(const void *cpu, size_t bytes)
 
 int main(void)
 {
+    // CAMetalLayer can ask the installed plug-in for caps even with a mock bridge.
+    if (setenv("RN_VK_DIR", "/nonexistent/rednavi/host-no-icd", 1)) return 2;
     @autoreleasepool {
         // 1. Reject invalid arguments and non-CAMetalLayer objects on strict surface_create.
         struct rn_wsi_metal_surface *surf = NULL;

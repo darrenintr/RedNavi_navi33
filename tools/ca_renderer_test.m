@@ -14,9 +14,11 @@
 #import <objc/message.h>
 #include <IOKit/IOKitLib.h>
 #include <execinfo.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 #include "ca_dynamic_scene.h"
+#include "rn_mtl_perf.h"
 
 extern void instrumentObjcMessageSends(BOOL);
 static int compare_seconds(const void *a, const void *b) {
@@ -49,10 +51,18 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
     double *seconds = calloc(frames, sizeof(*seconds));
     if (!seconds) return 7;
     const char *trace_setting = getenv("RN_PROFILE_PIPELINE");
-    const BOOL trace = trace_setting && strcmp(trace_setting, "1") == 0;
+    const char *frame_times = getenv("RN_COMPOSITE_FRAME_TIMES");
+    const BOOL trace = (trace_setting && !strcmp(trace_setting, "1")) || (frame_times && !strcmp(frame_times, "1"));
     double total = 0;
     unsigned misses60 = 0, misses100 = 0, misses120 = 0, invalid = 0;
+    if (getenv("RN_PERF_EXPECT_DEVICE")) {
+        uint64_t tid = 0;
+        pthread_threadid_np(NULL, &tid);
+        fprintf(stderr, "rn_compositor_scene pid=%d tid=%llu width=%zu height=%zu sublayers=%lu warmup=%u\n",
+                getpid(), tid, width, height, (unsigned long)root.sublayers.count, warmup);
+    }
     for (unsigned frame = 0; frame < warmup + frames; frame++) @autoreleasepool {
+        if (frame == warmup && !rn_perf_barrier(NULL)) { free(seconds); return 2; }
         const CFTimeInterval start = CACurrentMediaTime();
         const uint64_t start_ns = trace ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         [CATransaction begin];
@@ -107,8 +117,8 @@ static int benchmark_compositor(CARenderer *renderer, CALayer *root, CALayer *mo
         const double elapsed = CACurrentMediaTime() - start;
         if (frame < warmup) continue;
         if (trace) {
-            fprintf(stderr, "rn_compositor_frame frame=%u start_ns=%llu render_end_ns=%llu drain_end_ns=%llu end_ns=%llu\n",
-                frame - warmup, start_ns, render_end_ns, drain_end_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+            fprintf(stderr, "rn_compositor_frame frame=%u start_ns=%llu render_end_ns=%llu drain_end_ns=%llu end_ns=%llu pid=%d\n",
+                frame - warmup, start_ns, render_end_ns, drain_end_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC), getpid());
         }
         seconds[frame - warmup] = elapsed;
         total += elapsed;
@@ -257,7 +267,9 @@ int main(int argc, char **argv) {
         else {
             NSBundle *b = [NSBundle bundleWithPath:@(argv[1])];
             NSError *e = nil;
-            printf("bundle load: %d\n", [b loadAndReturnError:&e]);
+            const BOOL loaded = [b loadAndReturnError:&e];
+            printf("bundle load: %d\n", loaded);
+            if (!loaded) { fprintf(stderr, "%s\n", e.description.UTF8String); return 3; }
             Class k = objc_getClass("RedNaviMTLDevice");
             io_service_t svc = 0; io_iterator_t it;
             if (k && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
@@ -270,6 +282,7 @@ int main(int argc, char **argv) {
         }
         if (!dev) { puts("no device"); return 4; }
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
+        if (!rn_perf_device_ok(dev)) return 2;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (getenv("RN_TRACE_ENC")) trace_install(dev, q);
         if (getenv("RN_DYNAMIC_UI_TEST")) return rn_ca_dynamic_scene(dev, q, @(argv[2]));

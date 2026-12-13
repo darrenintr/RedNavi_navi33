@@ -18,6 +18,7 @@ offscreen_manifest=$(/bin/sh "$TRIAL_SCRIPT" metal-manifest "$BUNDLE")
 /usr/bin/kmutil showloaded >"$LOGS/loaded-drivers.txt" 2>&1 || true
 /usr/sbin/ioreg -rn RedNaviProbe -d1 -l -w0 | /usr/bin/grep '"navi33-vm"' >"$LOGS/vm-before.txt" || true
 export RN_METAL_COMPUTE=1
+export RN_VK_IGNORE_PERF_MARKERS=1
 export RN_VK_DIR="$BUNDLE/Contents/Resources/vk"
 status=0
 

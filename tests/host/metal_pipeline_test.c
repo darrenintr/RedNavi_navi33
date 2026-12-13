@@ -140,24 +140,27 @@ static VkResult begin_buffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo 
     return VK_SUCCESS;
 }
 
-static unsigned timestamps, query_reads;
+static unsigned timestamps[2], query_reads;
 static void reset_queries(VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t count) {
-    assert(cb && pool && !first && count == 2);
-    timestamps = 0;
+    assert(cb && pool && (first == 0 || first == 2) && count == 2);
+    timestamps[first / 2] = first;
 }
 static void timestamp(VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkQueryPool pool, uint32_t query) {
-    assert(cb && stage == VK_PIPELINE_STAGE_TRANSFER_BIT && pool && query == timestamps);
-    timestamps++;
+    assert(cb && pool && query < 4 && query == timestamps[query / 2]);
+    assert(stage == (query < 2 ? VK_PIPELINE_STAGE_TRANSFER_BIT :
+                     query == 2 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT));
+    timestamps[query / 2]++;
 }
 static VkResult read_queries(VkDevice dev, VkQueryPool pool, uint32_t first, uint32_t count,
                              size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags flags) {
     (void)dev;
     assert_idle();
-    assert(timestamps == 2 && pool && !first && count == 2 && size == 16 && stride == 8 && flags == VK_QUERY_RESULT_64_BIT);
+    assert((first == 0 || first == 2) && timestamps[first / 2] == first + 2);
+    assert(pool && count == 2 && size == 16 && stride == 8 && flags == VK_QUERY_RESULT_64_BIT);
     uint64_t *ticks = data;
     ticks[0] = (UINT64_C(1) << 36) - 10;
     ticks[1] = 40;
-    query_reads++;
+    if (!first) query_reads++;
     return VK_SUCCESS;
 }
 static void copy_to_buffer(VkCommandBuffer cb, VkImage image, VkImageLayout layout, VkBuffer buffer,
@@ -511,6 +514,7 @@ static void noop_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineS
 static void test_damage_upload(rn_vk *vk) {
     rn_vk_buffer staging = {.buf = (VkBuffer)(uintptr_t)1};
     rn_vk_image image = {.w = 3, .h = 6, .d = 1, .levels = 1, .layers = 1, .texel = 4,
+        .format = RN_VK_BGRA8, .samples = VK_SAMPLE_COUNT_1_BIT, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
         .img = (VkImage)(uintptr_t)1, .stage = &staging, .surfId = 17, .initialized = 1, .mirrorValid = 1};
     rn_vk_surface_host_wrote_rows(&image, 4, 5);
     rn_vk_surface_host_wrote_rows(&image, 3, 4);
@@ -975,6 +979,117 @@ static void init_slab_mock_vk(rn_vk *svk) {
     svk->CmdCopyBufferToImage = slab_copy_buf_to_img;
 }
 
+static void destroy_slab_mock_locks(rn_vk *vk) {
+    pthread_mutex_destroy(&vk->retireLock);
+    pthread_mutex_destroy(&vk->slabLock);
+    pthread_mutex_destroy(&vk->renderPoolLock);
+    pthread_mutex_destroy(&vk->submitLock);
+    pthread_mutex_destroy(&vk->recordLock);
+}
+
+static VkBufferImageCopy surfaceCopies[4];
+static uint32_t surfaceCopyCount;
+static void capture_surface_copies(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout layout,
+                                   uint32_t count, const VkBufferImageCopy *copies) {
+    assert(cb && src && dst && layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    assert(count && count <= sizeof(surfaceCopies) / sizeof(*surfaceCopies));
+    surfaceCopyCount = count;
+    memcpy(surfaceCopies, copies, count * sizeof(*copies));
+}
+
+static void test_sparse_surface_upload(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CmdCopyBufferToImage = capture_surface_copies;
+    rn_vk_buffer stage = {.buf = (VkBuffer)(uintptr_t)1, .size = 64 * 32 * 4};
+    rn_vk_image im = {.w = 64, .h = 32, .d = 1, .layers = 1, .levels = 1, .texel = 4, .format = RN_VK_BGRA8,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .img = (VkImage)(uintptr_t)2, .stage = &stage, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .layout = VK_IMAGE_LAYOUT_GENERAL, .surfId = 17, .initialized = 1, .mirrorValid = 1};
+    rn_vk_image *one[] = {&im};
+    rn_vk_surface_host_wrote_rows(&im, 1, 2); // external writer
+    rn_vk_surface_host_wrote_rect(&im, 4, 5, 4, 3);
+    rn_vk_surface_host_wrote_rect(&im, 8, 5, 4, 3);
+    rn_vk_surface_host_wrote_rect(&im, 6, 6, 4, 1);
+    rn_vk_surface_host_wrote_rect(&im, 60, 29, 4, 3);
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && batch_images_in(batch, one, 1) && !im.dirty && surfaceCopyCount == 3);
+    unsigned char covered[32][64] = {0};
+    for (unsigned i = 0; i < surfaceCopyCount; i++) {
+        const VkBufferImageCopy *r = &surfaceCopies[i];
+        const unsigned x = r->imageOffset.x, y = r->imageOffset.y;
+        assert(r->bufferRowLength == 64 && r->bufferOffset == (y * 64 + x) * 4);
+        assert(x + r->imageExtent.width <= 64 && y + r->imageExtent.height <= 32);
+        for (unsigned j = y; j < y + r->imageExtent.height; j++)
+            for (unsigned k = x; k < x + r->imageExtent.width; k++) covered[j][k]++;
+    }
+    for (unsigned y = 0; y < 32; y++) for (unsigned x = 0; x < 64; x++)
+        assert(covered[y][x] == (y == 1 || (x >= 4 && x < 12 && y >= 5 && y < 8) || (x >= 60 && y >= 29)));
+    VkBufferImageCopy expected[3];
+    memcpy(expected, surfaceCopies, sizeof(expected));
+    rn_vk_render_batch_abort(batch);
+    assert(im.dirty && im.layout == VK_IMAGE_LAYOUT_GENERAL);
+    surfaceCopyCount = 0;
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && batch_images_in(batch, one, 1) && surfaceCopyCount == 3);
+    assert(!memcmp(expected, surfaceCopies, sizeof(expected)));
+    batch->opCount++;
+    vk.QueueSubmit = submit;
+    gpu.reject = 1;
+    assert(rn_vk_render_batch_finish(batch) == 2);
+    gpu.reject = 0;
+    assert(im.dirty && im.initialized && im.layout == VK_IMAGE_LAYOUT_GENERAL);
+    surfaceCopyCount = 0;
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 3 && !memcmp(expected, surfaceCopies, sizeof(expected)));
+
+    // An intervening write can reuse the list after encoding. Neither write
+    // may be dropped when the original batch is abandoned.
+    rn_vk_surface_host_wrote_rect(&im, 1, 1, 4, 4);
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && batch_images_in(batch, one, 1));
+    rn_vk_surface_host_wrote_rect(&im, 50, 26, 2, 2);
+    rn_vk_render_batch_abort(batch);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].imageExtent.width == 64 && surfaceCopies[0].imageExtent.height == 32);
+
+    rn_vk_surface_host_wrote_rows(&im, 0, 1);
+    rn_vk_surface_host_wrote_rows(&im, 31, 32);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 2 && !surfaceCopies[0].imageOffset.y && surfaceCopies[1].imageOffset.y == 31);
+    rn_vk_surface_host_wrote_rect(&im, 5, 5, 2, 2);
+    im.mirrorValid = 0;
+    rn_vk_surface_host_wrote_rect(&im, 16, 9, 3, 3);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].imageExtent.width == 64 && surfaceCopies[0].imageExtent.height == 32);
+    im.mirrorValid = 1;
+
+    // Packed R8 needs a four-byte aligned start without truncating the right edge.
+    im.format = RN_VK_R8;
+    im.texel = 1;
+    rn_vk_surface_host_wrote_rect(&im, 7, 3, 4, 2);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].bufferOffset == 196 &&
+           surfaceCopies[0].imageOffset.x == 4 && surfaceCopies[0].imageExtent.width == 7);
+    rn_vk_surface_host_wrote_rect(&im, 2, 3, 60, 4);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].imageExtent.width == 64);
+    im.w = 63;
+    rn_vk_surface_host_wrote_rect(&im, 61, 7, 2, 2);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].bufferOffset == 4 * 63 &&
+           surfaceCopies[0].imageOffset.y == 4 && surfaceCopies[0].imageExtent.height == 5);
+    im.w = 64;
+    im.format = RN_VK_BGRA8;
+    im.texel = 4;
+    for (unsigned i = 0; i <= RN_VK_MAX_DIRTY_RECTS; i++)
+        rn_vk_surface_host_wrote_rect(&im, 2 * (i % 32), 2 * (i / 32), 1, 1);
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1));
+    assert(surfaceCopyCount == 1 && surfaceCopies[0].imageExtent.width == 64 && surfaceCopies[0].imageExtent.height == 32);
+    free(im.dirtyRects);
+    destroy_slab_mock_locks(&vk);
+}
+
 static void test_slab_suballoc(void) {
     rn_vk svk;
     init_slab_mock_vk(&svk);
@@ -1206,6 +1321,9 @@ static void test_render_fixes(void) {
     rn_vk_image_set_surface_seed(sib2, 1, 1, 1, 0);
     rn_vk_image_set_surface_seed(otherPlane, 1, 1, 0, 8);
     rn_vk_image_set_surface_seed(otherId, 1, 1, 0, 8);
+    // A repeated miss before parking the siblings must not hide a new entry.
+    rn_vk_invalidate_cached_surface(&svk, 17, 0);
+    rn_vk_invalidate_cached_surface(&svk, 17, 0);
     rn_vk_image_destroy(&svk, sib1);
     rn_vk_image_destroy(&svk, sib2);
     rn_vk_image_destroy(&svk, otherPlane);
@@ -1216,6 +1334,15 @@ static void test_render_fixes(void) {
     assert(sib2->surfSeedValid == 0 && sib2->seedUntrusted == 1 && sib2->mirrorValid == 1);
     assert(otherPlane->surfSeedValid == 1 && otherPlane->seedClean == 8);
     assert(otherId->surfSeedValid == 1 && otherId->seedClean == 8);
+    // A missing plane and a different ID in the same miss slot cannot
+    // suppress the next invalidation of a real cached plane.
+    rn_vk_invalidate_cached_surface(&svk, 17, 2);
+    rn_vk_invalidate_cached_surface(&svk, 17, 1);
+    assert(!otherPlane->surfSeedValid);
+    rn_vk_invalidate_cached_surface(&svk, 99 ^ 0x101u, 0);
+    assert(otherId->surfSeedValid);
+    rn_vk_invalidate_cached_surface(&svk, 99, 0);
+    assert(!otherId->surfSeedValid);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
         if (svk.imageCache[i]) {
             free(svk.imageCache[i]->stage);
@@ -1440,7 +1567,13 @@ static void test_host_writeback(void) {
     rn_vk vk;
     init_slab_mock_vk(&vk);
     vk.CmdCopyImageToBuffer = writeback_img_to_buf;
+    vk.hostimport = 1;
+    assert(!rn_vk_supports_host_buffer_import(&vk));
     vk.GetMemoryHostPointerPropertiesEXT = mock_host_ptr_props;
+    assert(rn_vk_supports_host_buffer_import(&vk));
+    vk.hostimport = 0;
+    assert(!rn_vk_supports_host_buffer_import(&vk));
+    vk.hostimport = 1;
     void *address = (void *)(uintptr_t)0x100000;
     assert(!rn_vk_import_writeback_host(&vk, address, 8191));
     vk.mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
@@ -1627,9 +1760,19 @@ static void test_bounce_transfer(void) {
         .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
     const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x777;
 
-    // Default: a transfer over 1 MiB goes through the device-local bounce buffer, created once.
     unsetenv("RN_VK_DIRECT_TRANSFER");
     configure_vk_env();
+    // A mapped device-local stage is already on the right heap, even at 4 MiB.
+    staging.inVram = 1;
+    memset(&bounceMock, 0, sizeof(bounceMock));
+    transfer_image(&svk, cb, &big, 1);
+    transfer_image(&svk, cb, &big, 0);
+    assert(!svk.bounceTried && !svk.bounce && !bounceMock.bufferCopies);
+    assert(bounceMock.bufToImg == 1 && bounceMock.imgToBuf == 1 &&
+           bounceMock.imgCopySrc == staging.buf && bounceMock.imgCopyDst == staging.buf);
+
+    // Default: a nonlocal transfer over 1 MiB uses the device-local bounce buffer, created once.
+    staging.inVram = 0;
     memset(&bounceMock, 0, sizeof(bounceMock));
     transfer_image(&svk, cb, &big, 1);
     assert(svk.bounce && bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
@@ -1703,6 +1846,12 @@ static void test_bounce_transfer(void) {
 // returns 0 and rn_profile_end emits nothing. The events also go to stderr; they are captured in a pipe so the
 // caller's own trace check sees none of them.
 static void test_profile_deadline(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.readbackQueries = (VkQueryPool)(uintptr_t)1;
+    vk.CmdResetQueryPool = reset_queries;
+    vk.CmdWriteTimestamp = timestamp;
+    vk.profileRenderBatch = 1;
     int pfd[2];
     assert(pipe(pfd) == 0);
     int savedErr = dup(STDERR_FILENO);
@@ -1715,16 +1864,29 @@ static void test_profile_deadline(void) {
     uint64_t start = rn_profile_start();
     assert(start != 0);
     rn_profile_end("test", "before_deadline", start, 0, -1);
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && batch->gpuSample);
+    rn_vk_render_batch_abort(batch);
     sleep(2);
+    rn_profile_end("test", "straddled_deadline", start, 0, 0);
     assert(rn_profile_start() == 0);
     assert(rn_profile_start() == 0);   // switched off for good
     rn_profile_end("test", "after_deadline", rn_profile_start(), 0, -1);   // start is 0: nothing is emitted
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && !batch->gpuSample);
+    rn_vk_render_batch_abort(batch);
+    vk.forceBatchTimestamps = 1;
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && batch->gpuSample);
+    rn_vk_render_batch_abort(batch);
+    destroy_slab_mock_locks(&vk);
     char buf[8192];
     size_t n = 0;
     ssize_t r;
     while ((r = read(pfd[0], buf + n, sizeof(buf) - 1 - n)) > 0) n += (size_t)r;
     buf[n] = 0;
     assert(strstr(buf, "stage=test path=before_deadline"));
+    assert(!strstr(buf, "straddled_deadline"));
     assert(!strstr(buf, "after_deadline"));
     dup2(savedErr, STDERR_FILENO);
     close(savedErr);
@@ -2207,10 +2369,10 @@ static void test_depth_copy_layout(void) {
     rn_vk_image view = root;
     view.base = &root; view.level = 1; view.layer = 1; view.levels = 1; view.layers = 2;
     rn_vk_buffer buf = {.size = 4096};
-    VkBufferImageCopy c;
+    rn_buffer_image_copy c;
     assert(buffer_image_copy_layout_aspect(&view, 0, 1, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == 1);
-    assert(c.imageSubresource.mipLevel == 1 && c.imageSubresource.baseArrayLayer == 2 && c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
-    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 1 && c.imageSubresource.mipLevel == 1);
+    assert(c.region.imageSubresource.mipLevel == 1 && c.region.imageSubresource.baseArrayLayer == 2 && c.region.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(buffer_image_copy_layout_aspect(&view, 0, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 8, 0, RN_VK_BLIT_ASPECT_STENCIL, &c) == 1 && c.region.imageSubresource.mipLevel == 1);
     // outside the view, though inside the root; wrapped indices
     assert(buffer_image_copy_layout_aspect(&view, 1, 0, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
     assert(buffer_image_copy_layout_aspect(&view, 0, 2, 0, 0, 0, 3, 2, 1, &buf, 4, 16, 0, RN_VK_BLIT_ASPECT_DEPTH, &c) == -1);
@@ -3125,9 +3287,11 @@ static void test_addressable_buffers(void) {
     assert(shared && rn_vk_buffer_address(shared) == address_result && rn_vk_buffer_contents(shared));
     assert(shared->noCache && !shared->needsZero);
     address_result += 256;
-    rn_vk_buffer *local = rn_vk_buffer_create_addressable(&vk, 256, 1);
+    rn_vk_buffer *local = rn_vk_buffer_create_addressable(&vk, 255, 1);
     assert(local && rn_vk_buffer_address(local) == address_result && !rn_vk_buffer_contents(local));
     assert(local->needsZero && rn_vk_buffer_is_private(local));
+    assert(rn_vk_buffer_length(local) == 255 && arena_req_bytes == 256);
+    assert(!rn_vk_buffer_create_addressable(&vk, SIZE_MAX, 1));
     rn_vk_buffer_destroy(&vk, shared);
     rn_vk_buffer_destroy(&vk, local);
 
@@ -3298,9 +3462,11 @@ static void test_small_buffer_and_upload_cache(void) {
     slabMock.reqAlign = 256;
 
     // Slab-backed small buffers (b->mem == NULL, b->slab != NULL) must hit bufCache and return zeroed.
-    rn_vk_buffer *small = rn_vk_buffer_create(&svk, 64);
+    memset(slabMock.dummyMap, 0xca, 256);
+    rn_vk_buffer *small = rn_vk_buffer_create_initialized(&svk, 64, NULL);
     assert(small && small->slab && !small->mem && slabMock.mems == 1 && slabMock.bufs == 1);
     assert(small->size == 64 && buffer_capacity(small) == 256 && rn_vk_buffer_length(small) == 64);
+    for (size_t i = 0; i < 256; i++) assert(((uint8_t *)small->map)[i] == 0);
     memset(rn_vk_buffer_contents(small), 0xa5, buffer_capacity(small));
     rn_vk_buffer_destroy(&svk, small);
     assert(svk.bufCacheCount == 1 && svk.bufCacheBytes == 256);
@@ -3316,8 +3482,17 @@ static void test_small_buffer_and_upload_cache(void) {
     assert(again == small && again->size == 72 && buffer_capacity(again) == 256 && slabMock.mems == 1 && svk.bufCacheBytes == 0);
     bytes = rn_vk_buffer_contents(again);
     for (size_t i = 0; i < 256; i++) assert(bytes[i] == 0);
-    // A different size class is not merged with it, and a zero length stays zero while the allocation is a class.
+    // A copy consumes exactly the supplied data. Scrub even the part
+    // outside the logical length before another owner can see it.
+    uint8_t initial[73];
+    for (unsigned i = 0; i < sizeof(initial); i++) initial[i] = (uint8_t)(i + 1);
+    memset(again->map, 0xa5, 256);
     rn_vk_buffer_destroy(&svk, again);
+    rn_vk_buffer *copied = rn_vk_buffer_create_initialized(&svk, sizeof(initial), initial);
+    assert(copied == small && copied->size == sizeof(initial) && !memcmp(copied->map, initial, sizeof(initial)));
+    for (size_t i = sizeof(initial); i < 256; i++) assert(((uint8_t *)copied->map)[i] == 0);
+    rn_vk_buffer_destroy(&svk, copied);
+    // A different size class is not merged with it, and a zero length stays zero while the allocation is a class.
     rn_vk_buffer *zero = rn_vk_buffer_create(&svk, 0);
     assert(zero == small && zero->size == 0 && buffer_capacity(zero) == 256);
     rn_vk_buffer_destroy(&svk, zero);
@@ -3928,8 +4103,24 @@ static void test_host_owner_unmap_after_free(void) {
     assert(owner2 == 0 && hostImportBudgetMock.liveBytes == 0);
     assert(ownerOrderCount == 2 && ownerOrderEvents[0] == 1 && ownerOrderEvents[1] == 2);
 
-    // Clean up remaining parked im1 before tearing down svk.
+    // The CPU ICD can decline a direct no-copy import. Exercise that exact
+    // owner path with a mapped mock buffer small enough for the reuse pool.
+    ownerOrderCount = 0;
+    int caller = 1;
+    rn_vk_buffer *host = rn_vk_import_host_buffer_rw(&svk, (void *)(uintptr_t)0x6000000, 65536);
+    assert(host && host->externalHost && host->map == (void *)(uintptr_t)0x6000000);
+    rn_vk_buffer_set_host_owner(host, &caller, order_release_owner);
     svk.retireCompleted = 2;
+    svk.retireSubmitted = 3;
+    rn_vk_buffer_destroy(&svk, host);
+    drain_retired(&svk);
+    assert(caller == 1 && !ownerOrderCount && hostImportBudgetMock.liveBytes == 65536);
+    svk.retireCompleted = 3;
+    drain_retired(&svk);
+    assert(!caller && !hostImportBudgetMock.liveBytes);
+    assert(ownerOrderCount == 2 && ownerOrderEvents[0] == 1 && ownerOrderEvents[1] == 2);
+
+    // Clean up remaining parked im1 before tearing down svk.
     image_cache_purge(&svk);
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.slabLock);
@@ -4501,13 +4692,14 @@ static void test_multi_attachment_fb_cache_and_unzeroed_fast_path(void) {
     assert(b && rn_vk_render_pass_ex(b, &tg, 1, &dt, NULL, &draw, 1) == 0);
     assert(batchOptMock.fbCreateCalls == 1 && batchOptMock.fillCalls == 1 && vk.unzeroedBuffers == 0 && !ibuf.needsZero);
     rn_vk_render_batch_abort(b);
+    assert(ibuf.needsZero && vk.unzeroedBuffers == 1);
 
     // Invalidate by depth image destruction -> destroys cached framebuffer cleanly.
     fb_cache_invalidate_image(&vk, &depthImg);
     assert(batchOptMock.fbDestroyCalls == 1);
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tg, 1, &dt, NULL, &draw, 1) == 0);
-    assert(batchOptMock.fbCreateCalls == 2);
+    assert(batchOptMock.fbCreateCalls == 2 && batchOptMock.fillCalls == 2 && !ibuf.needsZero);
     rn_vk_render_batch_abort(b);
 
     // Destroy render pipeline -> invalidates remaining cached framebuffer.
@@ -5128,6 +5320,162 @@ static void bugfix_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, 
     bugfixMock.barriers++;
 }
 
+static void check_copy_regions(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy *r) {
+    assert(cb && src && dst && src != dst && count == 3);
+    assert(r[0].srcOffset == 0 && r[0].dstOffset == 4 && r[0].size == 8);
+    assert(r[1].srcOffset == 12 && r[1].dstOffset == 32 && r[1].size == 12);
+    assert(r[2].srcOffset == 0 && r[2].dstOffset == 124 && r[2].size == 4);
+    bounceMock.bufferCopies++;
+}
+
+static void test_buffer_copy_regions(void) {
+    rn_vk vk = {.CmdPipelineBarrier = bugfix_pipeline_barrier, .CmdCopyBuffer = check_copy_regions};
+    rn_vk_render_batch batch = {.vk = &vk, .cb = (VkCommandBuffer)(uintptr_t)0x10};
+    rn_vk_buffer a = {.buf = (VkBuffer)(uintptr_t)1, .size = 128};
+    rn_vk_buffer b = {.buf = (VkBuffer)(uintptr_t)2, .size = 128, .capacity = 256};
+    rn_vk_buffer c = {.buf = (VkBuffer)(uintptr_t)3, .size = 128};
+    rn_vk_buffer_copy_region r[] = {{0, 4, 8}, {12, 32, 12}, {0, 124, 4}};
+    bugfixMock.barriers = bounceMock.bufferCopies = 0;
+    // Repeated reads are legal. A bad tail must not record a valid prefix,
+    // consume an implicit clear, or alter the next transfer's barrier.
+    const rn_vk_buffer_copy_region invalid[] = {
+        {0, 40, 8}, {0, 0, 4}, {0, 124, 8}, {UINT64_MAX - 3, 124, 4}, {4, 48, 0}, {1, 48, 4},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        r[2] = invalid[i];
+        assert(!rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3));
+    }
+    r[2] = (rn_vk_buffer_copy_region){0, 124, 4};
+    assert(!rn_vk_render_batch_try_copy_regions(&batch, &a, &a, r, 3));
+    assert(!rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, RN_VK_BUFFER_COPY_REGIONS + 1));
+    a.needsZero = 1;
+    assert(!rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3) && a.needsZero);
+    a.needsZero = 0;
+    b.externalHost = 1;
+    assert(!rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3));
+    assert(rn_vk_buffer_is_external_host(&b) && !rn_vk_buffer_is_external_host(&a));
+    b.externalHost = 0;
+    assert(!batch.opCount && !bugfixMock.barriers && !bounceMock.bufferCopies);
+    assert(rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3));
+    assert(rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3)); // WAW
+    assert(rn_vk_render_batch_try_copy_regions(&batch, &b, &c, r, 3)); // RAW
+    assert(rn_vk_render_batch_try_copy_regions(&batch, &a, &b, r, 3)); // WAR
+    assert(bugfixMock.barriers == 4 && bounceMock.bufferCopies == 4);
+    b.externalHost = 1;
+    assert(rn_vk_render_batch_try_copy_regions_non_alias(&batch, &a, &b, r, 3));
+    b.externalHost = 0;
+    assert(bugfixMock.barriers == 5 && bounceMock.bufferCopies == 5);
+}
+
+// Model Vulkan's word-rounded VK_WHOLE_SIZE against the actual allocation,
+// not the potentially shorter logical Metal buffer.
+static void model_fill(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t word) {
+    const rn_vk_buffer *d = (const rn_vk_buffer *)(uintptr_t)dst;
+    assert(cb && off < buffer_capacity(d) && !(off & 3));
+    if (size == VK_WHOLE_SIZE) size = (buffer_capacity(d) - off) & ~UINT64_C(3);
+    assert(!(size & 3) && size <= buffer_capacity(d) - off);
+    memset((uint8_t *)d->map + off, (uint8_t)word, size);
+}
+
+static void model_fill_edges(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy *r) {
+    const rn_vk_buffer *s = (const rn_vk_buffer *)(uintptr_t)src, *d = (const rn_vk_buffer *)(uintptr_t)dst;
+    assert(cb && count && count <= 2);
+    for (unsigned i = 0; i < count; i++) {
+        assert(r[i].size && r[i].srcOffset + r[i].size <= s->size && r[i].dstOffset + r[i].size <= d->size);
+        memcpy((uint8_t *)d->map + r[i].dstOffset, (uint8_t *)s->map + r[i].srcOffset, r[i].size);
+    }
+}
+
+static void test_buffer_fill_limits(void) {
+    rn_vk vk = {.CmdPipelineBarrier = bugfix_pipeline_barrier, .CmdFillBuffer = model_fill, .CmdCopyBuffer = model_fill_edges};
+    rn_vk_render_batch batch = {.vk = &vk, .cb = (VkCommandBuffer)(uintptr_t)1};
+    uint8_t data[32], expected[32], temp[256];
+    rn_vk_buffer dst = {.buf = (VkBuffer)(uintptr_t)&dst, .map = data};
+    rn_vk_buffer upload = {.buf = (VkBuffer)(uintptr_t)&upload, .map = temp, .capacity = sizeof(temp)};
+    pthread_mutex_init(&vk.renderPoolLock, NULL);
+    dst.size = 15;
+    assert(!rn_vk_render_batch_fill_buffer(&batch, &dst, 0, 15, 1, NULL));
+    assert(rn_vk_render_batch_fill_buffer(&batch, &dst, 12, 4, 1, NULL) == -1);
+    assert(!batch.inTransferStream && !batch.opCount);
+    for (unsigned pooled = 0; pooled <= 1; pooled++) {
+        dst.capacity = pooled ? sizeof(data) : 0;
+        for (dst.size = 15; dst.size <= 16; dst.size++) {
+            for (size_t i = 0; i < dst.size; i++) for (size_t end = i + 1; end <= dst.size; end++) {
+                memset(data, 0x5a, sizeof(data));
+                memset(expected, 0x5a, sizeof(expected));
+                memset(expected + i, 0xc3, end - i);
+                vk.uploadCache[0] = &upload;
+                rn_vk_buffer *scratch = NULL;
+                assert(rn_vk_render_batch_fill_buffer(&batch, &dst, i, end - i, 0xc3, &scratch) == 1);
+                assert(!memcmp(data, expected, sizeof(data)));
+                assert(scratch == (((i | end) & 3) ? &upload : NULL));
+            }
+        }
+    }
+    pthread_mutex_destroy(&vk.renderPoolLock);
+}
+
+static unsigned clearDependencies;
+static void model_clear_dependency(VkCommandBuffer cb, const VkDependencyInfo *dep) {
+    assert(cb && dep && dep->memoryBarrierCount == 1);
+    const VkMemoryBarrier2 *barrier = dep->pMemoryBarriers;
+    if ((barrier->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
+        (barrier->dstAccessMask & (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)))
+        clearDependencies++;
+}
+
+static void test_private_buffer_initialization(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CreateBuffer = arena_create_buf;
+    vk.GetBufferMemoryRequirements = arena_buf_reqs;
+    vk.CmdFillBuffer = model_fill;
+    vk.CmdCopyBuffer = model_fill_edges;
+    vk.sync2 = 1;
+    vk.CmdPipelineBarrier2 = model_clear_dependency;
+    uint8_t data[32], readback[32];
+    rn_vk_buffer out = {.buf = (VkBuffer)(uintptr_t)&out, .map = readback, .size = sizeof(readback)};
+    rn_vk_buffer *local = rn_vk_buffer_create_private(&vk, 15);
+    assert(local && !local->map && local->needsZero && rn_vk_buffer_length(local) == 15);
+    // Only the mock commands can see the deliberately dirty device storage.
+    local->buf = (VkBuffer)(uintptr_t)local;
+    local->map = data;
+    memset(data, 0xa5, sizeof(data));
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_batch_fill_buffer(batch, local, 15, 0, 1, NULL) == 1);
+    assert(rn_vk_render_batch_fill_buffer(batch, local, 12, 4, 1, NULL) == -1 && local->needsZero);
+    clearDependencies = 0;
+    assert(rn_vk_render_batch_fill_buffer(batch, local, 4, 4, 0x39, NULL) == 1);
+    for (unsigned i = 0; i < 15; i++) assert(data[i] == (i >= 4 && i < 8 ? 0x39 : 0));
+    assert(arena_req_bytes == 16 && buffer_capacity(local) == arena_req_bytes);
+    for (unsigned i = 16; i < sizeof(data); i++) assert(data[i] == 0xa5);
+    assert(!local->needsZero && clearDependencies == 1);
+    rn_vk_render_batch_abort(batch);
+    assert(local->needsZero && vk.unzeroedBuffers == 1);
+
+    // Even a complete replacement that skips the clear has to roll back
+    // on rejection. On retry a first read must see zeros, not that data.
+    batch = rn_vk_render_batch_begin(&vk);
+    memset(readback, 0x62, sizeof(readback));
+    assert(batch && rn_vk_render_batch_copy_buffer(batch, &out, 0, local, 0, 15) == 1);
+    assert(!local->needsZero && !vk.unzeroedBuffers);
+    vk.QueueSubmit = submit;
+    gpu.reject = 1;
+    assert(rn_vk_render_batch_finish(batch) == 2);
+    gpu.reject = 0;
+    assert(local->needsZero && vk.unzeroedBuffers == 1);
+    vk.QueueSubmit = slab_sync_submit;
+    clearDependencies = 0;
+    assert(rn_vk_buffer_copy(&vk, local, 0, &out, 1, 15));
+    assert(!local->needsZero && !vk.unzeroedBuffers && clearDependencies == 1);
+    for (unsigned i = 0; i < sizeof(readback); i++) assert(readback[i] == (i && i < 16 ? 0 : 0x62));
+    rn_vk_buffer_destroy(&vk, local);
+    assert(!rn_vk_buffer_create_private(&vk, SIZE_MAX));
+    batch_pool_clear(&vk);
+    slab_purge_empty(&vk, 0, 0);
+    destroy_slab_mock_locks(&vk);
+}
+
 static void bugfix_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents c) {
     (void)cb; (void)info; (void)c;
     bugfixMock.renderPassBegins++;
@@ -5370,6 +5718,16 @@ static void test_big_buf_cache_and_img_mem_pool(void) {
     rn_vk_buffer *b2 = rn_vk_buffer_create(&svk, 1000u << 10);
     assert(b2 == b1 && b2->size == (1000u << 10) && slabMock.mems == 1 && svk.bigBufCacheCount == 0);
     assert(((const uint8_t *)b2->map)[0] == 0 && ((const uint8_t *)b2->map)[4095] == 0);
+    memset(b2->map, 0xa5, buffer_capacity(b2));
+    rn_vk_buffer_destroy(&svk, b2);
+    const size_t len = (1000u << 10) - 3;
+    uint8_t *initial = malloc(len);
+    assert(initial);
+    memset(initial, 0x39, len);
+    b2 = rn_vk_buffer_create_initialized(&svk, len, initial);
+    assert(b2 == b1 && b2->size == len && !memcmp(b2->map, initial, len));
+    for (size_t i = len; i < buffer_capacity(b2); i++) assert(((uint8_t *)b2->map)[i] == 0);
+    free(initial);
 
     // Destroy again and verify TTL expiry via rn_vk_reclaim_idle().
     rn_vk_buffer_destroy(&svk, b2);
@@ -5474,6 +5832,97 @@ static void ra_copy_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkIma
     raMock.lastCopyDst = d;
     if (c && r) raMock.lastCopyExtent = r[0].extent;
 }
+
+static void test_copy_overwrite(void) {
+    rn_vk vk;
+    init_slab_mock_vk(&vk);
+    vk.CmdCopyImageToBuffer = bounce_img_to_buf;
+    vk.CmdCopyImage = ra_copy_image;
+    vk.CmdFillBuffer = model_fill;
+    rn_vk_image src = {.img = (VkImage)(uintptr_t)1, .format = RN_VK_BGRA8, .texel = 4,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .samples = VK_SAMPLE_COUNT_1_BIT, .viewType = VK_IMAGE_VIEW_TYPE_3D,
+        .w = 4, .h = 2, .d = 2, .levels = 1, .layers = 1, .layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .initialized = 1};
+    uint8_t data[128];
+    rn_vk_buffer local = {.buf = (VkBuffer)(uintptr_t)&local, .map = data, .deviceLocal = 1};
+    mark_buffer_needs_zero(&vk, &local);
+    const struct { unsigned h, d, off, row, slice, size, whole; } cases[] = {
+        {2, 2, 0, 16, 32, 64, 1}, {1, 1, 0, 64, 0, 16, 1},
+        {2, 2, 0, 20, 40, 76, 0}, {2, 2, 0, 16, 48, 80, 0},
+        {2, 2, 4, 16, 32, 68, 0}, {2, 2, 0, 16, 32, 65, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        local.size = cases[i].size;
+        local.capacity = align_up(local.size, 4);
+        memset(data, 0x5c, sizeof(data));
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+        assert(batch && rn_vk_render_batch_copy_image_to_buffer(batch, &src, 0, 0, 0, 0, 0, 4, cases[i].h, cases[i].d,
+            &local, cases[i].off, cases[i].row, cases[i].slice) == 1);
+        // The mock image copy writes no bytes, isolating the implicit clear.
+        assert(!local.needsZero && data[0] == (cases[i].whole ? 0x5c : 0) && data[local.capacity] == 0x5c);
+        rn_vk_render_batch_abort(batch);
+        assert(local.needsZero && vk.unzeroedBuffers == 1);
+    }
+    clear_buffer_needs_zero(&vk, &local);
+    rn_vk_buffer stage = {.buf = (VkBuffer)(uintptr_t)2, .size = sizeof(data), .inVram = 1};
+    rn_vk_image dst = src;
+    dst.img = (VkImage)(uintptr_t)3;
+    dst.stage = &stage;
+    dst.dirty = 1;
+    dst.initialized = 0;
+    dst.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (int fromBuffer = 0; fromBuffer <= 1; fromBuffer++) {
+        for (int mode = 0; mode < 5; mode++) {
+            unsigned w = mode == 1 ? 3 : 4, d = mode == 2 ? 1 : 2;
+            dst.levels = mode == 3 ? 2 : 1;
+            dst.surfId = mode == 4 ? 21 : 0;
+            slabMock.copies = 0;
+            rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+            assert(batch);
+            int rc = fromBuffer ? rn_vk_render_batch_copy_buffer_to_image(batch, &local, 0, 16, 32, &dst, 0, 0, 0, 0, 0, w, 2, d) :
+                rn_vk_render_batch_copy_image_subresource(batch, &src, 0, 0, 0, 0, 0, &dst, 0, 0, 0, 0, 0, w, 2, d);
+            assert(rc == 1 && !dst.dirty && batch->readbackCount == 1);
+            assert(slabMock.copies == (unsigned)(fromBuffer + (mode != 0)));
+            if (mode == 0 && fromBuffer) {
+                vk.QueueSubmit = submit;
+                gpu.reject = 1;
+                assert(rn_vk_render_batch_finish(batch) == 2);
+                gpu.reject = 0;
+            } else rn_vk_render_batch_abort(batch);
+            assert(dst.dirty && !dst.initialized && dst.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        }
+    }
+    // A large interior overwrite needs four disjoint strips; a later retry
+    // that only reads this image must still upload all of the old pixels.
+    src.w = src.h = dst.w = dst.h = 256;
+    src.d = dst.d = dst.levels = 1;
+    dst.surfId = 0;
+    stage.size = 256 * 256 * 4;
+    vk.CmdCopyBufferToImage = capture_surface_copies;
+    surfaceCopyCount = 0;
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && rn_vk_render_batch_copy_image_subresource(batch, &src, 0, 0, 2, 5, 0,
+        &dst, 0, 0, 13, 17, 0, 220, 210, 1) == 1 && surfaceCopyCount == 4);
+    unsigned char covered[256][256] = {0};
+    for (unsigned i = 0; i < surfaceCopyCount; i++) {
+        const VkBufferImageCopy *r = &surfaceCopies[i];
+        const unsigned x = r->imageOffset.x, y = r->imageOffset.y;
+        assert(r->bufferRowLength == 256 && r->bufferOffset == (y * 256 + x) * 4);
+        assert(x + r->imageExtent.width <= 256 && y + r->imageExtent.height <= 256);
+        for (unsigned j = y; j < y + r->imageExtent.height; j++)
+            for (unsigned k = x; k < x + r->imageExtent.width; k++) covered[j][k]++;
+    }
+    for (unsigned y = 0; y < 256; y++) for (unsigned x = 0; x < 256; x++)
+        assert(covered[y][x] == (x < 13 || x >= 233 || y < 17 || y >= 227));
+    rn_vk_render_batch_abort(batch);
+    assert(dst.dirty && !dst.initialized && !dst.dirtyEnd && !dst.dirtyRectCount);
+    rn_vk_image *one[] = {&dst};
+    assert(images_in(&vk, (VkCommandBuffer)(uintptr_t)1, one, 1) && surfaceCopyCount == 1);
+    assert(surfaceCopies[0].imageExtent.width == 256 && surfaceCopies[0].imageExtent.height == 256);
+    free(dst.dirtyRects);
+    batch_pool_clear(&vk);
+    destroy_slab_mock_locks(&vk);
+}
+
 static void ra_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
     raMock.drawCalls++;
@@ -6870,7 +7319,7 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     rn_vk_descbuf_cleanup(&svk);
     free(svk.passLayouts); free(svk.passAllocSets); free(svk.passSets);
     free(svk.passSlotAllocIdx); free(svk.passStageReused); free(svk.passPushOff);
-    free(svk.passDbAddr); free(svk.passDbOff);
+    free(svk.passDbAddr); free(svk.passDbOff); free(svk.passDescCache);
     free(svk.passIn); free(svk.passOut); free(svk.passWrites);
     free(svk.passBufInfo); free(svk.passImgInfo); free(svk.passTexelViews);
     pthread_mutex_destroy(&svk.slabLock);
@@ -6878,6 +7327,94 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     pthread_mutex_destroy(&svk.renderPoolLock);
     pthread_mutex_destroy(&svk.submitLock);
     pthread_mutex_destroy(&svk.recordLock);
+}
+
+static unsigned auditFillBarriers;
+static void audit_fill_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags dep, uint32_t mbc, const VkMemoryBarrier *mb,
+                               uint32_t bbc, const VkBufferMemoryBarrier *bb, uint32_t ibc, const VkImageMemoryBarrier *ib) {
+    (void)cb; (void)dep; (void)mbc; (void)mb; (void)ibc; (void)ib;
+    if ((src & VK_PIPELINE_STAGE_TRANSFER_BIT) && (dst & VK_PIPELINE_STAGE_TRANSFER_BIT) && bbc == 1 && bb &&
+        (bb[0].srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) && (bb[0].dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT))
+        auditFillBarriers++;
+}
+
+static void test_audit_vk_regressions(void) {
+    // 1. Sub-word fill_buffer emits TRANSFER_WRITE->TRANSFER_WRITE barrier between CmdFillBuffer and CmdCopyBuffer,
+    //    and releases upload scratch cleanly if init_buffer fails.
+    rn_vk vk = {.CmdPipelineBarrier = audit_fill_barrier, .CmdFillBuffer = model_fill, .CmdCopyBuffer = model_fill_edges};
+    rn_vk_render_batch batch = {.vk = &vk, .cb = (VkCommandBuffer)(uintptr_t)1};
+    uint8_t data[32], temp[256];
+    rn_vk_buffer dst = {.buf = (VkBuffer)(uintptr_t)&dst, .map = data, .size = 16, .capacity = 32};
+    rn_vk_buffer upload = {.buf = (VkBuffer)(uintptr_t)&upload, .map = temp, .capacity = sizeof(temp)};
+    pthread_mutex_init(&vk.renderPoolLock, NULL);
+    auditFillBarriers = 0;
+    vk.uploadCache[0] = &upload;
+    rn_vk_buffer *scratch = NULL;
+    memset(data, 0x11, sizeof(data));
+    assert(rn_vk_render_batch_fill_buffer(&batch, &dst, 1, 10, 0x77, &scratch) == 1);
+    assert(scratch == &upload);
+    assert(auditFillBarriers == 1);
+    for (size_t i = 0; i < 16; i++) assert(data[i] == ((i >= 1 && i < 11) ? 0x77 : 0x11));
+
+    // Simulate init_buffer failure (inits array overflow): scratch must be returned to uploadCache.
+    rn_vk_buffer badDst = {.buf = (VkBuffer)(uintptr_t)&badDst, .size = 16, .capacity = 16, .deviceLocal = 1, .needsZero = 1};
+    batch.inits.grown = batch.inits.local;
+    batch.inits.count = UINT32_MAX;
+    batch.inits.capacity = UINT32_MAX;
+    vk.uploadCache[0] = &upload;
+    scratch = (rn_vk_buffer *)(uintptr_t)0xdeadbeef;
+    assert(rn_vk_render_batch_fill_buffer(&batch, &badDst, 1, 10, 0x33, &scratch) == -1);
+    assert(scratch == NULL);
+    assert(vk.uploadCache[0] == &upload);
+    batch.inits.grown = NULL;
+    batch.inits.count = 0;
+    batch.inits.capacity = 0;
+
+    // 2. O(1) power-of-two bucketed bufCache covers all 9 classes [256..65536] LIFO and purges cleanly.
+    rn_vk_buffer bufs[RN_BUF_CACHE_BUCKETS];
+    uint8_t dummyMap[16] = {0};
+    memset(bufs, 0, sizeof(bufs));
+    for (unsigned bi = 0; bi < RN_BUF_CACHE_BUCKETS; bi++) {
+        const size_t cap = (size_t)256u << bi;
+        bufs[bi].buf = (VkBuffer)(uintptr_t)(bi + 1);
+        bufs[bi].mem = (VkDeviceMemory)(uintptr_t)(bi + 1);
+        bufs[bi].map = dummyMap;
+        bufs[bi].size = cap;
+        bufs[bi].capacity = cap;
+        assert(buffer_try_cache(&vk, &bufs[bi]) == 1);
+    }
+    assert(vk.bufCacheCount == RN_BUF_CACHE_BUCKETS);
+    assert(vk.bufCacheBytes == ((size_t)256u << RN_BUF_CACHE_BUCKETS) - 256u);
+    for (unsigned bi = 0; bi < RN_BUF_CACHE_BUCKETS; bi++) {
+        assert(vk.bufCacheHeads[bi] == &bufs[bi]);
+        vk.bufCacheHeads[bi] = bufs[bi].cacheNext;
+        bufs[bi].cacheNext = NULL;
+        vk.bufCacheCount--;
+        vk.bufCacheBytes -= bufs[bi].capacity;
+    }
+    assert(vk.bufCacheCount == 0 && vk.bufCacheBytes == 0);
+
+    // 3. pass_desc_cache_insert hash seed matches lookup when useDescBuf == 1.
+    rn_pass_desc_entry *cache = NULL;
+    uint32_t gen = 0;
+    int inited = 0;
+    assert(pass_desc_cache_ensure(&vk, &cache, &gen, &inited) == 1 && cache && gen == 1 && inited == 1);
+    rn_vk_render pipe = {.useDescBuf = 1, .set0Stages = VK_SHADER_STAGE_VERTEX_BIT};
+    pipe.n[0] = 1;
+    pipe.kinds[0][0] = RN_VK_BUFFER;
+    pipe.counts[0][0] = 1;
+    rn_vk_buffer argBuf = {.buf = (VkBuffer)(uintptr_t)0x1234, .size = 64, .address = 0x10000};
+    rn_vk_arg arg = {.buffer = &argBuf, .offset = 0};
+    pass_desc_cache_insert(&vk, cache, gen, &pipe, &arg, -100, 0, 0);
+    uint64_t seed = rn_hash_mix64(14695981039346656037ull, (uint64_t)0 | ((uint64_t)pipe.useDescBuf << 4));
+    seed = rn_hash_mix64(seed, (uint64_t)pipe.set0Stages);
+    const uint64_t expectedHash = hash_stage_args(&vk, 1, pipe.kinds[0], pipe.counts[0], pipe.isDyn[0], &arg, seed);
+    const unsigned slot = (unsigned)(expectedHash & (RN_VK_PASS_DESC_CACHE_SIZE - 1u));
+    assert(cache[slot].gen == gen && cache[slot].hash == expectedHash && cache[slot].allocIdx == -100);
+    free(vk.passDescCache);
+    vk.passDescCache = NULL;
+    pthread_mutex_destroy(&vk.renderPoolLock);
 }
 
 int main(void) {
@@ -6902,6 +7439,12 @@ int main(void) {
     assert(!pthread_mutex_init(&vk.renderPoolLock, NULL));
     assert(!pthread_mutex_init(&vk.retireLock, NULL));
     vk.retireInit = 1;
+    setenv("RN_VK_IGNORE_PERF_MARKERS", "1", 1);
+    unsetenv("RN_VK_DISABLE_IMAGE_CACHE");
+    unsetenv("RN_VK_DISABLE_BIG_BUF_CACHE");
+    unsetenv("RN_VK_DISABLE_IMG_MEM_POOL");
+    unsetenv("RN_VK_DISABLE_RENDER_AREA");
+    unsetenv("RN_VK_DISABLE_CLEAR_SCRATCH");
     unsetenv("RN_VK_DISABLE_DESCRIPTOR_CACHE");
     test_video_queue_selection();
     test_order(&vk);
@@ -6943,6 +7486,7 @@ int main(void) {
     test_heap_agreement();
     test_cache_budget();
     test_bounce_transfer();
+    test_sparse_surface_upload();
     test_sim_host_bounce_and_pitched_export();
     test_stage_needs_zero_concurrency();
     test_host_writeback();
@@ -6968,6 +7512,10 @@ int main(void) {
     test_render_pass_descriptor_and_bind_dedup();
     test_multi_attachment_fb_cache_and_unzeroed_fast_path();
     test_async_record_sync_concurrency();
+    test_buffer_copy_regions();
+    test_buffer_fill_limits();
+    if (!rn_profile_start()) test_private_buffer_initialization();
+    if (!rn_profile_start()) test_copy_overwrite();
     test_merged_bugfix_regressions();
     test_phase1_bindless_dedup_and_clean_heap_barrier();
     test_phase2a_eds3_and_patch_cp_dynamic_state();
@@ -6976,6 +7524,7 @@ int main(void) {
     test_m1_timeline_rt_batch_and_sparse_hash();
     test_m2_host_copy_vrs_gpl_and_descbuf();
     if (!rn_profile_start()) test_bounded_indirect_draw();
+    test_audit_vk_regressions();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
     pthread_mutex_destroy(&vk.submitLock);

@@ -17,6 +17,7 @@
 #include "../mesa-bridge/test/vk_dispatch_spv.h"
 #include "../mesa-bridge/test/vk_copy2_spv.h"
 #include "../tests/host/metal_hazard_graph.h"
+#include "rn_mtl_perf.h"
 #include <signal.h>
 #include <execinfo.h>
 #include <sys/mman.h>
@@ -31,6 +32,7 @@
 
 int rn_mtl_color_planes(id<MTLDevice> device, const char *clip);
 int rn_mtl_atlas_bench(id<MTLDevice> device);
+int rn_mtl_nocopy_bench(id<MTLDevice> device);
 int rn_mtl_residency_bench(id<MTLDevice> device);
 
 static void handler(int sig, siginfo_t *si, void *uc_) {
@@ -52,19 +54,6 @@ static void handler(int sig, siginfo_t *si, void *uc_) {
         if (a > (mach_vm_address_t)si->si_addr + 0x10000) break;
     }
     _exit(139);
-}
-
-static id<MTLCommandBuffer> clearFrame(id<MTLCommandQueue> queue, id<MTLTexture> texture, MTLClearColor color) {
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = color;
-    id<MTLCommandBuffer> frame = [queue commandBuffer];
-    id<MTLRenderCommandEncoder> render = [frame renderCommandEncoderWithDescriptor:pass];
-    if (!render) return nil;
-    [render endEncoding];
-    return frame;
 }
 
 static int framesInFlightTest(id<MTLDevice> device) {
@@ -418,79 +407,6 @@ static int clientTextureTest(id<MTLDevice> device) {
     clientRestoreStderr();
     printf("client-memory textures through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
     return fails ? 1 : 0;
-}
-
-static int capturePressure(id<MTLDevice> device) {
-    const char *profile = getenv("RN_CAPTURE_PRESSURE_PROFILE");
-    if (!profile) profile = "legacy";
-    enum { kMaxLive = 48 };
-    static const unsigned mixed[][2] = {{640, 480}, {1920, 1080}, {1280, 720}, {3840, 2160},
-        {800, 600}, {1913, 996}, {2560, 1440}, {1023, 767}, {1366, 768}};
-    static const unsigned active[][2] = {{1920, 1080}, {1373, 797}, {2560, 1080}, {800, 600}};
-    static const unsigned resize[][2] = {{3840, 2160}, {1913, 996}, {2560, 1440}, {641, 479}, {3440, 1440}};
-    const unsigned (*sizes)[2] = NULL;
-    unsigned sizeCount = 0, peak = 36, cycles = 200, stride = 10, rowAlignment = 64;
-    if (!strcmp(profile, "mixed")) {
-        sizes = mixed; sizeCount = sizeof(mixed) / sizeof(*mixed);
-        peak = 40; cycles = 240; stride = 5; rowAlignment = 256;
-    } else if (!strcmp(profile, "active")) {
-        sizes = active; sizeCount = sizeof(active) / sizeof(*active);
-        peak = 18; cycles = 180; stride = 1; rowAlignment = 128;
-    } else if (!strcmp(profile, "resize")) {
-        sizes = resize; sizeCount = sizeof(resize) / sizeof(*resize);
-        peak = 3; cycles = 80; stride = 1; rowAlignment = 256;
-    } else if (strcmp(profile, "legacy")) {
-        fprintf(stderr, "Unknown capture pressure profile %s\n", profile);
-        return 2;
-    }
-    id<MTLTexture> live[kMaxLive] = {nil};
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    if (!queue) return 1;
-    unsigned failures = 0, checked = 0;
-    for (unsigned i = 0; i < cycles; i++) @autoreleasepool {
-        const unsigned slot = i % peak;
-        const size_t width = sizes ? sizes[i % sizeCount][0] : i % 2 ? 1913 : 1920;
-        const size_t height = sizes ? sizes[i % sizeCount][1] : i % 2 ? 996 : 1080;
-        const size_t pitch = (width * 4 + rowAlignment - 1) & ~(size_t)(rowAlignment - 1);
-        live[slot] = nil;
-        NSDictionary *properties = @{(__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
-            (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
-            (__bridge NSString *)kIOSurfacePixelFormat: @0x42475241u};
-        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
-        if (!surface) { failures++; continue; }
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:width height:height mipmapped:NO];
-        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        live[slot] = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
-        if (!live[slot]) {
-            if (++failures <= 6) printf("IOSurface texture allocation %u failed\n", i);
-        } else if (i % stride == 0) {
-            const unsigned marker = i / stride;
-            const BOOL red = (marker & 1) == 0, green = (marker & 2) != 0;
-            id<MTLCommandBuffer> commands = clearFrame(queue, live[slot], MTLClearColorMake(red, green, !red, 1));
-            [commands commit];
-            [commands waitUntilCompleted];
-            if (commands.status != MTLCommandBufferStatusCompleted || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) failures++;
-            else {
-                const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-                const uint32_t want = 0xff000000u | (red ? 0xff0000u : 0xffu) | (green ? 0xff00u : 0);
-                const size_t coords[][2] = {{0, 0}, {width - 1, 0}, {width / 2, height / 2}, {0, height - 1}, {width - 1, height - 1}};
-                BOOL correct = base != NULL;
-                for (unsigned j = 0; correct && j < sizeof(coords) / sizeof(*coords); j++) {
-                    const uint32_t *pixel = (const uint32_t *)(base + coords[j][1] * pitch + coords[j][0] * 4);
-                    correct = *pixel == want;
-                }
-                checked++;
-                if (!correct) failures++;
-                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-            }
-        }
-        CFRelease(surface);
-    }
-    const unsigned planned = (cycles + stride - 1) / stride;
-    printf("IOSurface capture pressure [%s]: %u cycles, up to %u live, %u of %u output checks, %u failures\n",
-        profile, cycles, peak, checked, planned, failures);
-    return failures || checked != planned;
 }
 
 static int attachmentTest(id<MTLDevice> device) {
@@ -2135,6 +2051,13 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const BOOL atlas = argc == 3 && !strcmp(argv[2], "--atlas-updates");
         const BOOL residency = argc == 3 && !strcmp(argv[2], "--residency-submit");
+        const BOOL noCopy = argc == 3 && !strcmp(argv[2], "--no-copy-transfers");
+        // Keep sample lines intact when stdout and driver traces share a log.
+        if (noCopy) setvbuf(stdout, NULL, _IOLBF, 0);
+        if (noCopy && !getenv("RN_PERF_EXPECT_DEVICE")) {
+            fprintf(stderr, "Set RN_PERF_EXPECT_DEVICE for the no-copy benchmark\n");
+            return 2;
+        }
         if ((atlas || residency) && !strcmp(argv[1], "system")) {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             printf("system Metal: %s (%s)\n", device.name.UTF8String ?: "none", device ? object_getClassName(device) : "-");
@@ -2174,7 +2097,7 @@ int main(int argc, char **argv) {
         NSError *e = nil;
         const BOOL loaded = [b loadAndReturnError:&e];
         printf("bundle load: %d\n", loaded);
-        if ((atlas || residency) && !loaded) return 1;
+        if ((atlas || residency || getenv("RN_PERF_EXPECT_DEVICE")) && !loaded) return 1;
         if (getenv("RN_VK_SELFTEST")) {
             // RADV inside this process, with Metal loaded: the bundle's rn_vk_selftest (RedNaviMTL/rn_vk.c)
             NSString *exe = [b executablePath];
@@ -2204,6 +2127,7 @@ int main(int argc, char **argv) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
             if (atlas) return rn_mtl_atlas_bench(r);
+            if (noCopy) return rn_mtl_nocopy_bench(r);
             if (residency) return rn_mtl_residency_bench(r);
             if (getenv("RN_METAL4_TRANSFER_TEST") || getenv("RN_METAL4_COMPUTE_TEST") ||
                 getenv("RN_METAL4_RENDER_TEST") || getenv("RN_METAL4_DEPTH_STENCIL_TEST") ||
@@ -2221,7 +2145,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (getenv("RN_MTL_COLOR_PLANES")) return rn_mtl_color_planes(r, getenv("RN_COLOR_VIDEO"));
-            if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r);
+            if (getenv("RN_CAPTURE_PRESSURE_TEST")) return capturePressure(r, nil);
             if (getenv("RN_ATTACHMENTS_TEST")) return attachmentTest(r);
             if (getenv("RN_FENCE_TEST")) return fenceTest(r);
             if (getenv("RN_GPU_SYNC_TEST")) return gpuSyncTest(r);
@@ -2886,13 +2810,15 @@ int main(int argc, char **argv) {
                     if (!b) { printf("no buffer\n"); return 113; }
                     mprotect(p, len, PROT_NONE);
                     id<MTLBuffer> out = [d newBufferWithLength:len options:MTLResourceStorageModeShared];
+                    if (out.contents) memset(out.contents, 0x5a, len);
                     id<MTLCommandBuffer> cb = [q commandBuffer];
                     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
                     [be copyFromBuffer:b sourceOffset:0 toBuffer:out destinationOffset:0 size:len];
                     [be endEncoding];
                     [cb commit]; [cb waitUntilCompleted];
                     printf("the memory of the caller cannot be read: status %ld, error %s\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none");
-                    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the command buffer did not finish");
+                    CHECK(cb.status == MTLCommandBufferStatusError, "inaccessible no-copy buffer must fail closed");
+                    CHECK(b.contents == NULL, "inaccessible no-copy buffer must revoke contents");
                     b = nil;
                     @autoreleasepool { }
                 }
@@ -2902,6 +2828,7 @@ int main(int argc, char **argv) {
                     if (p == MAP_FAILED) { printf("mmap failed\n"); return 114; }
                     void *guard = (uint8_t *)p + len;
                     id<MTLBuffer> out = [d newBufferWithLength:len options:MTLResourceStorageModeShared];       // before the hole: an allocation of the same size would take it
+                    if (out.contents) memset(out.contents, 0x5a, len);
                     id<MTLBuffer> b = [d newBufferWithBytesNoCopy:p length:len options:0 deallocator:^(void *mem, NSUInteger n) { munmap(mem, n); }];
                     if (!b) { printf("no buffer\n"); return 115; }
                     munmap(p, len);
@@ -2912,7 +2839,8 @@ int main(int argc, char **argv) {
                     [be endEncoding];
                     [cb commit]; [cb waitUntilCompleted];
                     printf("the memory of the caller is a hole: status %ld, error %s\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none");
-                    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the command buffer did not finish");
+                    CHECK(cb.status == MTLCommandBufferStatusError, "unmapped no-copy buffer must fail closed");
+                    CHECK(b.contents == NULL, "unmapped no-copy buffer must revoke contents");
                     b = nil;
                     @autoreleasepool { }
                 }

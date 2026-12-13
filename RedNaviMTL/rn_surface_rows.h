@@ -184,23 +184,17 @@ static rn_surface_digest rn_surface_content_hash_avx2(const uint8_t *src, size_t
 }
 #endif
 
-// 128-bit content digest over only the active `row` payload bytes of each row,
-// skipping row padding `[row, pitch)`. Used to verify whether an IOSurface's
-// pixels changed when its seed remained equal during host-DMA warmup and audits.
 static inline int rn_surface_cpu_has_avx2(void) {
 #if RN_SURFACE_HASH_CAN_AVX2
-    static int avx2State = -1;
-    int useAvx2 = avx2State;
-    if (useAvx2 < 0) {
-        useAvx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
-        avx2State = useAvx2;
-    }
-    return useAvx2;
+    return __builtin_cpu_supports("avx2") != 0;
 #else
     return 0;
 #endif
 }
 
+// 128-bit content digest over only the active `row` payload bytes of each row,
+// skipping row padding `[row, pitch)`. Used to verify whether an IOSurface's
+// pixels changed when its seed remained equal during host-DMA warmup and audits.
 static inline rn_surface_digest rn_surface_content_hash(const uint8_t *src, size_t pitch,
                                                         size_t row, size_t rows) {
 #if RN_SURFACE_HASH_CAN_AVX2
@@ -209,7 +203,9 @@ static inline rn_surface_digest rn_surface_content_hash(const uint8_t *src, size
     return rn_surface_content_hash_scalar(src, pitch, row, rows);
 }
 
-static inline int rn_surface_bytes_differ_sse2(const uint8_t *a, const uint8_t *b, size_t n) {
+// Return the bytes remaining at the first differing block, or zero for a
+// complete match. Damage tracking can reuse the verified prefix.
+static inline size_t rn_surface_diff_tail_sse2(const uint8_t *a, const uint8_t *b, size_t n) {
 #if defined(__SSE2__)
     while (n >= 64) {
         __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 0)),
@@ -221,7 +217,7 @@ static inline int rn_surface_bytes_differ_sse2(const uint8_t *a, const uint8_t *
         __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 48)),
                                     _mm_loadu_si128((const __m128i *)(b + 48)));
         if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3))) != 0xffff)
-            return 1;
+            return n;
         a += 64;
         b += 64;
         n -= 64;
@@ -229,18 +225,25 @@ static inline int rn_surface_bytes_differ_sse2(const uint8_t *a, const uint8_t *
     while (n >= 16) {
         __m128i eq = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a),
                                     _mm_loadu_si128((const __m128i *)b));
-        if (_mm_movemask_epi8(eq) != 0xffff) return 1;
+        if (_mm_movemask_epi8(eq) != 0xffff) return n;
         a += 16;
         b += 16;
         n -= 16;
     }
+#else
+    while (n >= 128) {
+        if (memcmp(a, b, 128)) return n;
+        a += 128;
+        b += 128;
+        n -= 128;
+    }
 #endif
-    return n ? memcmp(a, b, n) != 0 : 0;
+    return n && memcmp(a, b, n) ? n : 0;
 }
 
 #if RN_SURFACE_HASH_CAN_AVX2
 __attribute__((noinline, target("avx2")))
-static int rn_surface_bytes_differ_avx2(const uint8_t *a, const uint8_t *b, size_t n) {
+static size_t rn_surface_diff_tail_avx2(const uint8_t *a, const uint8_t *b, size_t n) {
     while (n >= 128) {
         __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 0)),
                                        _mm256_loadu_si256((const __m256i *)(b + 0)));
@@ -251,7 +254,7 @@ static int rn_surface_bytes_differ_avx2(const uint8_t *a, const uint8_t *b, size
         __m256i e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + 96)),
                                        _mm256_loadu_si256((const __m256i *)(b + 96)));
         __m256i all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
-        if (_mm256_movemask_epi8(all) != -1) return 1;
+        if (_mm256_movemask_epi8(all) != -1) return n;
         a += 128;
         b += 128;
         n -= 128;
@@ -259,33 +262,76 @@ static int rn_surface_bytes_differ_avx2(const uint8_t *a, const uint8_t *b, size
     while (n >= 32) {
         __m256i eq = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)a),
                                        _mm256_loadu_si256((const __m256i *)b));
-        if (_mm256_movemask_epi8(eq) != -1) return 1;
+        if (_mm256_movemask_epi8(eq) != -1) return n;
         a += 32;
         b += 32;
         n -= 32;
     }
-    return rn_surface_bytes_differ_sse2(a, b, n);
+    return rn_surface_diff_tail_sse2(a, b, n);
 }
 #endif
 
-// Fast equality test (returns 1 if any byte differs, 0 if identical). Uses
-// AVX2 (128B/step) when available, SSE2 (64B/step) otherwise, and stops at
-// the first differing vector without scanning the remainder of the row.
-static inline int rn_surface_bytes_differ(const void *pa, const void *pb, size_t n) {
+static inline size_t rn_surface_diff_tail(const void *pa, const void *pb, size_t n) {
     if (!n || pa == pb) return 0;
     const uint8_t *a = (const uint8_t *)pa;
     const uint8_t *b = (const uint8_t *)pb;
 #if RN_SURFACE_HASH_CAN_AVX2
-    if (n >= 32 && rn_surface_cpu_has_avx2()) return rn_surface_bytes_differ_avx2(a, b, n);
+    if (n >= 32 && rn_surface_cpu_has_avx2()) return rn_surface_diff_tail_avx2(a, b, n);
 #endif
-    return rn_surface_bytes_differ_sse2(a, b, n);
+    return rn_surface_diff_tail_sse2(a, b, n);
+}
+
+static inline int rn_surface_bytes_differ(const void *a, const void *b, size_t n) {
+    return rn_surface_diff_tail(a, b, n) != 0;
+}
+
+// Dense rows usually differ at both ends. Otherwise keep scanning forward
+// from the first change, growing the copied span on repeated hits. Only a
+// fully compared, equal suffix is excluded from the copy.
+static inline size_t rn_surface_dirty_end(const uint8_t *a, const uint8_t *b, size_t row, size_t left) {
+    const size_t edge = 64;
+    if (row - left <= 128 || memcmp(a + row - edge, b + row - edge, edge)) return row;
+    const size_t stop = row - edge;
+    for (size_t span = 128; span < stop - left; span *= 2) {
+        left += span;
+        const size_t tail = rn_surface_diff_tail(a + left, b + left, stop - left);
+        if (!tail) return left;
+        left = stop - tail;
+    }
+    return stop;
 }
 
 typedef struct {
     uint64_t compare_ns, copy_ns;
 } rn_row_times;
 
-typedef struct { size_t first, end; } rn_row_damage;
+// Half-open byte columns and rows, independent of the plane's texel size.
+typedef struct { size_t left, right, first, end; } rn_byte_rect;
+enum { RN_ROW_DAMAGE_LIMIT = 32 };
+typedef struct {
+    size_t first, end;
+    unsigned count;
+    rn_byte_rect rects[RN_ROW_DAMAGE_LIMIT];
+} rn_row_damage;
+
+static inline void rn_row_damage_init(rn_row_damage *damage, size_t rows) {
+    damage->first = rows;
+    damage->end = damage->count = 0;
+}
+
+// Rows (including worker stripes) arrive in order. On overflow cover all
+// changes so far with the row envelope, never a truncated rectangle list.
+static inline void rn_row_damage_append(rn_row_damage *damage, size_t row, rn_byte_rect rect) {
+    if (!damage->count) damage->first = rect.first;
+    damage->end = rect.end;
+    rn_byte_rect *last = damage->count ? &damage->rects[damage->count - 1] : NULL;
+    if (last && last->end == rect.first && last->left == rect.left && last->right == rect.right) {
+        last->end = rect.end;
+    } else if (damage->count == RN_ROW_DAMAGE_LIMIT) {
+        damage->rects[0] = (rn_byte_rect){0, row, damage->first, damage->end};
+        damage->count = 1;
+    } else damage->rects[damage->count++] = rect;
+}
 
 // Dense output is cheaper to copy in bulk. Sampling only chooses how to
 // copy: a row is skipped solely after a complete equality comparison.
@@ -318,7 +364,7 @@ static inline int rn_rows_sample_equal(const uint8_t *dst, size_t dst_pitch, con
 static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src,
                                           size_t src_pitch, size_t row, size_t rows, int compare,
                                           rn_row_times *times, rn_row_damage *damage) {
-    if (damage) *damage = (rn_row_damage){rows, 0};
+    if (damage) rn_row_damage_init(damage, rows);
     if (!row || !rows) return 0;
     if (!damage && src_pitch == row && dst_pitch == row) {
         if (!compare) {
@@ -343,20 +389,24 @@ static inline size_t rn_copy_texture_rows(uint8_t *dst, size_t dst_pitch, const 
     }
     size_t copied = 0;
     for (size_t y = 0; y < rows; y++) {
+        const uint8_t *s = src + y * src_pitch;
+        uint8_t *d = dst + y * dst_pitch;
+        size_t left = 0, right = row;
         if (compare) {
             const uint64_t start = times ? rn_profile_now() : 0;
-            const int differs = rn_surface_bytes_differ(dst + y * dst_pitch, src + y * src_pitch, row);
+            const size_t tail = rn_surface_diff_tail(d, s, row);
+            if (tail && damage && row >= 512) {
+                left = row - tail;
+                right = rn_surface_dirty_end(d, s, row, left);
+            }
             if (times) times->compare_ns += rn_profile_now() - start;
-            if (!differs) continue;
+            if (!tail) continue;
         }
         const uint64_t start = times ? rn_profile_now() : 0;
-        memcpy(dst + y * dst_pitch, src + y * src_pitch, row);
+        memcpy(d + left, s + left, right - left);
         if (times) times->copy_ns += rn_profile_now() - start;
-        copied += row;
-        if (damage) {
-            if (damage->first == rows) damage->first = y;
-            damage->end = y + 1;
-        }
+        copied += right - left;
+        if (damage) rn_row_damage_append(damage, row, (rn_byte_rect){left, right, y, y + 1});
     }
     return copied;
 }

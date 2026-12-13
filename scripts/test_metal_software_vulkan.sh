@@ -33,6 +33,20 @@ xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_linked_def
 
 status=0
 export RN_VK_DIR="$tmp/vk" RN_AIR_NO_CACHE=1 RN_VK_DISABLE_PIPELINE_CACHE=1 RN_VIDEO_DISABLE=1
+export RN_VK_IGNORE_PERF_MARKERS=1
+unset RN_VK_DISABLE_IMAGE_CACHE RN_VK_DISABLE_BIG_BUF_CACHE RN_VK_DISABLE_IMG_MEM_POOL RN_VK_DISABLE_RENDER_AREA RN_VK_DISABLE_CLEAR_SCRATCH
+# The seed, patch and cold writeback checks exercise default surface policy.
+unset RN_DISABLE_ASSET_REUSE RN_MTL_SURFACE_DAMAGE RN_MTL_SURFACE_SEED RN_MTL_SURFACE_LOCK_CACHE
+unset RN_VK_EAGER_SURFACE_ALLOCATION RN_MTL_GPU_WRITEBACK RN_MTL_GPU_WRITEBACK_MIN_BYTES RN_MTL_IOSURFACE_HOST_IMPORT
+# Presence alone selects the serial path, even if the inherited value is 0.
+unset RN_VK_SERIAL_SURFACE_COPY
+echo "== atlas-updates"
+./build/metal_command_lifecycle_test --atlas-updates "$tmp/vk" || { echo "atlas-updates: FAILED ($?)"; status=1; }
+echo "== surface-writeback"
+for async in 0 1; do
+  RN_MTL_ASYNC_FRAMES=$async ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async): FAILED ($?)"; status=1; }
+  RN_MTL_ASYNC_FRAMES=$async RN_VK_SERIAL_SURFACE_COPY=1 ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async, serial): FAILED ($?)"; status=1; }
+done
 echo "== visibility"
 "$tmp/out/rn_mtl_attachments_test" --visibility "$tmp/vk" || { echo "visibility: FAILED ($?)"; status=1; }
 echo "== render-timestamps"
@@ -42,7 +56,22 @@ echo "== color-attachment-map"
 echo "== metal-io"
 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --metal-io "$tmp/vk" || { echo "metal-io: FAILED ($?)"; status=1; }
 echo "== hazard-graph"
-RN_MTL_ASYNC_FRAMES=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
+RN_MTL_ASYNC_FRAMES=1 RN_MTL_GPU_BLITS=1 /usr/bin/perl -e 'alarm 30; exec @ARGV or die $!' ./build/metal_command_lifecycle_test --hazard-graph "$tmp/vk" || { echo "hazard-graph: FAILED ($?)"; status=1; }
+echo "== buffer-blits"
+for async in 0 1; do
+  for gpu in 0 1; do
+    for import in 0 1; do
+      echo "  async=$async gpu=$gpu host-import=$import"
+      RN_MTL_PRIVATE_VRAM=1 RN_MTL_MANAGED_VRAM=1 RN_MTL_NOCOPY_HOST_IMPORT=$import \
+        RN_MTL_ASYNC_FRAMES=$async RN_MTL_GPU_BLITS=$gpu ./build/metal_command_lifecycle_test --buffer-blits "$tmp/vk" || {
+          echo "buffer-blits (async=$async, gpu=$gpu, host-import=$import): FAILED ($?)"; status=1;
+        }
+    done
+  done
+done
+RN_MTL_PRIVATE_VRAM=0 RN_MTL_NOCOPY_HOST_IMPORT=0 ./build/metal_command_lifecycle_test --buffer-blits "$tmp/vk" || {
+  echo "buffer-blits (host buffers): FAILED ($?)"; status=1;
+}
 echo "== texture-dependency"
 for route in async synchronous fallback; do
   case "$route" in

@@ -64,6 +64,37 @@
   },
   "cases": [
     {
+      "id": "metalhost.rn-surface-writers",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "metal-host",
+      "run": {
+        "shell": "make build/rn_surface_writers_test && ./build/rn_surface_writers_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.scanout_rows",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/scanout_rows_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.rn_uapi_contract",
       "area": "abi",
       "kinds": [
@@ -262,6 +293,23 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.rn_accel2_bringup",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_accel2_bringup_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.navi33_modeset",
       "area": "display",
       "kinds": [
@@ -356,6 +404,122 @@
       "lane": "host",
       "run": {
         "binary": "build/navi33_dcn_scanout_queue_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_sync_order",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_sync_order_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_gfx_prio",
+      "area": "sync",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_gfx_prio_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_shared_direct",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_shared_direct_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_host_import_share",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary",
+        "concurrency"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_host_import_share_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_vm_region_cache",
+      "area": "memory",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_vm_region_cache_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_surface_rows",
+      "area": "display",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_surface_rows_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_video_shared_surface",
+      "area": "video",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_video_shared_surface_test"
       },
       "timeout_seconds": 60,
       "expected": "pass",
@@ -1803,12 +1967,30 @@
       "area": "kernel-bringup",
       "kinds": [
         "positive",
-        "boundary"
+        "boundary",
+        "concurrency"
       ],
       "oracle": "invariant",
       "lane": "host",
       "run": {
         "binary": "build/navi33_gfx_cg_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
+      "id": "host.rn_accel_perf_stats",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative",
+        "boundary"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/rn_accel_perf_stats_test"
       },
       "timeout_seconds": 60,
       "expected": "pass",
@@ -1882,7 +2064,8 @@
       "kinds": [
         "positive",
         "negative",
-        "boundary"
+        "boundary",
+        "concurrency"
       ],
       "oracle": "invariant",
       "lane": "host",
@@ -2806,6 +2989,38 @@
       "notes": "Windowed CAMetalLayer/IOSurface WSI swapchain lifecycle and FIFO/MAILBOX/IMMEDIATE presentation"
     },
     {
+      "id": "swvk.atlas-updates",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "atlas-updates"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.surface-writeback",
+      "area": "resource-lifetime",
+      "kinds": [
+        "positive",
+        "boundary"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "surface-writeback"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
       "id": "swvk.visibility",
       "area": "memory",
       "kinds": [
@@ -2879,6 +3094,23 @@
       "lane": "software-vulkan",
       "run": {
         "software_vulkan": "hazard-graph"
+      },
+      "timeout_seconds": 180,
+      "expected": "pass",
+      "classification_basis": "curated; section parsed from scripts/test_metal_software_vulkan.sh"
+    },
+    {
+      "id": "swvk.buffer-blits",
+      "area": "sync",
+      "kinds": [
+        "positive",
+        "boundary",
+        "negative"
+      ],
+      "oracle": "cpu-reference",
+      "lane": "software-vulkan",
+      "run": {
+        "software_vulkan": "buffer-blits"
       },
       "timeout_seconds": 180,
       "expected": "pass",

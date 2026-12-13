@@ -139,7 +139,7 @@ static BOOL rn_arg_type_layout(MTLDataType t, uint64_t *size, uint64_t *alignmen
     uint64_t off = 0;
     const rn_air_arg_entry *e = [self findEntryAtIndex:index elementOffset:&off];
     if (!e || e->size < 8 || off > length_ - 8 || base + off + 8 > dst->len) return;
-    memcpy(contents + base + off, &value, sizeof(value));
+    rn_store_buffer_bytes(dst, contents + base + off, &value, sizeof(value));
 }
 
 - (void *)constantDataAtIndex:(NSUInteger)index {
