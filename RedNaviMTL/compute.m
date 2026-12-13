@@ -6033,10 +6033,22 @@ static void rn_hang_report(void *ctx, const char *path, uint64_t serial, int wai
     if (!g_hang) return;
     rn_hang_clear_state(g_hang);
     rn_hang_read_state(g_hang);
-    static const char *const dirs[] = {"/Users/Shared/rednavi-hangs", "/Users/Shared", "/private/tmp"};
+    // Sandboxed system daemons such as WindowServer cannot create files under /Users/Shared,
+    // while /private/var/tmp is writable by _windowserver and persists across reboots.
+    static const char *const dirs[] = {"/Users/Shared/rednavi-hangs", "/Users/Shared", "/private/var/tmp", "/private/tmp"};
     const char *file = NULL;
     for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && !file; i++)
         file = rn_hang_dump(g_hang, dirs[i], serial, path, wait_result, recovered, rn_describe_records, NULL);
+    static os_log_t hangLog;
+    static dispatch_once_t hangLogOnce;
+    dispatch_once(&hangLogOnce, ^{ hangLog = os_log_create("org.rednavi.metal", "hang"); });
+    char summary[512];
+    rn_hang_summary(g_hang, summary, sizeof(summary));
+    extern const char *getprogname(void);
+    const char *prog = getprogname();
+    os_log_fault(hangLog, "RedNavi GPU hang: proc=%{public}s(%d) path=%{public}s serial=%llu wait=%d rec=%d dump=%{public}s state=%{public}s",
+                 prog ? prog : "?", (int)getpid(), path ? path : "-", (unsigned long long)serial,
+                 wait_result, recovered, file ? file : "unwritten", summary[0] ? summary : "-");
     rn_log("the GPU stopped: %s", file ? file : "the file could not be written");
 }
 
@@ -17368,9 +17380,7 @@ void rn_compute_install(Class k, Class sup) {
         if (rn_env_flags()->noCopyHostImport && bytes && length && (((uintptr_t)bytes | length) & 4095) == 0 &&
             length <= UINTPTR_MAX - (uintptr_t)bytes && rn_caller_pages_live(bytes, length, YES)) {
             rn_vk *vk = rn_vk_shared();
-            rn_vk_buffer *imported = rn_vk_supports_buffer_address(vk)
-                ? rn_vk_import_host_buffer_rw_addressable(vk, bytes, length) : NULL;
-            if (!imported) imported = rn_vk_import_host_buffer_rw(vk, bytes, length);
+            rn_vk_buffer *imported = rn_vk_import_host_buffer_rw_best(vk, bytes, length, 1);
             if (imported) {
                 RedNaviMTLBuffer *zb = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length
                                                                         options:hostOptions imported:imported

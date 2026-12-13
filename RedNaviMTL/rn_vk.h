@@ -317,6 +317,7 @@ int rn_vk_has_shared_surface_v2(const rn_vk *vk);
 int rn_vk_shared_surface_call_v2(rn_vk *vk, const struct rn_uc_shared_surface_req_v2 *req,
                                  struct rn_uc_shared_surface_resp_v2 *resp);
 rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, size_t bytes);
+rn_vk_buffer *rn_vk_import_host_buffer_rw_best(rn_vk *vk, void *address, size_t bytes, int prefer_addressable);
 rn_vk_buffer *rn_vk_import_shared_vram(rn_vk *vk, uint64_t token, size_t bytes);
 rn_vk_buffer *rn_vk_image_shared_vram(rn_vk *vk, rn_vk_image *img, uint64_t token, size_t bytes);
 uint64_t rn_vk_image_shared_vram_gen(const rn_vk_image *img);

@@ -254,3 +254,61 @@ const char *rn_hang_dump(rn_hang *h, const char *dir, uint64_t serial, const cha
     pthread_mutex_unlock(&h->lock);
     return h->files[h->next_file];
 }
+
+static void rn_hang_append(char *out, size_t size, size_t *used, const char *fmt, ...) {
+    if (!out || !size || *used >= size - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + *used, size - *used, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= size - *used) {
+        *used = size - 1;
+        out[*used] = 0;
+    } else {
+        *used += (size_t)n;
+    }
+}
+
+static int rn_hang_is_summary_state(const char *line) {
+    static const char *const keys[] = {
+        "navi33-mmhub-vm.gfx_fault_status = ",
+        "navi33-mmhub-vm.gfx_fault_addr_lo = ",
+        "navi33-mmhub-vm.gfx_fault_addr_hi = ",
+        "navi33-mmhub-vm.fault_status = ",
+        "navi33-mmhub-vm.fault_addr_lo = ",
+        "navi33-mmhub-vm.fault_addr_hi = ",
+        "navi33-gfx-queue.cp_stat = ",
+        "navi33-gfx-queue.rptr_word = ",
+        "navi33-gfx-queue.wptr = ",
+        "navi33-queue-stall.stalls = ",
+        "navi33-queue-stall.mes_resets = ",
+    };
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (strncmp(line, keys[i], strlen(keys[i])) == 0) return 1;
+    }
+    return 0;
+}
+
+size_t rn_hang_summary(rn_hang *h, char *out, size_t size) {
+    if (!out || !size) return 0;
+    out[0] = 0;
+    if (!h) return 0;
+
+    size_t used = 0;
+    pthread_mutex_lock(&h->lock);
+    for (unsigned i = 0; i < h->nstate; i++) {
+        if (!rn_hang_is_summary_state(h->state[i])) continue;
+        rn_hang_append(out, size, &used, "%s%s", used ? "; " : "", h->state[i]);
+    }
+    unsigned shown = 0;
+    for (unsigned i = 0; i < h->count && shown < 3; i++) {
+        const unsigned k = (h->next + RN_HANG_HISTORY - 1 - i) % RN_HANG_HISTORY;
+        if (!h->digests[k][0]) continue;
+        rn_hang_append(out, size, &used, "%s#%llu[%s]", used ? "; " : "",
+                       (unsigned long long)h->numbers[k], h->digests[k]);
+        shown++;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return used;
+}

@@ -259,7 +259,8 @@ typedef struct {
 
 #define RN_VIDEO_HOST_CACHE_MAX         24u
 #define RN_VIDEO_HOST_CACHE_BUDGET      (192u * 1024u * 1024u)
-#define RN_VIDEO_SHARED_VRAM_CACHE_MAX  64u
+#define RN_VIDEO_SHARED_VRAM_CACHE_MAX  24u
+#define RN_VIDEO_SHARED_VRAM_CACHE_BUDGET (256u * 1024u * 1024u)
 
 typedef int (*rn_video_bridge_caps_fn)(uint32_t *out_caps);
 typedef int (*rn_video_bridge_shared_surface_v2_fn)(
@@ -382,6 +383,7 @@ struct rn_vk_video_session {
     uint64_t              host_cache_hits;
     uint64_t              host_cache_misses;
     rn_video_shared_vram_entry_t shared_vram_cache[RN_VIDEO_SHARED_VRAM_CACHE_MAX];
+    size_t                shared_vram_cache_bytes;
     uint64_t              shared_vram_tick;
     uint32_t              shared_surf_ids[256];
     uint32_t              shared_surf_id_count;
@@ -1291,6 +1293,7 @@ static void rn_video_shared_vram_cache_clear_locked(rn_vk_video_session_t *s) {
             ctx->vkFreeMemory(ctx->vk_dev, e->mem, NULL);
         memset(e, 0, sizeof(*e));
     }
+    s->shared_vram_cache_bytes = 0;
 }
 
 static void rn_video_shared_surfaces_release_locked(rn_vk_video_session_t *s) {
@@ -1725,6 +1728,28 @@ static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
     }
     const uint32_t mem_type = (uint32_t)__builtin_ctz(usable_types);
 
+    // Evict LRU entries BEFORE vkAllocateMemory so decode sessions stay within
+    // RN_VIDEO_SHARED_VRAM_CACHE_BUDGET instead of pinning hundreds of MiB of
+    // stale 4K frames in kernel VRAM handles.
+    while (s->shared_vram_cache_bytes + (size_t)bo_bytes > RN_VIDEO_SHARED_VRAM_CACHE_BUDGET) {
+        int victim = -1;
+        uint64_t oldest_v = UINT64_MAX;
+        for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
+            rn_video_shared_vram_entry_t *e = &s->shared_vram_cache[i];
+            if (e->buf != VK_NULL_HANDLE && e->buf != avoid_buf && e->last_used < oldest_v) {
+                oldest_v = e->last_used;
+                victim = (int)i;
+            }
+        }
+        if (victim < 0) break;
+        rn_video_shared_vram_entry_t *v = &s->shared_vram_cache[victim];
+        ctx->vkDestroyBuffer(ctx->vk_dev, v->buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, v->mem, NULL);
+        s->shared_vram_cache_bytes = (s->shared_vram_cache_bytes >= (size_t)v->bo_bytes)
+            ? (s->shared_vram_cache_bytes - (size_t)v->bo_bytes) : 0;
+        memset(v, 0, sizeof(*v));
+    }
+
     int slot = -1;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0; i < RN_VIDEO_SHARED_VRAM_CACHE_MAX; i++) {
@@ -1743,6 +1768,8 @@ static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
     if (dst->buf != VK_NULL_HANDLE) {
         ctx->vkDestroyBuffer(ctx->vk_dev, dst->buf, NULL);
         ctx->vkFreeMemory(ctx->vk_dev, dst->mem, NULL);
+        s->shared_vram_cache_bytes = (s->shared_vram_cache_bytes >= (size_t)dst->bo_bytes)
+            ? (s->shared_vram_cache_bytes - (size_t)dst->bo_bytes) : 0;
         memset(dst, 0, sizeof(*dst));
     }
 
@@ -1776,6 +1803,7 @@ static VkBuffer rn_video_shared_vram_acquire_locked(rn_vk_video_session_t *s,
     dst->buf = buf;
     dst->mem = mem;
     dst->last_used = ++s->shared_vram_tick;
+    s->shared_vram_cache_bytes += (size_t)bo_bytes;
     return buf;
 }
 

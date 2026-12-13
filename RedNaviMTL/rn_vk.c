@@ -113,6 +113,8 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_IDLE_STAGE_TTL_NS       (20ULL * 1000000000ULL)
 #define RN_VK_IDLE_IMAGE_TTL_NS       (30ULL * 1000000000ULL)
 #define RN_VK_IDLE_RECLAIM_PERIOD_NS  (4ULL * 1000000000ULL)
+#define RN_VK_HOST_IMPORT_BACKOFF_NS  (2ULL * 1000000000ULL)
+#define RN_VK_HOST_IMPORT_BACKOFF_STREAK 4u
 #define RN_VK_PRESSURE_WARN_IMAGE_TTL_NS (5ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_HOST_TTL_NS  (2ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_STAGE_TTL_NS (5ULL * 1000000000ULL)
@@ -373,6 +375,8 @@ struct rn_vk {
     size_t imageCacheStageBytes;
     size_t imageCacheHostImportBytes;
     rn_host_import_table hostImportTable;
+    atomic_ullong hostImportBackoffUntilNs;
+    atomic_uint hostImportTransientStreak;
     size_t cacheBytesLimit;     // hardware-derived admission bounds, fixed at device open; 0 in hand-built test instances
     size_t cacheStageLimit;
     uint64_t imageCacheClock;
@@ -5899,8 +5903,15 @@ static void image_release_surface_owner(rn_vk_image *im) {
 }
 
 static VkDeviceSize image_cache_bytes(const rn_vk_image *im) {
-    if (im->surfaceOwnerBytes > UINT64_MAX - im->allocationBytes) return UINT64_MAX;
-    return im->allocationBytes + im->surfaceOwnerBytes;
+    VkDeviceSize total = im->allocationBytes;
+    if (im->surfaceOwnerBytes > UINT64_MAX - total) return UINT64_MAX;
+    total += im->surfaceOwnerBytes;
+    for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
+        if (!im->sharedVram[i]) continue;
+        if (im->sharedVramBytes[i] > UINT64_MAX - total) return UINT64_MAX;
+        total += im->sharedVramBytes[i];
+    }
+    return total;
 }
 
 static void rn_sparse_image_cleanup(rn_vk_image *im);
@@ -5987,9 +5998,24 @@ static int image_has_shared_vram(const rn_vk_image *im) {
     return 0;
 }
 
+// Planar Y/UV video surfaces (NV12/P010: R8/R16/RG8/RG16 or secondary plane > 0)
+// come from finite CVPixelBufferPools; expire them promptly on idle so consumers
+// never pin dead video IOSurfaces or kernel shared-surface VRAM BOs.
+static int image_is_planar_video(const rn_vk_image *im) {
+    if (!im) return 0;
+    return im->surfPlane > 0u ||
+           im->format == RN_VK_R8 || im->format == RN_VK_R16 ||
+           im->format == RN_VK_RG8 || im->format == RN_VK_RG16;
+}
+
+// Keep desktop GPU-authoritative and shared-VRAM surfaces protected across idle
+// (matching navi33_shared_surface::isVramAuthoritative), while letting transient
+// planar video surfaces (NV12/P010 Y/UV planes) expire promptly so consumers never
+// pin dead video IOSurfaces or kernel shared-surface VRAM BOs.
 static int image_holds_gpu_authority(const rn_vk_image *im) {
-    return im && (im->gpuSeedValid || im->sharedVramGen != 0 ||
-                  im->sharedDirectBuf != NULL || image_has_shared_vram(im));
+    if (!im || image_is_planar_video(im)) return 0;
+    return im->gpuSeedValid || im->sharedVramGen != 0 ||
+           im->sharedDirectBuf != NULL || image_has_shared_vram(im);
 }
 
 static size_t image_host_binding_bytes(const rn_vk_image *im) {
@@ -6272,7 +6298,9 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
             if (!idle) continue;
             const int hasPark = idle->cacheParkNs && nowNs > idle->cacheParkNs;
             const uint64_t ageNs = hasPark ? (nowNs - idle->cacheParkNs) : 0ull;
-            const int imgExpired = (imageTtlNs == 0) || (hasPark && ageNs >= imageTtlNs);
+            const uint64_t effImageTtlNs = (image_is_planar_video(idle) && hostImportTtlNs < imageTtlNs)
+                ? hostImportTtlNs : imageTtlNs;
+            const int imgExpired = (effImageTtlNs == 0) || (hasPark && ageNs >= effImageTtlNs);
             const int hostExpired = (hostImportTtlNs == 0) || (hasPark && ageNs >= hostImportTtlNs);
             if (imgExpired && !image_holds_gpu_authority(idle)) {
                 vk->imageCache[i] = NULL;
@@ -7713,6 +7741,27 @@ static void image_destroy_host_buffer_async(rn_vk *vk, const rn_vk_image *root, 
     buffer_destroy_async(vk, b);
 }
 
+static int host_import_in_backoff(const rn_vk *vk) {
+    const uint64_t until = atomic_load_explicit(&vk->hostImportBackoffUntilNs, memory_order_relaxed);
+    if (!until) return 0;
+    return rn_profile_now() < until;
+}
+
+static void host_import_note_exhausted(rn_vk *vk) {
+    const unsigned streak = atomic_fetch_add_explicit(&vk->hostImportTransientStreak, 1u, memory_order_relaxed) + 1u;
+    if (streak >= RN_VK_HOST_IMPORT_BACKOFF_STREAK) {
+        atomic_store_explicit(&vk->hostImportBackoffUntilNs, rn_profile_now() + RN_VK_HOST_IMPORT_BACKOFF_NS,
+                              memory_order_relaxed);
+    }
+}
+
+static void host_import_clear_backoff(rn_vk *vk) {
+    if (atomic_load_explicit(&vk->hostImportTransientStreak, memory_order_relaxed))
+        atomic_store_explicit(&vk->hostImportTransientStreak, 0u, memory_order_relaxed);
+    if (atomic_load_explicit(&vk->hostImportBackoffUntilNs, memory_order_relaxed))
+        atomic_store_explicit(&vk->hostImportBackoffUntilNs, 0ull, memory_order_relaxed);
+}
+
 rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address, size_t bytes) {
     if (!vk || !img || !address || !bytes) return NULL;
     rn_vk_image *root = img->base ? img->base : img;
@@ -7747,6 +7796,7 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
                 return root->hostImport;
             }
         }
+        if (host_import_in_backoff(vk)) return NULL;
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         rn_vk_buffer *created = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
         if (!created && status == RN_IMPORT_STATUS_TRANSIENT) {
@@ -7757,7 +7807,10 @@ rn_vk_buffer *rn_vk_image_host_import(rn_vk *vk, rn_vk_image *img, void *address
             if (!created && status == RN_IMPORT_STATUS_TRANSIENT &&
                 image_cache_purge_host_bindings(vk, SIZE_MAX))
                 created = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_READ_ONLY, &status);
+            if (!created && status == RN_IMPORT_STATUS_TRANSIENT)
+                host_import_note_exhausted(vk);
         }
+        if (created) host_import_clear_backoff(vk);
         if (created && root->surfId) {
             void *existing = NULL;
             pthread_mutex_lock(&vk->renderPoolLock);
@@ -7801,6 +7854,7 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
         root->hostWriteback = NULL;
     }
     if (!root->hostWriteback) {
+        if (host_import_in_backoff(vk)) return NULL;
         rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
         root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
         if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT) {
@@ -7811,7 +7865,10 @@ rn_vk_buffer *rn_vk_image_host_writeback(rn_vk *vk, rn_vk_image *img, void *addr
             if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT &&
                 image_cache_purge_host_bindings(vk, SIZE_MAX))
                 root->hostWriteback = import_surface_buffer_status(vk, address, bytes, RN_IMPORT_WRITEBACK, &status);
+            if (!root->hostWriteback && status == RN_IMPORT_STATUS_TRANSIENT)
+                host_import_note_exhausted(vk);
         }
+        if (root->hostWriteback) host_import_clear_backoff(vk);
         root->hostWritebackAddress = address;
         root->hostWritebackBytes = bytes;
         root->hostWritebackRefused = !root->hostWriteback && status == RN_IMPORT_STATUS_INELIGIBLE;
@@ -8258,6 +8315,35 @@ rn_vk_buffer *rn_vk_import_host_buffer_rw_addressable(rn_vk *vk, void *address, 
     if (((uintptr_t)address | bytes) & 4095) return NULL;
     rn_vk_buffer *b = import_surface_buffer(vk, address, bytes, RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE);
     if (b) b->map = address;
+    return b;
+}
+
+rn_vk_buffer *rn_vk_import_host_buffer_rw_best(rn_vk *vk, void *address, size_t bytes, int prefer_addressable) {
+    if (!vk || !address || !bytes || (((uintptr_t)address | bytes) & 4095)) return NULL;
+    if (host_import_in_backoff(vk)) return NULL;
+    const int tryAddr = prefer_addressable && rn_vk_supports_buffer_address(vk);
+    rn_host_import kind = tryAddr ? RN_IMPORT_HOST_BUFFER_RW_ADDRESSABLE : RN_IMPORT_HOST_BUFFER_RW;
+    rn_import_status status = RN_IMPORT_STATUS_INELIGIBLE;
+    rn_vk_buffer *b = import_surface_buffer_status(vk, address, bytes, kind, &status);
+    if (!b && tryAddr && status == RN_IMPORT_STATUS_INELIGIBLE) {
+        kind = RN_IMPORT_HOST_BUFFER_RW;
+        b = import_surface_buffer_status(vk, address, bytes, kind, &status);
+    }
+    if (!b && status == RN_IMPORT_STATUS_TRANSIENT) {
+        const size_t targetFree = (bytes <= (SIZE_MAX / 4u) && bytes * 4u > (64u << 20))
+            ? bytes * 4u : (64u << 20);
+        if (image_cache_purge_host_bindings(vk, targetFree))
+            b = import_surface_buffer_status(vk, address, bytes, kind, &status);
+        if (!b && status == RN_IMPORT_STATUS_TRANSIENT &&
+            image_cache_purge_host_bindings(vk, SIZE_MAX))
+            b = import_surface_buffer_status(vk, address, bytes, kind, &status);
+        if (!b && status == RN_IMPORT_STATUS_TRANSIENT)
+            host_import_note_exhausted(vk);
+    }
+    if (b) {
+        host_import_clear_backoff(vk);
+        b->map = address;
+    }
     return b;
 }
 

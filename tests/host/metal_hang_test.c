@@ -255,6 +255,33 @@ int main(void) {
     CHECK(strstr(text, "the dump is truncated") != NULL);
 #endif
 
+    // Summary helper formats high-signal card fault/queue state and recent submission digests into a bounded line for os_log_fault.
+    {
+        CHECK(RN_HANG_STATE_LINES >= 128);
+        rn_hang *hs = rn_hang_create();
+        assert(hs);
+        rn_hang_state(hs, "navi33-mmhub-vm.gfx_fault_status", "0x101");
+        rn_hang_state(hs, "navi33-mmhub-vm.gfx_fault_addr_lo", "0xdeadbeef");
+        rn_hang_state(hs, "navi33-gfx-queue.cp_stat", "0x80000001");
+        rn_hang_state(hs, "navi33-vm.pool_free", "0xe5c");
+        rn_hang_set_current(hs, (void *)1);
+        rn_hang_submit(hs, "vs_a/fs_a");
+        rn_hang_set_current(hs, (void *)2);
+        rn_hang_submit(hs, "vs_b/fs_b");
+        char summary[512];
+        const size_t slen = rn_hang_summary(hs, summary, sizeof(summary));
+        CHECK(slen > 0 && slen < sizeof(summary));
+        CHECK(strstr(summary, "navi33-mmhub-vm.gfx_fault_status = 0x101") != NULL);
+        CHECK(strstr(summary, "navi33-gfx-queue.cp_stat = 0x80000001") != NULL);
+        CHECK(strstr(summary, "navi33-vm.pool_free") == NULL);
+        CHECK(strstr(summary, "#2[vs_b/fs_b]") != NULL);
+        CHECK(strstr(summary, "#1[vs_a/fs_a]") != NULL);
+        char tiny[32];
+        const size_t tlen = rn_hang_summary(hs, tiny, sizeof(tiny));
+        CHECK(tlen == sizeof(tiny) - 1 && tiny[sizeof(tiny) - 1] == '\0');
+        rn_hang_destroy(hs);
+    }
+
     rn_hang_destroy(h);
     rn_hang_destroy(h2);
     rn_hang_destroy(h3);

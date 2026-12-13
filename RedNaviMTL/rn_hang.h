@@ -15,7 +15,7 @@ extern "C" {
 
 #define RN_HANG_HISTORY 64            // the submissions whose digest is kept
 #define RN_HANG_TEXT 512              // the length of one digest
-#define RN_HANG_STATE_LINES 64        // the lines of the state of the card
+#define RN_HANG_STATE_LINES 128       // the lines of the state of the card
 #define RN_HANG_STATE_TEXT 256        // the length of one line of the state
 
 // The description of the command buffer that is in flight. The caller writes it into the file of the dump.
@@ -45,6 +45,10 @@ void rn_hang_submit(rn_hang *h, const char *digest);
 // file under `dir`. The name of the file is returned, or NULL when the file could not be written.
 const char *rn_hang_dump(rn_hang *h, const char *dir, uint64_t serial, const char *wait_path, int wait_result, int recovered,
                          rn_hang_describe_fn describe, void *ctx);
+
+// Formats a compact single-line summary of key card fault/queue state lines and recent submission digests
+// into `out`, so sandboxed processes (e.g. WindowServer) can always emit it via os_log_fault.
+size_t rn_hang_summary(rn_hang *h, char *out, size_t size);
 
 #ifdef __cplusplus
 }

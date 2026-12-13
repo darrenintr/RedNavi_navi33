@@ -3892,6 +3892,35 @@ static void test_host_import_budget_and_transient_retry(void) {
     assert(svk.imageCacheBytes == 0 && svk.imageCacheStageBytes == 0 && svk.imageCacheHostImportBytes == 0);
     assert(hostImportBudgetMock.liveBytes == 0);
 
+    // 6. Repeated global host-import exhaustion arms a transient backoff after
+    //    RN_VK_HOST_IMPORT_BACKOFF_STREAK consecutive full-purge failures so callers
+    //    do not storm RN_UC_BO_IMPORT_HOST on every frame, and rn_vk_import_host_buffer_rw_best
+    //    does not double-call AllocateMemory on transient exhaustion.
+    hostImportBudgetMock.capBytes = 4u << 20;
+    hostImportBudgetMock.invalidHandleFails = 0;
+    rn_vk_image *bigSurf = cached_surface(0, 16, 96);
+    bigSurf->surfId = 107;
+    for (unsigned i = 0; i < RN_VK_HOST_IMPORT_BACKOFF_STREAK; i++) {
+        assert(!rn_vk_image_host_import(&svk, bigSurf, (void *)(uintptr_t)0xA000000, 8u << 20));
+    }
+    assert(hostImportBudgetMock.invalidHandleFails == (int)RN_VK_HOST_IMPORT_BACKOFF_STREAK);
+    assert(!rn_vk_image_host_import_refused(bigSurf));
+    // Backoff suppresses repeated kernel calls while the global cap stays full.
+    assert(!rn_vk_image_host_import(&svk, bigSurf, (void *)(uintptr_t)0xA000000, 8u << 20));
+    assert(!rn_vk_image_host_writeback(&svk, bigSurf, (void *)(uintptr_t)0xA000000, 8u << 20));
+    assert(!rn_vk_import_host_buffer_rw_best(&svk, (void *)(uintptr_t)0xA000000, 8u << 20, 1));
+    assert(hostImportBudgetMock.invalidHandleFails == (int)RN_VK_HOST_IMPORT_BACKOFF_STREAK);
+    // Once backoff expires and budget is available, imports recover automatically.
+    atomic_store_explicit(&svk.hostImportBackoffUntilNs, 0ull, memory_order_relaxed);
+    hostImportBudgetMock.capBytes = 16u << 20;
+    rn_vk_buffer *rwBest = rn_vk_import_host_buffer_rw_best(&svk, (void *)(uintptr_t)0xA000000, 8u << 20, 1);
+    assert(rwBest && hostImportBudgetMock.liveBytes == (8u << 20));
+    assert(atomic_load_explicit(&svk.hostImportTransientStreak, memory_order_relaxed) == 0u);
+    rn_vk_buffer_destroy(&svk, rwBest);
+    assert(hostImportBudgetMock.liveBytes == 0);
+    rn_vk_image_destroy(&svk, bigSurf);
+    assert(image_cache_purge(&svk));
+
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
@@ -4030,6 +4059,29 @@ static void test_dynamic_idle_reclaim(void) {
     assert(rn_vk_image_shared_direct_buf(sharedImg, &gotGen) == NULL && gotGen == 0);
     // Teardown purge still reclaims everything cleanly.
     assert(image_cache_purge(&svk) >= 1 && svk.imageCacheBytes == 0 && authOwnerRefs == 0);
+
+    // 7. Planar video surfaces (NV12/P010 Y/UV planes) with consumer sharedVram must count
+    //    sharedVramBytes in imageCacheBytes and expire after hostImportTtlNs (4s), releasing
+    //    both their shared VRAM BO and surfaceOwner CFRetain so video pools never leak.
+    rn_vk_image *videoY = cached_surface(0, 16, 96);
+    videoY->surfId = 7106u;
+    videoY->format = RN_VK_R16;
+    videoY->surfPlane = 0u;
+    int videoRefs = 0;
+    rn_vk_image_bind_surface_owner(videoY, &videoRefs, 4096,
+                                   retain_surface_test_owner, release_surface_test_owner);
+    videoY->sharedVram[0] = calloc(1, sizeof(*videoY->sharedVram[0]));
+    assert(videoY->sharedVram[0]);
+    videoY->sharedVram[0]->externalHost = 1;
+    videoY->sharedVramBytes[0] = 16u << 20;
+    videoY->sharedVramGen = 99u;
+    rn_vk_image_destroy(&svk, videoY);
+    assert(videoRefs == 1);
+    assert(svk.imageCacheBytes >= (16u << 20));
+    videoY->cacheParkNs = t0;
+    assert(rn_vk_reclaim_idle(&svk, t0 + RN_VK_IDLE_HOST_IMPORT_TTL_NS + 1000000ULL,
+                              RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0) == 1);
+    assert(videoRefs == 0 && svk.imageCacheBytes == 0);
 
     rn_vk_set_surface_alive(NULL);
     pthread_mutex_destroy(&svk.retireLock);
