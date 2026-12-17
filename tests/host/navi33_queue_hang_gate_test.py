@@ -132,7 +132,8 @@ class QueueHangGateSourceTests(unittest.TestCase):
         self.assertLess(diag.index("mayUseAdminDiagnostic(admin)"), diag.index("rn_vm_clear_fault("))
 
         va_unmap = self.case("case RN_UC_VA_UNMAP:", "case RN_UC_INFO_QUERY:")
-        self.assertLess(va_unmap.index("dmaStalled && !gpuIdleLocked()"), va_unmap.index("unmapSlot("))
+        # Removing a mapping waits for every submitted sequence to retire, which covers the stalled-DMA case too.
+        self.assertLess(va_unmap.index("waitForMappingRetirementLocked()"), va_unmap.index("unmapSlot("))
 
     def test_syncobj_wait_hooks_hang_snapshot_and_policy_gated_reset(self):
         wait = self.case("case RN_UC_SYNCOBJ_WAIT:", "case RN_UC_SYNCOBJ_RESET:")
