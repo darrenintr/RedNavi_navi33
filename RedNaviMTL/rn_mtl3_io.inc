@@ -30,7 +30,10 @@ static int rn_io_pread(int fd, void *dst, size_t bytes, uint64_t offset) {
 // The output of the public Metal compression API is a little-endian header
 // followed by a table of chunk entries. The final chunk may be short.
 typedef struct { uint64_t magic, chunkSize, chunkCount; } RNIOHeader;
-typedef struct { uint64_t compressed, offset, bytes; } RNIOChunk;
+// MTLIOCreateCompressionContext writes a one-byte flag and leaves the
+// alignment padding unspecified. Only the flag participates in validation.
+typedef struct { uint8_t compressed, padding[7]; uint64_t offset, bytes; } RNIOChunk;
+_Static_assert(sizeof(RNIOChunk) == 24 && offsetof(RNIOChunk, offset) == 8, "Metal I/O chunk layout");
 
 enum { RN_IO_CHUNK_CACHE_SLOTS = 4 };
 typedef struct {

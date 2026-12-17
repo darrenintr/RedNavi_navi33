@@ -602,8 +602,20 @@ static void test_metal4_vertex_strides_and_visibility(void) {
     id<MTL4RenderCommandEncoder> next = [commands renderCommandEncoderWithDescriptor:(id)descriptor];
     assert(next);
     [next setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
-    [next setRenderPipelineState:(id)pipeline];
-    [next setArgumentTable:table atStages:MTLRenderStageVertex];
+    // Bit 12 would be lost if the mask were narrowed directly to BOOL.
+    RedNaviMTLRenderPipelineState *high = [RedNaviMTLRenderPipelineState new];
+    high->dev = device;
+    high->nvlayout = 1;
+    high->vlayout[0] = (rn_vk_vlayout){.binding = 12};
+    high->dynamicVstride = YES;
+    high->dynamicVstrideMask = 1u << 12;
+    RNMetal4ArgumentTable *wide = [[RNMetal4ArgumentTable alloc] initWithDevice:device bufferCount:13 textureCount:0
+        samplerCount:0 maxAttributeStride:64 label:nil];
+    [next setRenderPipelineState:(id)high];
+    [next setArgumentTable:wide atStages:MTLRenderStageVertex];
+    [wide setAddress:0x3000 atIndex:12];
+    expect_metal4_rejection(^{ [next drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
+    [wide setAddress:0x3000 attributeStride:16 atIndex:12];
     [next drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [next endEncoding];
     [commands endCommandBuffer];
@@ -615,6 +627,7 @@ static void test_metal4_vertex_strides_and_visibility(void) {
     assert(pass->visibilityBuffer == results && pass->visibilityPolicy == RN_VK_VISIBILITY_RESET && pass->drawCount == 3);
     assert(accumulate->visibilityBuffer == results && accumulate->visibilityPolicy == RN_VK_VISIBILITY_ACCUMULATE &&
            accumulate->drawCount == 1 && accumulate->draws[0].visibilityMode == 2 && accumulate->draws[0].visibilityOffset == 24);
+    assert(accumulate->draws[0].vstrideMask == (1u << 12) && accumulate->draws[0].vstrides[12] == 16);
     RNDraw *draws = pass->draws;
     assert(draws[0].vstrideMask == (1u << 1) && draws[0].vstrides[1] == 16 && draws[0].offs[0][1] == 4);
     assert(draws[1].vstrideMask == (1u << 1) && draws[1].vstrides[1] == 0 && draws[1].offs[0][1] == 8);
@@ -2368,9 +2381,9 @@ static void test_pso_cache_keys_and_lru(void) {
         rn_render_pso_cache_store(ek, ep);
         [extraKeys addObject:ek];
         if (i == RN_MTL_RENDER_PSO_CACHE_CAP - 1) {
-            assert(g_render_pso_cache.count == RN_MTL_RENDER_PSO_CACHE_CAP);
+            assert(g_render_pso_cache.entries.count == RN_MTL_RENDER_PSO_CACHE_CAP);
             rn_render_pso_cache_store(k2, p1Refl); // replacing a full-cache entry must not evict another
-            assert(g_render_pso_cache.count == RN_MTL_RENDER_PSO_CACHE_CAP);
+            assert(g_render_pso_cache.entries.count == RN_MTL_RENDER_PSO_CACHE_CAP);
         }
     }
     assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
@@ -2396,7 +2409,53 @@ static void test_pso_cache_keys_and_lru(void) {
     cpOk->hasReflBindings = YES;
     rn_compute_pso_cache_store(ck1, cpOk);
     assert(rn_compute_pso_cache_lookup(ck1, YES) == cpOk);
-    cpOk->c = NULL;
+    // A concurrent ordinary build that finishes later must preserve reflection.
+    rn_render_pso_cache_store(k2, p1);
+    assert(rn_render_pso_cache_lookup(k1, YES) == p1Refl);
+    RedNaviMTLComputePipelineState *late = [RedNaviMTLComputePipelineState new];
+    late->c = (rn_vk_compute *)(uintptr_t)1;
+    rn_compute_pso_cache_store(ck1, late);
+    assert(rn_compute_pso_cache_lookup(ck1, YES) == cpOk);
+
+    // Recency belongs to the key. Reusing one pipeline under many keys must
+    // not promote all of them or let mutable caller keys corrupt the list.
+    NSMutableData *mutableKey = [NSMutableData dataWithLength:sizeof(unsigned)];
+    NSMutableArray<NSData *> *keys = [NSMutableArray new];
+    for (unsigned i = 0; i < RN_MTL_COMPUTE_PSO_CACHE_CAP; i++) {
+        memcpy(mutableKey.mutableBytes, &i, sizeof(i));
+        [keys addObject:[mutableKey copy]];
+        if (i == RN_MTL_COMPUTE_PSO_CACHE_CAP - 1) assert(rn_compute_pso_cache_lookup(ck1, YES) == cpOk);
+        rn_compute_pso_cache_store(mutableKey, late);
+    }
+    assert(!rn_compute_pso_cache_lookup(keys[0], NO));
+    assert(rn_compute_pso_cache_lookup(keys[1], NO) == late);
+    assert(rn_compute_pso_cache_lookup(ck1, YES) == cpOk);
+    cpOk->c = late->c = NULL;
+    rn_clear_pso_caches();
+    assert(!g_compute_pso_cache.oldest && !g_compute_pso_cache.newest);
+
+    // Concurrent lookups, clears, replacements and evictions. No entry may
+    // point at a different key even when a victim node gets reused.
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t worker) {
+        for (unsigned i = 0; i < 2048; i++) @autoreleasepool {
+            unsigned n = (i * 17u + worker * 97u) % 1536u;
+            NSData *key = [NSData dataWithBytes:&n length:sizeof(n)];
+            RedNaviMTLRenderPipelineState *state = [RedNaviMTLRenderPipelineState new];
+            state->names[0] = @(n).stringValue;
+            rn_render_pso_cache_store(key, state);
+            RedNaviMTLRenderPipelineState *hit = rn_render_pso_cache_lookup(key, NO);
+            assert(!hit || [hit->names[0] isEqual:state->names[0]]);
+            if (worker == 0 && i % 512 == 0) rn_clear_pso_caches();
+        }
+    });
+    NSUInteger count = 0;
+    RNPSOEntry *prev = nil;
+    for (RNPSOEntry *node = g_render_pso_cache.oldest; node; node = node->newer) {
+        assert(node->older == prev && g_render_pso_cache.entries[node->key] == node);
+        prev = node;
+        assert(++count <= RN_MTL_RENDER_PSO_CACHE_CAP);
+    }
+    assert(prev == g_render_pso_cache.newest && count == g_render_pso_cache.entries.count);
     rn_clear_pso_caches();
 }
 
@@ -2545,7 +2604,7 @@ static void bench_pso_cache(BOOL render, unsigned n) {
         save(key, value);
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         if (k >= 0) evict[k] = elapsed;
-        assert((render ? g_render_pso_cache.count : g_compute_pso_cache.count) == n && find(key) == value);
+        assert((render ? g_render_pso_cache.entries.count : g_compute_pso_cache.entries.count) == n && find(key) == value);
     }
     printf("%s n=%u hashes=%lu", render ? "render" : "compute", n, (unsigned long)hashes.count);
     bench_percentiles("hit", hit, Batch);
@@ -3149,6 +3208,40 @@ static NSUInteger rn_test_pass_count(RedNaviMTLCommandBuffer *cb) {
     return n;
 }
 
+// CPU recording only. Check every snapshot after all rebinds and array growth.
+static void bench_draw_recording(unsigned count, unsigned mode) {
+    uint64_t times[RNBenchSamples];
+    for (int sample = -RNBenchWarmup; sample < RNBenchSamples; sample++) @autoreleasepool {
+        RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rn_test_attachmentless(32, 32)];
+        [enc setRenderPipelineState:(id)[RedNaviMTLRenderPipelineState new]];
+        RedNaviMTLBuffer *buf = [RedNaviMTLBuffer new];
+        RedNaviMTLTexture *tex = [RedNaviMTLTexture new];
+        if (mode) {
+            [enc setVertexBuffer:(id)buf offset:0 atIndex:1];
+            [enc setFragmentTexture:(id)tex atIndex:7];
+        }
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (unsigned i = 0; i < count; i++) {
+            if (mode == 2) [enc setVertexBufferOffset:16u * i atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i vertexCount:3];
+        }
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        [enc endEncoding];
+        RNRenderPass *pass = cb->records.lastObject;
+        assert(pass && pass->drawCount == count);
+        for (unsigned i = 0; i < count; i++) {
+            const RNDraw *d = &pass->draws[i];
+            assert(d->vertexStart == i && d->vertexCount == 3);
+            if (mode) assert(d->bufs[0][1] == buf && d->texs[1][7] == tex && d->offs[0][1] == (mode == 2 ? 16u * i : 0));
+        }
+        if (sample >= 0) times[sample] = elapsed;
+    }
+    printf("record %u draws %s", count, mode == 2 ? "offset" : mode ? "bound" : "empty");
+    bench_percentiles("pass_us", times, 1);
+    puts("");
+}
+
 // Times only the parent's endEncoding; recording and checking stay outside the interval.
 static void bench_parallel_merge(unsigned first, unsigned second) {
     enum { samples = 101 };
@@ -3180,7 +3273,43 @@ static void bench_parallel_merge(unsigned first, unsigned second) {
            first, second, times[50] / 1000.0, times[95] / 1000.0, samples, sizeof(RNDraw));
 }
 
+static void test_sparse_draw_copy(void) {
+    RedNaviMTLBuffer *buf = [RedNaviMTLBuffer new];
+    RedNaviMTLTexture *tex = [RedNaviMTLTexture new];
+    RedNaviMTLSamplerState *sampler = [RedNaviMTLSamplerState new];
+    RedNaviMTLAccelerationStructure *accel = [RedNaviMTLAccelerationStructure new];
+    RNDraw src = {.hasMasks = YES, .vstrideMask = 1u << 31, .vstrides = {[31] = 24},
+                  .vertexStart = 73, .barrierBefore = YES, .meshGroups = {1, 2, 3}};
+    RNDraw dst;
+    memset(&dst, 0xa5, sizeof(dst));
+    for (unsigned s = 0; s < 2; s++) {
+        src.bufMask[s] = 1u << 31; src.bufs[s][31] = buf; src.offs[s][31] = 64 + s;
+        src.bytesMask[s] = 1u << 29; src.bytesPtr[s][29] = "xyz"; src.bytesLen[s][29] = 3;
+        src.texMask[s] = RN_TM_BIT(127) | RN_TM_BIT(2); src.texs[s][127] = src.texs[s][2] = tex;
+        src.accelMask[s] = 1u << 24; src.accels[s][24] = accel;
+        src.sampMask[s] = 1u << 15; src.samps[s][15] = sampler;
+        src.hasSampLod[s][15] = YES; src.sampLodMin[s][15] = 1; src.sampLodMax[s][15] = 7;
+    }
+    rn_copy_draw(&dst, &src);
+    assert(dst.barrierBefore && dst.vertexStart == 73 && dst.meshGroups[2] == 3 && dst.vstrides[31] == 24);
+    for (unsigned s = 0; s < 2; s++) {
+        assert(dst.bufs[s][31] == buf && dst.offs[s][31] == 64 + s);
+        assert(dst.bytesPtr[s][29] == src.bytesPtr[s][29] && dst.bytesLen[s][29] == 3);
+        assert(dst.texs[s][127] == tex && dst.texs[s][2] == tex && dst.accels[s][24] == accel);
+        assert(dst.samps[s][15] == sampler && dst.hasSampLod[s][15]);
+        assert(dst.sampLodMin[s][15] == 1 && dst.sampLodMax[s][15] == 7);
+    }
+    src = (RNDraw){.hasMasks = YES};
+    rn_copy_draw(&dst, &src);
+    assert(!dst.bufMask[0] && !dst.texMask[1] && !dst.vstrideMask && !dst.barrierBefore);
+    src.hasMasks = NO;
+    src.texs[1][17] = tex;
+    rn_copy_draw(&dst, &src);
+    assert(dst.texs[1][17] == tex);
+}
+
 static void test_parallel_render_encoder(void) {
+    test_sparse_draw_copy();
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
     assert(![cb parallelRenderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor new]]);
     assert(!cb->records.count);
@@ -7935,6 +8064,15 @@ static void test_metal_io(BOOL upload) {
     }
     for (NSInteger method = -1; method <= MTLIOCompressionMethodLZBitmap; method++) {
         NSURL *url = rn_test_io_file(dir, data, method);
+        if (method == MTLIOCompressionMethodZlib) {
+            // The platform writer leaves these bytes untouched on both
+            // compressed and raw chunks. Always exercise nonzero padding.
+            NSMutableData *fileBytes = [NSMutableData dataWithContentsOfURL:url];
+            assert(fileBytes.length >= 24 + 3 * 24);
+            for (unsigned i = 0; i < 3; i++)
+                memset((uint8_t *)fileBytes.mutableBytes + 24 + i * 24 + 1, 0xbe, 7);
+            assert([fileBytes writeToURL:url atomically:YES]);
+        }
         NSError *error = nil;
         id<MTLIOFileHandle> file;
         if (!upload) file = [[RedNaviMTLIOFile alloc] initWithDevice:device URL:url compression:method error:&error];
@@ -7946,6 +8084,7 @@ static void test_metal_io(BOOL upload) {
         [cmd loadBytes:bytes size:sizeof(bytes) sourceHandle:file sourceHandleOffset:4070];
         dispatch_semaphore_t called = dispatch_semaphore_create(0);
         [cmd addCompletedHandler:^(id<MTLIOCommandBuffer> completed) {
+            if (completed.error) fprintf(stderr, "Metal I/O method %ld: %s\n", (long)method, completed.error.description.UTF8String);
             assert(completed.status == MTLIOStatusComplete && !completed.error);
             dispatch_semaphore_signal(called);
         }];
@@ -8988,7 +9127,56 @@ static void test_phase1_icb_tile_and_mtl4_regressions(void) {
         assert(s3 != s1 && s3->activeCommands.count == 1);
         icb->_gpuRecordBuf = nil;
     }
-    // 2. Tile stage 128-texture mask supports slots >= 64 without truncation/UB.
+    // Sparse indirect expansion preserves bindings and applies the incoming
+    // barrier only to the first command. No GPU buffers are required here.
+    {
+        RNRenderPass *pass = [RNRenderPass new];
+        RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+        RedNaviMTLRenderCommandEncoder *enc = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
+        RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
+        p->indirectCommands = YES;
+        [enc setRenderPipelineState:(id)p];
+        RedNaviMTLTexture *tex = [RedNaviMTLTexture new];
+        [enc setFragmentTexture:(id)tex atIndex:127];
+        unsigned word = 123;
+        [enc setVertexBytes:&word length:sizeof(word) atIndex:3];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:12 vertexCount:3];
+        MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeDraw;
+        desc.inheritPipelineState = desc.inheritBuffers = YES;
+        RNICBExecution *work = [RNICBExecution new];
+        work->buffer = [[RedNaviMTLIndirectCommandBuffer alloc] initWithDevice:nil descriptor:desc size:2 options:0];
+        work->range = NSMakeRange(0, 2);
+        for (unsigned i = 0; i < 2; i++)
+            [[work->buffer indirectRenderCommandAtIndex:i] drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i vertexCount:3 instanceCount:1 baseInstance:0];
+        enc->barrierBeforeDraw = YES;
+        [enc recordIndirectExecution:work];
+        assert(!rn_icb_expand_pass(pass) && pass->drawCount == 3 && !pass->hasICBDraws);
+        for (unsigned i = 0; i < 3; i++) {
+            RNDraw *d = &pass->draws[i];
+            assert(!d->icb && d->vertexStart == (i ? i - 1 : 12) && d->barrierBefore == (i == 1));
+            assert(d->texs[1][127] == tex && d->bytesLen[0][3] == sizeof(word));
+            assert(!memcmp(d->bytesPtr[0][3], &word, sizeof(word)));
+        }
+    }
+    // Tile splits must empty both tiers of the pointer index, including the last hit.
+    {
+        RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
+        RNRenderPass *pass = [RNRenderPass new];
+        RedNaviMTLRenderCommandEncoder *enc = [[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:cb pass:pass];
+        RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
+        p->isTile = YES;
+        [enc setRenderPipelineState:(id)p];
+        pass->clearDepth = YES;
+        for (unsigned i = 0; i < 100; i++) rn_pass_retain(pass, [NSObject new]);
+        NSArray *owned = pass->retained;
+        assert(pass->seenOverflow && owned.count == 101);
+        [enc dispatchThreadsPerTile:MTLSizeMake(1, 1, 1)];
+        assert(!pass->seenOverflow && !pass->seenCount && !pass->lastRetained && !pass->retained);
+        for (id obj in owned.reverseObjectEnumerator) rn_pass_retain(pass, obj);
+        assert(pass->retained.count == owned.count);
+    }
+    // Tile stage 128-texture mask supports slots >= 64 without truncation/UB.
     {
         RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
         RNRenderPass *pass = [RNRenderPass new];
@@ -9299,6 +9487,13 @@ int main(int argc, char **argv, char **envp) {
                 bench_range_reservations(sizes[i], NO);
                 if (sizes[i] != 1) bench_range_reservations(sizes[i], YES);
             }
+        }
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--bench-draw-recording")) {
+        for (unsigned mode = 0; mode < 3; mode++) {
+            bench_draw_recording(32, mode);
+            bench_draw_recording(4096, mode);
         }
         return 0;
     }

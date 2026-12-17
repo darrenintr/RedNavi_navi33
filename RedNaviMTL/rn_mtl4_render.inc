@@ -231,7 +231,7 @@ NS_ASSUME_NONNULL_BEGIN
         const unsigned slot = _pipeline->vlayout[i].binding;
         rn_mtl4_require(slot < RN_MTL_MAX_BUFFERS && vertex.buffers[slot], @"A vertex attribute buffer binding is missing");
         if (_pipeline->dynamicVstrideMask & (1u << slot)) {
-            rn_mtl4_require(vertex.strideMask & (1u << slot), @"A dynamic vertex attribute stride is missing");
+            rn_mtl4_require((vertex.strideMask & (1u << slot)) != 0, @"A dynamic vertex attribute stride is missing");
             rn_mtl4_require(!vertex.strides[slot] || vertex.strides[slot] >= _pipeline->minDynamicVstride[slot],
                             @"The vertex attribute stride is smaller than its attribute layout");
         }

@@ -6,7 +6,9 @@
  *   clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -I build/vulkan-headers-install/include -I mesa-bridge/test mesa-bridge/test/vk_scene_test.c -L build/vulkan-loader-install/lib -lvulkan -o build/vk_scene_test
  * Exit status 0 when the depth test, the texture sampling and the resolve of the multisampling are all right. Plain Vulkan 1.1, no extension and no display.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,14 +31,44 @@ static uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPrope
 {
    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
       if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want && !(mp.memoryTypes[i].propertyFlags & avoid)) return i;
+   /* A full-size BAR may expose all device-local memory to the host. */
+   if (avoid) return memType(bits, want, 0);
    fprintf(stderr, "no memory type 0x%x / 0x%x\n", want, avoid);
    exit(2);
    return 0;
 }
 
+static uint64_t monotonic_ns(void)
+{
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts)) { perror("clock_gettime"); exit(2); }
+   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static int compare_ns(const void *a, const void *b)
+{
+   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+   return (x > y) - (x < y);
+}
+
+static void report_times(const char *stage, uint64_t *times, unsigned n)
+{
+   qsort(times, n, sizeof(*times), compare_ns);
+   printf("%s_us p50=%.3f p95=%.3f p99=%.3f max=%.3f\n", stage, times[(50*n-1)/100] / 1e3,
+          times[(95*n-1)/100] / 1e3, times[(99*n-1)/100] / 1e3, times[n-1] / 1e3);
+}
+
 int main(int argc, char **argv)
 {
-   const uint32_t W = argc > 1 && atoi(argv[1]) > 0 ? (uint32_t)atoi(argv[1]) : 256, H = W;
+   const int bench = argc > 1 && !strcmp(argv[1], "--bench");
+   char *end = NULL;
+   unsigned long count = bench && argc == 3 ? strtoul(argv[2], &end, 10) : 0;
+   if (bench && (!end || *end || count < 100 || count > 1000000)) {
+      fprintf(stderr, "usage: %s --bench frames (100..1000000)\n", argv[0]);
+      return 2;
+   }
+   const uint32_t W = bench ? 1920 : argc > 1 && atoi(argv[1]) > 0 ? (uint32_t)atoi(argv[1]) : 256;
+   const uint32_t H = bench ? 1080 : W;
    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "rn_vk_scene_test", .apiVersion = VK_API_VERSION_1_1};
    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
    VkInstance inst;
@@ -45,6 +77,13 @@ int main(int argc, char **argv)
    VkPhysicalDevice pd;
    VkResult r = vkEnumeratePhysicalDevices(inst, &n, &pd);
    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n < 1) { fprintf(stderr, "no device\n"); return 2; }
+   VkPhysicalDeviceProperties props;
+   vkGetPhysicalDeviceProperties(pd, &props);
+   printf("device=%s pci=%04x:%04x driver=0x%x size=%ux%u\n", props.deviceName, props.vendorID, props.deviceID, props.driverVersion, W, H);
+   if (bench && (props.vendorID != 0x1002 || props.deviceID != 0x7480)) {
+      fprintf(stderr, "benchmark requires the RX 7600 as the first Vulkan device\n");
+      return 2;
+   }
    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
    uint32_t nq = 8;
    VkQueueFamilyProperties qf[8];
@@ -151,7 +190,10 @@ int main(int argc, char **argv)
        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}};
    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, rref = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &cref, .pResolveAttachments = &rref, .pDepthStencilAttachment = &dref};
-   VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 3, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sub};
+   VkSubpassDependency resolve = {.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+   VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 3, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sub, .dependencyCount = 1, .pDependencies = &resolve};
    VkRenderPass rp;
    CHECK(vkCreateRenderPass(dev, &rpci, NULL, &rp));
    VkImageView fbv[3] = {im[0].view, im[1].view, im[2].view};
@@ -195,7 +237,7 @@ int main(int argc, char **argv)
    VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
    VkCommandBuffer cmd;
    CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
-   VkCommandBufferBeginInfo cbbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   VkCommandBufferBeginInfo cbbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = bench ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
    CHECK(vkBeginCommandBuffer(cmd, &cbbi));
    /* the upload of the texture and the change of layout that makes it readable by the fragment shader */
    VkImageMemoryBarrier b1 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -284,5 +326,44 @@ int main(int argc, char **argv)
    printf("edge of the triangle: %u partly covered pixels, %u not a 4-sample level; levels 1/4: %d, 2/4: %d, 3/4: %d\n", partial, badPartial, levels[1], levels[2], levels[3]);
    const int ok = !badTex && !badGrad && !badBg && nTex > 500 && nGrad > 1000 && partial > 10 && !badPartial && levels[1] && levels[2] && levels[3];
    puts(ok ? "PASS: the depth test, the texture sampling and the 4x MSAA resolve are right" : "FAIL");
-   return ok ? 0 : 1;
+   if (!ok || !bench) return ok ? 0 : 1;
+
+   /* One submission in flight. Reset and full-image validation are outside
+    * the timed interval. The first checked frame supplies the reference. */
+   const unsigned frames = (unsigned)count, warmup = 16;
+   const size_t bytes = (size_t)W * H * sizeof(*px);
+   void *reference = malloc(bytes);
+   uint64_t *submit = calloc(frames, sizeof(*submit)), *complete = calloc(frames, sizeof(*complete));
+   if (!reference || !submit || !complete) { fprintf(stderr, "benchmark allocation failed\n"); return 2; }
+   memcpy(reference, px, bytes);
+   uint64_t total = 0;
+   unsigned over60 = 0, over120 = 0;
+   for (unsigned i = 0; i < warmup + frames; i++) {
+      /* Poison the readback so an omitted copy cannot pass on a stale image. */
+      memset(px, 0xab, bytes);
+      CHECK(vkResetFences(dev, 1, &fence));
+      uint64_t start = monotonic_ns();
+      CHECK(vkQueueSubmit(q, 1, &si, fence));
+      uint64_t queued = monotonic_ns();
+      r = vkWaitForFences(dev, 1, &fence, VK_TRUE, 8000000000ull);
+      uint64_t elapsed = monotonic_ns() - start;
+      if (r != VK_SUCCESS || memcmp(reference, px, bytes)) {
+         fprintf(stderr, "FAIL iteration=%u fence=%d (includes warmup)\n", i, (int)r);
+         return 3;
+      }
+      if (i < warmup) continue;
+      submit[i - warmup] = queued - start;
+      complete[i - warmup] = elapsed;
+      total += elapsed;
+      over60 += elapsed > 1000000000ull / 60;
+      over120 += elapsed > 1000000000ull / 120;
+   }
+   report_times("submit", submit, frames);
+   report_times("submit_to_fence", complete, frames);
+   printf("checked_frames=%u warmup=%u over_60hz=%u over_120hz=%u serial_completions_per_timed_second=%.2f\n",
+          frames, warmup, over60, over120, frames * 1e9 / (double)total);
+   free(reference);
+   free(complete);
+   free(submit);
+   return 0;
 }

@@ -402,7 +402,11 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         pre->drawCap = pass->drawCap;
         pre->byteSlabs = pass->byteSlabs;
         pre->retained = pass->retained;
-        pre->retainedSet = pass->retainedSet;
+        // pre owns the retained array. Its identity index can start empty.
+        free(pass->seenOverflow);
+        pass->seenOverflow = NULL;
+        pass->seenCapacity = 0;
+        memset(pass->seenPtrs, 0, sizeof(pass->seenPtrs));
         pre->timestamps = pass->timestamps;
         pre->hasICBDraws = pass->hasICBDraws;
         pre->singlePsoValid = pass->singlePsoValid;
@@ -416,7 +420,6 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         pass->drawCount = pass->drawCap = 0;
         pass->byteSlabs = NULL;
         pass->retained = nil;
-        pass->retainedSet = NULL;
         pass->seenCount = 0;
         pass->lastRetained = NULL;
         pass->timestamps = nil;

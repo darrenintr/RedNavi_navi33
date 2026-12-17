@@ -905,8 +905,11 @@ static NSString * _Nullable rn_icb_expand_pass(RNRenderPass *pass) {
         if (pass->draws[i].icb) {
             RNICBSnapshot *snap = [pass->draws[i].icb resolveActiveSnapshot];
             rn_pass_retain(pass, snap);
+            if (snap->activeCommands.count > UINT32_MAX - total)
+                return @"Too many draws expanding indirect render commands";
             total += (uint32_t)snap->activeCommands.count;
         } else {
+            if (total == UINT32_MAX) return @"Too many draws expanding indirect render commands";
             total++;
         }
     }
@@ -918,25 +921,25 @@ static NSString * _Nullable rn_icb_expand_pass(RNRenderPass *pass) {
     for (uint32_t i = 0; i < pass->drawCount; i++) {
         while (nextTs < tsCount && pass->timestamps[nextTs]->afterDraws == i)
             pass->timestamps[nextTs++]->afterDraws = out;
-        const RNDraw tmpl = pass->draws[i];
-        if (!tmpl.icb) {
-            expanded[out++] = tmpl;
+        const RNDraw *tmpl = &pass->draws[i];
+        if (!tmpl->icb) {
+            rn_copy_draw(&expanded[out++], tmpl);
             continue;
         }
-        RNICBExecution *work = tmpl.icb;
+        RNICBExecution *work = tmpl->icb;
         RNICBSnapshot *snap = [work resolveActiveSnapshot];
         MTLIndirectCommandBufferDescriptor *desc = work->buffer->descriptor;
         id<MTLDevice> dev = work->buffer.device;
         BOOL first = YES;
         for (RNICBCommand *cmd in snap->activeCommands) {
             RNDraw *dst = &expanded[out++];
-            *dst = tmpl;
+            rn_copy_draw(dst, tmpl);
             dst->icb = nil;
             dst->icbSlot = 0;
             dst->resolvedPipe = NULL;
             dst->stageBindGen[0] = dst->stageBindGen[1] = 0;
             dst->resourceGen = 0;
-            dst->barrierBefore = first ? tmpl.barrierBefore : NO;
+            dst->barrierBefore = first ? tmpl->barrierBefore : NO;
             first = NO;
             NSString *problem = rn_icb_apply_draw(pass, dst, cmd, desc, dev);
             if (problem) {

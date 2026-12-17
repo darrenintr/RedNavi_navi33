@@ -332,3 +332,111 @@ repeat with tracing for attribution. Do not compare different capture states.
   Test `RN_WSI_DEFER_MAILBOX=1` only on the rebuilt ICD, with async present
   and without present-wait. Compare acquire as well as present p99 and frame age;
   moving a stall from one API call to the next is not a win.
+
+## Pipeline eviction and draw recording, 2026-12-17
+
+Host CPU measurements on macOS 26.7.4 (25G429), x86_64, Apple clang 21.0.0,
+`-O3`. A used `b8e0b18` with the new recording benchmark added before any
+production edits. B used this change. Both used the same timed loops. Twelve
+A/B/B/A rounds yielded 24 processes per build per workload. Each cell gives
+medians across the runs of their p50 and p95 times, in microseconds. Retention
+uses the median of each process's mean ns per binding over 8,192 rounds.
+
+| Host operation | A | B |
+| --- | ---: | ---: |
+| Render cache eviction, 1,024 keys | 36.480 / 49.555 | 1.855 / 2.680 |
+| Compute cache eviction, 512 keys | 18.930 / 20.020 | 1.140 / 1.650 |
+| Render lookup with existing key | 0.693 / 1.113 | 0.750 / 1.097 |
+| Compute lookup with existing key | 0.297 / 0.468 | 0.322 / 0.533 |
+| Render key construction and hit | 3.005 / 4.996 | 3.002 / 4.612 |
+| Compute key construction and hit | 1.116 / 1.609 | 1.142 / 1.491 |
+| Parallel merge, 256 + 0 draws | 2.750 / 3.200 | 2.725 / 3.000 |
+| Parallel merge, 192 + 32 draws | 16.065 / 19.755 | 5.095 / 5.470 |
+| Parallel merge, 160 + 160 draws | 61.030 / 82.860 | 8.095 / 10.315 |
+| Record 4,096 draws, empty | 133.27 / 343.08 | 116.53 / 230.35 |
+| Record 4,096 draws, fixed buffer and texture | 140.21 / 381.19 | 126.15 / 254.80 |
+| Record 4,096 draws, changing vertex offset | 147.05 / 390.29 | 137.94 / 312.23 |
+| Retain 8 / 64 / 256 resources, ns per binding | 3.25 / 17.24 / 14.67 | 4.22 / 3.26 / 3.31 |
+
+Eviction picks the oldest key directly under the cache lock. Hits update the
+list and cost about 8% more with a prebuilt key. Key construction dominates
+normal lookups. Both archive digests matched across runs. The retention index
+trades about 1 ns per binding on the eight-resource control for cheaper large
+passes. The merge test times only parent `endEncoding` with unbound draws.
+Sparse draws and indirect expansion copy fixed state and active slots. The
+record stays 5,568 bytes. The recording test includes draw-array growth and
+checks every recorded offset and resource after timing. Times varied with host
+load, especially recording p95. No GPU work or presentation was timed here.
+
+```sh
+make build/metal_command_lifecycle_bench
+bench=build/metal_command_lifecycle_bench
+"$bench" --bench-pso-cache
+"$bench" --bench-parallel-merge
+"$bench" --bench-draw-recording
+"$bench" --bench-pass-retention
+```
+
+The lifecycle tests cover concurrent lookup, eviction and clearing, high texture
+and vertex slots, indirect expansion, tile splits, and nonzero padding in Metal
+I/O chunk records. Run `make test` and `make test-metal-command-lifecycle
+test-metal-pipeline test-metal-hang`. AddressSanitizer and UndefinedBehaviorSanitizer
+also passed the host lifecycle harness after fixing chunk padding and the
+Metal 4 dynamic stride mask conversion.
+
+### RX 7600 installation test, 2026-12-17
+
+**Pass.** The user tested the optimized production Metal plug-in on the RX 7600
+(`1002:7480`) with macOS 26.7.4 (25G429) and reported no unusual behavior.
+The workloads and test duration were unspecified.
+
+The installed `0.0.32` bundle passed strict signature verification and matched
+the production build byte for byte. The Metal executable SHA-256 was
+`cc3af6137c46559bfc7c310eb78c47417f25b8927f00559a5926886d8d0d2feb`.
+The previous signed bundle was verified at
+`/Library/RedNavi/Backups/RedNaviMTLDriver-20261217-201043.bundle`.
+
+### Matched RX 7600 Vulkan check
+
+Use a prepared bench with SSH, independent display and recovery EFI available.
+The same `vk_scene_test.c` and checked-in SPIR-V run on stock Linux amdgpu
+with Mesa RADV and on the Darwin RADV bridge. This isolates direct Vulkan.
+It bypasses the Metal changes above. Measure those separately with the
+[compositor matrix](#rx-7600-full-matrix-reproduce) using paired old and new
+bundles. The matched benchmark and stability soak remain unmeasured for this
+change.
+
+On Linux, select the stock RADV ICD for the RX 7600. From the repository root,
+with the Vulkan development package installed, build and run the scene.
+
+```sh
+cc -std=c11 -O2 mesa-bridge/test/vk_scene_test.c -lvulkan -o /tmp/rn-vk-scene
+/tmp/rn-vk-scene --bench 2000
+```
+
+On macOS, set `RN_VK_ICD` to the absolute path of the paired RADV dylib and
+verify the expected ICD and device before comparing samples.
+
+```sh
+make vk-loader-shim
+clang -std=c11 -O2 -Ibuild/toolchain/vulkan-headers/include mesa-bridge/test/vk_scene_test.c \
+  build/Release/libvulkan.1.dylib -Wl,-rpath,@executable_path -o build/Release/rn-vk-scene
+RN_VK_ICD="${RN_VK_ICD:?set the paired ICD path}" build/Release/rn-vk-scene --bench 2000
+```
+
+The benchmark requires `1002:7480` as the first device. It checks a reference
+frame, warms up 16 submissions, and repeats a recorded 1920×1080 scene with
+texture upload, depth testing, 4× MSAA, resolve and readback. A single fence
+limits depth to one. Every iteration overwrites the host result before submit
+and compares all bytes after completion. Submit and submit-through-fence times
+exclude validation and fence reset. Serial completions per timed second exclude
+those gaps too. Preserve failed runs, timeouts and device losses. Match card,
+clocks, power limits, display load, capture state, shader hashes and frame count.
+Record kernel, firmware and Mesa versions and run order. Compare p99, maximum
+and 60/120 Hz budget misses across repeated runs.
+
+For a display claim, also run the same presented workload with matched refresh,
+present mode and queue depth. Count unique presented frames, drops, and p99
+frame intervals. Measure input-to-photon latency externally. Use equal-duration
+soaks and record corruption, hangs, resets and crashes per GPU-hour. A clean
+short run alone cannot establish a stability advantage.
