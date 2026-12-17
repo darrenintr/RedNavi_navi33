@@ -220,7 +220,7 @@
       "license": "LICENSE.amdgpu (binary redistribution only; no reverse engineering or disassembly)",
       "credit": "not vendored; generated headers are git-ignored and never committed",
       "version": {
-        "status": "pinned-active-paths",
+        "status": "partially-pinned",
         "value": "Navi33 GC PFP/ME/MEC/RLC/IMU, MES and SDMA generators check Git blob IDs from beagleboard/mirror-linux-firmware at 2f411c10e4570d03426d3cb095471aa1120114ab; the combined GC generator and build manifest enforce the same complete set. The VCN generator and manifest enforce Linux firmware 20261019, commit a2dcb924f0897368b0b4f305cbf9808cdda90ce0, where vcn_4_0_0.bin and vcn_4_0_4.bin both use Git blob 16a62c5df209f1d28146b17763d09d1124f0e41f and SHA-256 5633a5212d41e1f3932c1e7e630b1f2c8c4d27bc53ce8149c3be75d1d832053c. Unpinned historical Navi32 GC sets fail generation. DMCUB headers are PSP-only and the raw instruction loader is disabled. PSP and SMU checkpoint inputs have file SHA-256 pins in RedNavi/navi33_psp_plan.h and docs/navi33/checkpoints/NAVI33_P7_RUNTIME.md."
       },
       "pin_gap": {

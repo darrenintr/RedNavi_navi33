@@ -1798,6 +1798,21 @@
       "classification_basis": "name-pattern and source scan"
     },
     {
+      "id": "host.navi33_vcn_firmware_gate",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "binary": "build/navi33_vcn_firmware_gate_test"
+      },
+      "timeout_seconds": 60,
+      "expected": "pass",
+      "classification_basis": "name-pattern and source scan"
+    },
+    {
       "id": "host.asic",
       "area": "kernel-bringup",
       "kinds": [
@@ -2702,6 +2717,38 @@
       "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
+      "id": "host.py.gc_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'gc_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
+      "id": "host.py.navi33_vcn_firmware_generator_test",
+      "area": "kernel-bringup",
+      "kinds": [
+        "positive",
+        "negative"
+      ],
+      "oracle": "invariant",
+      "lane": "host",
+      "run": {
+        "shell": "python3 -m unittest discover -s tests/host -p 'navi33_vcn_firmware_generator_test.py'"
+      },
+      "timeout_seconds": 120,
+      "expected": "pass",
+      "classification_basis": "python invocation of the make test recipe, verbatim"
+    },
+    {
       "id": "host.py.compare_discovery_test",
       "area": "kernel-bringup",
       "kinds": [
@@ -2798,7 +2845,7 @@
       "classification_basis": "python invocation of the make test recipe, verbatim"
     },
     {
-      "id": "host.py.invocation44",
+      "id": "host.py.invocation46",
       "area": "kernel-bringup",
       "kinds": [
         "positive",
