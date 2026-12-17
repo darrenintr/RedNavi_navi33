@@ -3665,7 +3665,7 @@ new file mode 100644
 +};
 +
 +// Where a buffer lives. 0: wired host memory (the GTT domain), CPU cached, mapped by the GPU as system memory. RN_BO_VRAM: device-local VRAM, only the GPU reaches it
-+// (no CPU mapping, RN_UC_BO_WAIT is refused, the contents are not cleared). RN_BO_VRAM_VISIBLE: VRAM inside the PCI aperture, mapped write-combined into the caller,
++// (no CPU mapping, RN_UC_BO_WAIT is refused, and safe non-admin admission clears it before allocation). RN_BO_VRAM_VISIBLE: VRAM inside the PCI aperture, mapped write-combined into the caller,
 +// cleared on allocation; that pool is small (see vram_vis_bytes). A VRAM buffer is physically contiguous.
 +#define RN_BO_VRAM 1u
 +#define RN_BO_VRAM_VISIBLE 2u
