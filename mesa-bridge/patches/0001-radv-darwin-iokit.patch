@@ -3117,7 +3117,7 @@ new file mode 100644
 +    RN_UC_WAIT_SEQ = 6,    // in rn_uc_wait_seq, out rn_uc_wait_seq_result
 +    RN_UC_VA_MAP = 7,      // in rn_uc_va_map
 +    RN_UC_VA_UNMAP = 8,    // in rn_uc_va_unmap
-+    RN_UC_QUEUE_RESET = 9, // out rn_uc_reset_result
++    RN_UC_QUEUE_RESET = 9, // administrator-only; out rn_uc_reset_result
 +    RN_UC_INFO_QUERY = 10, // in struct drm_amdgpu_info (return_pointer unused), out: the answer, as many bytes as the caller asks for in return_size
 +    RN_UC_SYNCOBJ_CREATE = 11,   // in rn_uc_syncobj_create, out rn_uc_syncobj_create_result
 +    RN_UC_SYNCOBJ_DESTROY = 12,  // in rn_uc_syncobj_destroy
@@ -3519,8 +3519,8 @@ new file mode 100644
 +// A shader that hangs or faults can leave the compute queue stuck. When a wait for a sequence number ran for rednavi_hang_ms (boot-arg, default 8000) without
 +// the fence moving, the kernel resets the queue (as Linux resets a hung kernel compute queue through the MES): everything in the ring and running is
 +// dropped, the fences of all connections jump to their last submitted number so that nobody waits for good, and the numbers that did not complete are
-+// reported as lost to the connection that owned them (RN_UC_SEQ_LOST, from wait_seq). The queue is usable again afterwards. RN_UC_QUEUE_RESET asks for
-+// the same reset right away, for a client that has its own watchdog.
++// reported as lost to the connection that owned them (RN_UC_SEQ_LOST, from wait_seq). The queue is usable again afterwards. Administrator-only
++// RN_UC_QUEUE_RESET asks for the same reset right away, for a privileged recovery client that has its own watchdog.
 +#define RN_UC_SEQ_DONE 0
 +#define RN_UC_SEQ_LOST 1
 +struct rn_uc_wait_seq_result {
