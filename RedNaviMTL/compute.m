@@ -6268,7 +6268,18 @@ static int rn_encode_gpu_blit(rn_vk_render_batch * _Nullable batch, RNBlit * _Nu
         rc = rn_vk_render_batch_copy_image_subresource(batch, b->st->img, (uint32_t)b->sourceLevel, (uint32_t)b->sourceSlice,
             (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->so.z, b->dt->img, (uint32_t)b->destLevel, (uint32_t)b->destSlice,
             (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->dorg.z, (uint32_t)b->sz.width, (uint32_t)b->sz.height, (uint32_t)b->sz.depth);
-        if (rc < 0 && outErr) *outErr = @"blit: invalid texture-to-texture copy";
+        if (rc < 0 && outErr) {
+            // Say what was asked: the refusal alone does not tell which rule of the copy was broken.
+            id<MTLTexture> s = (id<MTLTexture>)b->st, t = (id<MTLTexture>)b->dt;
+            *outErr = [NSString stringWithFormat:@"blit: invalid texture-to-texture copy (source format %lu type %lu %lux%lux%lu, %lu levels, %lu slices, %lu samples, level %lu slice %lu origin %lu,%lu,%lu size %lux%lux%lu; destination format %lu type %lu %lux%lux%lu, %lu levels, %lu slices, %lu samples, level %lu slice %lu origin %lu,%lu,%lu)",
+                (unsigned long)s.pixelFormat, (unsigned long)s.textureType, (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.depth,
+                (unsigned long)s.mipmapLevelCount, (unsigned long)s.arrayLength, (unsigned long)s.sampleCount,
+                (unsigned long)b->sourceLevel, (unsigned long)b->sourceSlice, (unsigned long)b->so.x, (unsigned long)b->so.y, (unsigned long)b->so.z,
+                (unsigned long)b->sz.width, (unsigned long)b->sz.height, (unsigned long)b->sz.depth,
+                (unsigned long)t.pixelFormat, (unsigned long)t.textureType, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth,
+                (unsigned long)t.mipmapLevelCount, (unsigned long)t.arrayLength, (unsigned long)t.sampleCount,
+                (unsigned long)b->destLevel, (unsigned long)b->destSlice, (unsigned long)b->dorg.x, (unsigned long)b->dorg.y, (unsigned long)b->dorg.z];
+        }
         return rc;
     case 3:
         if (b->regionCount) {

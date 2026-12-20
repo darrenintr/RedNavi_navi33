@@ -461,6 +461,16 @@ $(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore tools/rn_anim_pacing.m -o $@
 
+# Card check: a new private texture reads as zeros where nothing was written (the host half is test-metal-uninit-image-zero).
+$(OUT)/rn_mtl_uninit_texture_check: tools/rn_mtl_uninit_texture_check.m
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal tools/rn_mtl_uninit_texture_check.m -o $@
+
+# Card checks: what a program writes into a texture comes back through every upload path, and a minimum level of detail is kept.
+$(OUT)/rn_mtl_texture_roundtrip $(OUT)/rn_mtl_min_lod_check: $(OUT)/%: tools/%.m
+	@mkdir -p $(OUT)
+	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal $< -o $@
+
 $(OUT)/rn_dcn_lab: tools/rn_dcn_lab.c
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -IRedNavi -framework IOKit -framework CoreFoundation tools/rn_dcn_lab.c -o $@
@@ -943,7 +953,23 @@ build/metal_descriptor_array_test: tests/host/metal_descriptor_array_test.c RedN
 test-metal-descriptor-array: build/metal_descriptor_array_test
 	./build/metal_descriptor_array_test
 
-.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
+# A texture nobody has written reads as zeros (no stale slab or pool VRAM): local Vulkan headers, no GPU.
+build/metal_uninit_image_zero_test: tests/host/metal_uninit_image_zero_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
+
+test-metal-uninit-image-zero: build/metal_uninit_image_zero_test
+	./build/metal_uninit_image_zero_test
+
+# A compressed texture-to-texture copy sized in whole blocks ends at the edge of a small level: local Vulkan headers, no GPU.
+build/metal_compressed_copy_extent_test: tests/host/metal_compressed_copy_extent_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
+
+test-metal-compressed-copy-extent: build/metal_compressed_copy_extent_test
+	./build/metal_compressed_copy_extent_test
+
+.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool test-metal-uninit-image-zero test-metal-compressed-copy-extent
 
 
 build/metal_pipeline_test build/metal_pipeline_test_caret: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h

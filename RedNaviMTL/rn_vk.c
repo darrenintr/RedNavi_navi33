@@ -311,6 +311,7 @@ struct rn_vk {
     VkCommandBuffer syncCb;
     VkCommandBuffer frameCbs[RN_VK_FRAME_SLOTS];
     rn_indirect_dispatch indirect;
+    _Atomic(rn_vk_buffer *) zeroFill;           // zeros copied into a new block-compressed image (zero_fill_image)
     rn_vk_compute *visibilityReducer;
     rn_vk_compute *exportPitcher;
     VkDescriptorPool exportPitchPool;
@@ -3247,6 +3248,8 @@ void rn_vk_close(rn_vk *vk) {
     if (vk->bounce) vk->DestroyBuffer(vk->dev, vk->bounce, NULL);
     if (vk->bounceMemory) vk->FreeMemory(vk->dev, vk->bounceMemory, NULL);
     indirect_dispatch_destroy(vk);
+    rn_vk_buffer *zeroFill = atomic_exchange_explicit(&vk->zeroFill, NULL, memory_order_acq_rel);
+    if (zeroFill) rn_vk_buffer_destroy(vk, zeroFill);
     if (vk->exportPitchPool) vk->DestroyDescriptorPool(vk->dev, vk->exportPitchPool, NULL);
     rn_vk_compute_destroy(vk, vk->exportPitcher);
     rn_vk_compute_destroy(vk, vk->visibilityReducer);
@@ -8986,6 +8989,79 @@ static void image_transition(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *im, VkI
     r->initialized = 1;
 }
 
+// A new texture reads as zeros until something writes it. Its storage is a slice of a slab or a pooled allocation that
+// an earlier texture used; only render targets and host uploads cleared it, so a texture whose first write was a copy
+// into one level, one slice or one rectangle showed the earlier texture everywhere else.
+#define RN_VK_ZERO_FILL_BYTES (256u << 10)
+#define RN_VK_ZERO_FILL_REGIONS 64u
+
+// Images whose pixels come from elsewhere (an IOSurface, the caller's host memory, shared VRAM), images placed in a
+// caller's heap (their first contents are the caller's business) and images with unbound pages keep their own paths.
+static int image_format_zero_fills(const rn_vk *vk, const rn_vk_image *r) {
+    const unsigned block = rn_vk_format_block_dim(r->format);
+    if (block == 1) return vk->CmdClearColorImage != NULL;
+    return block > 1 && r->texel && vk->CmdCopyBufferToImage != NULL &&
+        (uint64_t)((r->w + block - 1) / block) * r->texel <= RN_VK_ZERO_FILL_BYTES;
+}
+
+static int image_takes_zero_fill(const rn_vk *vk, const rn_vk_image *r) {
+    if (!r->img || r->isBufferView || r->hostmem || r->surfId || r->isSparse || r->heap || r->sharedDirectBuf ||
+        r->aspect != VK_IMAGE_ASPECT_COLOR_BIT || r->samples != VK_SAMPLE_COUNT_1_BIT) return 0;
+    return image_format_zero_fills(vk, r);
+}
+
+static rn_vk_buffer *zero_fill_source(rn_vk *vk) {
+    rn_vk_buffer *have = atomic_load_explicit(&vk->zeroFill, memory_order_acquire);
+    if (have) return have;
+    rn_vk_buffer *made = create_host_buffer(vk, RN_VK_ZERO_FILL_BYTES, 1, NULL);
+    if (!made) return NULL;
+    if (atomic_compare_exchange_strong_explicit(&vk->zeroFill, &have, made, memory_order_acq_rel, memory_order_acquire))
+        return made;
+    rn_vk_buffer_destroy(vk, made);
+    return have;
+}
+
+// Writes zeros to every level and layer of `r`, which is in TRANSFER_DST_OPTIMAL. A block-compressed format cannot be
+// cleared, so its levels are copied in bands of block rows from one small buffer of zeros.
+static int zero_fill_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *r) {
+    const unsigned block = rn_vk_format_block_dim(r->format);
+    if (block == 1) {
+        const VkClearColorValue zero = {0};
+        const VkImageSubresourceRange range = image_range(r);
+        vk->CmdClearColorImage(cb, r->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        return 1;
+    }
+    rn_vk_buffer *zeros = zero_fill_source(vk);
+    if (!zeros) return 0;
+    VkBufferImageCopy regions[RN_VK_ZERO_FILL_REGIONS];
+    uint32_t count = 0;
+    for (uint32_t level = 0; level < r->levels; level++) {
+        const VkExtent3D e = mip_extent(r, level);
+        const uint64_t rowBytes = (uint64_t)((e.width + block - 1) / block) * r->texel;
+        const uint32_t blockRows = (e.height + block - 1) / block;
+        const uint32_t band = (uint32_t)(RN_VK_ZERO_FILL_BYTES / rowBytes);
+        for (uint32_t layer = 0; layer < r->layers; layer++) {
+            for (uint32_t z = 0; z < e.depth; z++) {
+                for (uint32_t row = 0; row < blockRows; row += band) {
+                    const uint32_t rows = blockRows - row < band ? blockRows - row : band;
+                    const uint32_t y = row * block;
+                    regions[count++] = (VkBufferImageCopy){
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
+                        .imageOffset = {0, (int32_t)y, (int32_t)z},
+                        .imageExtent = {e.width, row + rows == blockRows ? e.height - y : rows * block, 1},
+                    };
+                    if (count == RN_VK_ZERO_FILL_REGIONS) {
+                        vk->CmdCopyBufferToImage(cb, zeros->buf, r->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+                        count = 0;
+                    }
+                }
+            }
+        }
+    }
+    if (count) vk->CmdCopyBufferToImage(cb, zeros->buf, r->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+    return 1;
+}
+
 static int encode_scanout_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, uint32_t surface, int target10Bit) {
     if (!root || root->base || surface < 1 || surface > sizeof(vk->scanout) / sizeof(vk->scanout[0]) || root->d != 1 || root->samples != VK_SAMPLE_COUNT_1_BIT ||
         !root->initialized || root->dirty || root->levels != 1 || root->layers != 1)
@@ -9620,7 +9696,9 @@ static const VkPipelineStageFlags kRnVkGpuAllStageMask =
     VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
 
-static int images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
+// zeroNew: an image nobody has written is filled with zeros first. The copy paths ask for it; a render pass lists its
+// attachments here too and clears what it needs itself (zero_init_uninitialized_targets, uninitInputs).
+static int images_in_ex(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n, int zeroNew) {
     // Only emit host/transfer barriers when at least one image needs layout initialization or dirty upload.
     int anyUninit = 0, anyDirty = 0, anyDirtyInitialized = 0;
     for (unsigned i = 0; i < n; i++) {
@@ -9667,6 +9745,13 @@ static int images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsi
         for (unsigned i = 0; i < n; i++) {
             rn_vk_image *r = im[i]->base ? im[i]->base : im[i];
             if (r->initialized || (r->sharedDirectBuf && r->sharedDirectBuf->sharedImg)) continue;
+            if (zeroNew && !r->dirty && image_takes_zero_fill(vk, r)) {
+                // Nothing is waiting to be uploaded, so what the image shows until it is written is zeros.
+                image_transition(vk, cb, r, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
+                zero_fill_image(vk, cb, r);
+                image_transition(vk, cb, r, sampled_layout_for(r), 0);
+                continue;
+            }
             const VkImageLayout initLayout = r->dirty ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                 : (r->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                    : sampled_layout_for(r));
@@ -9704,6 +9789,9 @@ static int images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsi
             0, 1, &ub, 0, NULL, 0, NULL);
     }
     return copied || anyUninit;
+}
+static int images_in(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
+    return images_in_ex(vk, cb, im, n, 0);
 }
 // After the work: the images the shaders wrote are copied to their host copies. The caller has made the writes visible to the transfer stage.
 static void images_out(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, unsigned n) {
@@ -12911,7 +12999,8 @@ int rn_vk_resource_barrier(rn_vk *vk) {
     return rn_vk_render_batch_finish(batch) == 0;
 }
 
-static int batch_images_in_ex(rn_vk_render_batch *batch, rn_vk_image *const *images, unsigned count, int needInterPassBarrier) {
+static int batch_images_in_ex(rn_vk_render_batch *batch, rn_vk_image *const *images, unsigned count, int needInterPassBarrier,
+                              int zeroNew) {
     const size_t previous = batch->changedCount;
     for (unsigned i = 0; i < count; i++) {
         rn_vk_image *image = images[i]->base ? images[i]->base : images[i];
@@ -12965,13 +13054,13 @@ static int batch_images_in_ex(rn_vk_render_batch *batch, rn_vk_image *const *ima
         batch->dirtyCompute = batch->dirtyGfx = batch->dirtyTransfer = 0;
         batch->dirtyGfxStorage = batch->dirtyGfxDepth = batch->dirtyGfxColorAll = batch->dirtyGfxColorCount = 0;
     }
-    if (anyChanged && images_in(batch->vk, batch->cb, images, count))
+    if (anyChanged && images_in_ex(batch->vk, batch->cb, images, count, zeroNew))
         batch->dirtyTransfer = 1;
     return 1;
 }
 
 static int batch_images_in(rn_vk_render_batch *batch, rn_vk_image *const *images, unsigned count) {
-    return batch_images_in_ex(batch, images, count, 1);
+    return batch_images_in_ex(batch, images, count, 1, 0);
 }
 
 // Multiple passes in a Metal command buffer may draw into the same image.
@@ -13002,10 +13091,10 @@ static int batch_schedule_readback_mode(rn_vk_render_batch *batch, rn_vk_image *
 }
 
 static int batch_prepare_stream_images(rn_vk_render_batch *batch, rn_vk_image *const *in, unsigned nin,
-    rn_vk_image *const *out, unsigned nout) {
+    rn_vk_image *const *out, unsigned nout, int zeroNew) {
     const size_t previous = batch->readbackCount;
     if (!batch_schedule_readback_mode(batch, out, nout, 0)) return 0;
-    if (batch_images_in_ex(batch, in, nin, 0)) return 1;
+    if (batch_images_in_ex(batch, in, nin, 0, zeroNew)) return 1;
     batch->readbackCount = previous;
     return 0;
 }
@@ -13400,7 +13489,7 @@ int rn_vk_render_batch_dispatch_direct_ex(rn_vk_render_batch *batch, rn_vk_compu
         for (unsigned i = 0; i < vk->nStoreProxies; i++)
             if (!batch_record_image_state(batch, vk->storeProxies[i].proxy)) return 2;
         const size_t prevChanged = batch->changedCount;
-        if ((nup || ndown) && !batch_prepare_stream_images(batch, up, nup, down, ndown)) return 2;
+        if ((nup || ndown) && !batch_prepare_stream_images(batch, up, nup, down, ndown, 0)) return 2;
         rn_img_barrier_batch imgBarriers;
         imgBarriers.srcStage = 0; imgBarriers.dstStage = 0; imgBarriers.count = 0;
         for (unsigned i = 0; i < nup; i++) {
@@ -13854,7 +13943,7 @@ int rn_vk_render_batch_generate_mipmaps(rn_vk_render_batch *batch, rn_vk_image *
     if (!batch_realize_surface(batch, root)) return -1;
     batch_flush_compute_stream(batch);
     const size_t prevChanged = batch->changedCount;
-    if (!batch_prepare_stream_images(batch, &image, 1, &image, 1)) return -1;
+    if (!batch_prepare_stream_images(batch, &image, 1, &image, 1, 1)) return -1;
     if (batch->changedCount > prevChanged) batch->transferWrittenOverflow = 1;
     // Queue into the batch's wavefront mipmap list so back-to-back uploads + mipmap calls
     // across distinct textures overlap their uploads and generate each mip level in parallel.
@@ -14112,7 +14201,13 @@ static int batch_prepare_copy_images(rn_vk_render_batch *batch, rn_vk_image *src
     unsigned count = 0;
     if (src) in[count++] = src;
     if (!replace) in[count++] = dst;
-    if (!batch_prepare_stream_images(batch, in, count, &dst, 1)) return 0;
+    // A copy that covers a one-level, one-layer image leaves nothing of it unwritten; any other destination keeps what
+    // the copy leaves alone, which is zeros when nothing was written yet. A source nobody wrote reads as zeros too.
+    const rn_vk_image *droot = dst->base ? dst->base : dst;
+    const int whole = droot->levels == 1 && droot->layers == 1 &&
+        size.width == droot->w && size.height == droot->h && size.depth == droot->d;
+    if (src && whole && !batch_images_in_ex(batch, &src, 1, 0, 1)) return 0;
+    if (!batch_prepare_stream_images(batch, in, count, &dst, 1, !whole)) return 0;
     if (replace) clear_image_upload(dst);
     return 1;
 }
@@ -14162,7 +14257,7 @@ int rn_vk_render_batch_copy_image_to_buffer_aspect(rn_vk_render_batch *batch, rn
     int zeroed = 0;
     if (!init_buffer(vk, batch->cb, &batch->inits, dst, copy.coversBuffer, &zeroed)) return -1;
     const size_t prevChanged = batch->changedCount;
-    if (!batch_images_in_ex(batch, &src, 1, 0)) return -1;
+    if (!batch_images_in_ex(batch, &src, 1, 0, 1)) return -1;
     if (zeroed || batch->changedCount > prevChanged) batch->transferWrittenOverflow = 1;
     batch_begin_transfer_op(batch, root, dst);
     batch_image_transition(batch, root, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0);
@@ -14356,6 +14451,13 @@ static int image_copy_regions(const rn_vk_image *src, uint32_t sl, uint32_t ss, 
     }
     if ((sx % sbd) || (sy % sbd) || (dx % dbd) || (dy % dbd) || sx > INT32_MAX || sy > INT32_MAX || sz > INT32_MAX || dx > INT32_MAX || dy > INT32_MAX || dz > INT32_MAX) return -1;
     const VkExtent3D se = mip_extent(sroot, slevel), de = mip_extent(droot, dlevel);
+    // Metal sizes a compressed copy in whole blocks: on a level whose size is not a multiple of the block (every level
+    // under 4x4), the size that covers the last block reaches past the level's last texel. Vulkan wants the extent to
+    // stop at that texel, so it is brought back to the edge here; the checks below then see an ordinary edge copy.
+    if (sbd > 1) {
+        if (!(w % sbd) && sx < se.width && w > se.width - sx && w - (se.width - sx) < sbd) w = se.width - sx;
+        if (!(h % sbd) && sy < se.height && h > se.height - sy && h - (se.height - sy) < sbd) h = se.height - sy;
+    }
     if (sx > se.width || w > se.width - sx || sy > se.height || h > se.height - sy || sz > se.depth || d > se.depth - sz ||
         dx > de.width || w > de.width - dx || dy > de.height || h > de.height - dy || dz > de.depth || d > de.depth - dz) return -1;
     // a compressed partial block is allowed only at the end edge of both images
@@ -16267,12 +16369,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         didPreWork = 1;
     for (unsigned i = 0; i < nUninitInputs; i++) {
         rn_vk_image *root = uninitInputs[i];
-        if (root->aspect == VK_IMAGE_ASPECT_COLOR_BIT && vk->CmdClearColorImage) {
+        if (root->aspect == VK_IMAGE_ASPECT_COLOR_BIT && image_format_zero_fills(vk, root)) {
+            // A block-compressed texture cannot be cleared: zero_fill_image copies zeros into it instead.
             image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
-            const VkClearColorValue zero = {0};
-            const VkImageSubresourceRange rg = image_range(root);
-            vk->CmdClearColorImage(cb, root->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rg);
-            didPreWork = 1;
+            if (zero_fill_image(vk, cb, root)) didPreWork = 1;
         } else if (root->aspect != VK_IMAGE_ASPECT_COLOR_BIT && vk->CmdClearDepthStencilImage) {
             image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
             const VkClearDepthStencilValue zero = {0.0f, 0u};
@@ -17605,7 +17705,7 @@ done:
 
 static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
     rn_vk_image *both[2] = {src, dst};
-    images_in(vk, cb, both, 2);
+    images_in_ex(vk, cb, both, 2, 1);                     // the rest of a new destination reads as zeros, not as what its storage held
     rn_cmd_mem_barrier2(vk, cb,
         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
