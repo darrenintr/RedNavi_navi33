@@ -1650,6 +1650,9 @@
       "RN_BRIDGE_VRAM_FIRST": [
         "mesa-bridge/src/ac_apple_iokit.c"
       ],
+      "RN_CARET_TRACE_FILE": [
+        "RedNaviMTL/rn_vk_caret.inc"
+      ],
       "RN_DIAG": [
         "RedNaviMTL/plugin.m"
       ],
@@ -1754,13 +1757,7 @@
       "RN_MTL_SIMD_GROUP": [
         "RedNaviMTL/compute.m"
       ],
-      "RN_MTL_SKIP_SCANOUT_AGGRESSIVE": [
-        "RedNaviMTL/compute.m"
-      ],
       "RN_MTL_SKIP_SCANOUT_READBACK": [
-        "RedNaviMTL/compute.m"
-      ],
-      "RN_MTL_SKIP_SCANOUT_SOURCE_READBACK": [
         "RedNaviMTL/compute.m"
       ],
       "RN_MTL_SURFACE_DAMAGE": [
@@ -2288,6 +2285,9 @@
       "/Users/Shared/rednavi-boot-failed": [
         "scripts/rn_gpu_desktop.sh"
       ],
+      "/Users/Shared/rednavi-caret-arm": [
+        "RedNaviMTL/rn_vk_caret_bench.inc"
+      ],
       "/Users/Shared/rednavi-dcc": [
         "RedNaviMTL/rn_vk.c"
       ],
@@ -2385,6 +2385,9 @@
       ],
       "/private/var/tmp/rednavi-air-cache-%d": [
         "RedNaviMTL/rn_air.c"
+      ],
+      "/private/var/tmp/rednavi-caret-": [
+        "RedNaviMTL/rn_vk_caret_bench.inc"
       ],
       "/private/var/tmp/rednavi-metal-%d.log": [
         "RedNaviMTL/plugin.m"
