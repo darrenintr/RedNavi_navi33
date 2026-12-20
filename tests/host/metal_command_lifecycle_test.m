@@ -3,6 +3,8 @@
 #import <IOSurface/IOSurface.h>
 static kern_return_t rn_test_surface_lock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
 static kern_return_t rn_test_surface_unlock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
+#define RN_TEST_SCANOUT_BACKOFF 1
+static _Atomic int rn_test_scanout_backoff;
 #define IOSurfaceLock rn_test_surface_lock
 #define IOSurfaceUnlock rn_test_surface_unlock
 #import "../../RedNaviMTL/compute.m"
@@ -14,6 +16,7 @@ static kern_return_t rn_test_surface_unlock(IOSurfaceRef, IOSurfaceLockOptions, 
 #include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
 #include "../../mesa-bridge/test/vk_draw_spv.h"
+#include "../../tools/rn_mtl_color_spv.h"
 #include "../../tools/rn_mtl_perf.h"
 #include <assert.h>
 #include <spawn.h>
@@ -874,7 +877,7 @@ static void test_reservation(void) {
     [first->reads addObject:@100];
     [first->writes addObject:@200];
     [first->reads addObject:@400];
-    [first->stagingUploads addObject:@400];
+    rn_frame_publish_staging_uploads(first, [NSMutableSet setWithObject:@400]);
     RNFrameResources *second = [RNFrameResources new];
     [second->reads addObject:@100];
     [second->writes addObject:@300];
@@ -1166,6 +1169,68 @@ static void test_texture_idle_and_surface_reads(void) {
     rn_frame_leave(first);
     assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
     assert(rn_frame_available(second));
+}
+
+static void test_staging_upload_publication(void) {
+    // Keep the probe textures out of reads/writes: the idle and reservation
+    // checks must reach stagingUploads, not short-circuit on another hazard.
+    RNFrameResources *pending = [[RNFrameResources alloc] initFast];
+    RNFrameResources *reader = [RNFrameResources new];
+    RedNaviMTLTexture *first = [RedNaviMTLTexture new], *fallback = [RedNaviMTLTexture new];
+    RedNaviMTLTexture *unrelated = [RedNaviMTLTexture new];
+    [reader->reads addObject:first];
+    assert(rn_frame_enter(pending) == pending);
+    rn_frame_publish_staging_uploads(pending, [NSMutableSet setWithObject:first]);
+    assert(!rn_frame_available(reader));
+
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), published = dispatch_semaphore_create(0);
+    // Reproduce a reader inside containsObject: while fallback wants to grow the set.
+    [frameCondition lock];
+    dispatch_async(queue, ^{
+        NSMutableSet *batch = [NSMutableSet setWithObject:fallback];
+        dispatch_semaphore_signal(started);
+        rn_frame_publish_staging_uploads(pending, batch);
+        dispatch_semaphore_signal(published);
+    });
+    assert(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(dispatch_semaphore_wait(published, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC)) != 0);
+    assert(![pending->stagingUploads containsObject:fallback]);
+    [frameCondition unlock];
+    assert(!dispatch_semaphore_wait(published, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(!rn_frame_available(reader)); // Fallback must not drop the first upload.
+    [reader->reads setSet:[NSSet setWithObject:fallback]];
+    assert(!rn_frame_available(reader));
+
+    // Concurrent misses exercise the hash table while additions force it to grow.
+    dispatch_group_t probes = dispatch_group_create();
+    for (unsigned i = 0; i < 4; i++) dispatch_group_async(probes, queue, ^{
+        dispatch_semaphore_signal(started);
+        for (unsigned j = 0; j < 2048; j++) rn_wait_for_texture_idle(unrelated);
+    });
+    for (unsigned i = 0; i < 4; i++)
+        assert(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    for (unsigned i = 0; i < 256; i++) @autoreleasepool {
+        NSMutableSet *batch = [NSMutableSet new];
+        for (unsigned j = 0; j < 8; j++) [batch addObject:[RedNaviMTLTexture new]];
+        rn_frame_publish_staging_uploads(pending, batch);
+    }
+    assert(!dispatch_group_wait(probes, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    [frameCondition lock];
+    assert(pending->stagingUploads.count == 2 + 256 * 8);
+    [frameCondition unlock];
+
+    dispatch_async(queue, ^{
+        dispatch_semaphore_signal(started);
+        rn_wait_for_texture_idle(fallback);
+        dispatch_semaphore_signal(published);
+    });
+    assert(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(dispatch_semaphore_wait(published, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC)) != 0);
+    rn_frame_leave(pending);
+    assert(!dispatch_semaphore_wait(published, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+    assert(rn_frame_available(reader));
+    puts("Metal concurrent staging upload publication and texture idle waits: PASS");
 }
 
 static void test_swizzle_and_encoder_fixes(void) {
@@ -2639,6 +2704,65 @@ static size_t rn_test_desc_spv(uint32_t *w, BOOL arrayA, BOOL scalarB, BOOL runt
     return n * 4;
 }
 
+static void test_render_constants(void) {
+    __weak RedNaviMTLRenderPipelineState *observed;
+    RNRenderPass *pass = [RNRenderPass new];
+    @autoreleasepool {
+        RedNaviMTLRenderPipelineState *p = [RedNaviMTLRenderPipelineState new];
+        observed = p;
+        rn_pass_retain(pass, p);
+        uint32_t data[2] = {7, 9};
+        for (unsigned st = 0; st < 2; st++) {
+            uint32_t words[] = {0x07230203, 0x00010300, 0, 8, 0,
+                (4u << 16) | 71, 3, 34, st, (4u << 16) | 71, 3, 33, 2,
+                (4u << 16) | 32, 1, 12, 2, (4u << 16) | 59, 1, 3, 12};
+            p->spv[st] = [NSData dataWithBytes:words length:sizeof(words)];
+            rn_air_compute_resources res = {0};
+            unsigned n = 0;
+            assert(!rn_append_render_constants(p, st, &res, &n) && !n);
+            res.binding = 2;
+            res.size = sizeof(uint32_t);
+            assert(rn_append_render_constants(p, st, &res, &n));
+            res.data = &data[st];
+            res.mip_count = 1;
+            assert(rn_append_render_constants(p, st, &res, &n));
+            res.mip_count = 0;
+            res.size = (64u << 20) + 1;
+            assert(rn_append_render_constants(p, st, &res, &n));
+            res.size = sizeof(uint32_t);
+            n = RN_VK_MAX_BINDINGS;
+            assert(rn_append_render_constants(p, st, &res, &n) && n == RN_VK_MAX_BINDINGS);
+            n = 0;
+            words[8] = 1 - st;
+            p->spv[st] = [NSData dataWithBytes:words length:sizeof(words)];
+            assert(rn_append_render_constants(p, st, &res, &n));
+            words[8] = st;
+            words[20] = 0;
+            p->spv[st] = [NSData dataWithBytes:words length:sizeof(words)];
+            assert(rn_append_render_constants(p, st, &res, &n));
+            words[20] = 12;
+            p->spv[st] = [NSData dataWithBytes:words length:sizeof(words)];
+            assert(!rn_append_render_constants(p, st, &res, &n) && n == 1);
+            assert(rn_append_render_constants(p, st, &res, &n) && n == 1);
+            assert(!rn_descriptors_ok(st, words, sizeof(words), p->binds[st], n));
+            assert(p->binds[st][0].kind == RN_VK_BUFFER && p->binds[st][0].binding == 2);
+            assert((p->binds[st][0].metal_index & 0xffffu) >= RN_MTL_MAX_BUFFERS);
+            rn_vk_arg arg = {0};
+            // Only the pointer identity is consumed by this synthetic binding.
+            rn_vk_buffer *token = (rn_vk_buffer *)(void *)&data[st];
+            NSString *why = rn_bind_args(NULL, NULL, n, p->kind[st], p->mi[st], p->count[st],
+                0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                &arg, nil, token, NULL);
+            assert(!why && arg.buffer == token && !arg.offset);
+        }
+        rn_clear_pso_caches();
+    }
+    assert(observed != nil);
+    pass = nil;
+    assert(observed == nil);
+    puts("Metal graphics constant descriptors, draw arguments and pass retention: PASS");
+}
+
 static void test_descriptor_array_reflection(void) {
     uint32_t spv[128];
     const size_t all = rn_test_desc_spv(spv, YES, YES, YES);
@@ -2918,7 +3042,7 @@ static void test_slot_ranges(void) {
     assert(!rn_slot_ranges(1, oneKind, oneMi, oneCount));                  // a mip chain takes one slot, not its level count
     oneMi[0] = RN_MTL_MAX_TEXTURES;
     assert(rn_slot_ranges(1, oneKind, oneMi, oneCount) != nil);
-    const unsigned freeKinds[4] = {RN_VK_STATIC_SAMPLER, RN_AIR_NULL_TEXTURE | (1u << 8), RN_AIR_COLOR_INPUT, RN_MTL_KERNEL_CONSTANTS};
+    const unsigned freeKinds[4] = {RN_VK_STATIC_SAMPLER, RN_AIR_NULL_TEXTURE | (1u << 8), RN_AIR_COLOR_INPUT, RN_MTL_STAGE_CONSTANTS};
     const unsigned freeMi[4] = {99, 99, 99, 99}, freeCounts[4] = {1, 1, 1, 1};
     assert(!rn_slot_ranges(4, freeKinds, freeMi, freeCounts));             // these take no encoder slots
     const unsigned badKind[1] = {77};
@@ -3383,8 +3507,11 @@ static void exercise_pass_retention(unsigned unique, unsigned rounds, BOOL repor
     for (unsigned r = 0; r < rounds; ++r)
         for (unsigned i = 0; i < unique; ++i) rn_pass_retain(pass, resources[i]);
     uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-    assert(pass->retained.count == unique);
-    for (unsigned i = 0; i < unique; ++i) assert(pass->retained[i] == resources[i]);
+    assert(pass->retainedInlineCount + pass->retained.count == unique);
+    for (unsigned i = 0; i < unique; ++i) {
+        id kept = i < pass->retainedInlineCount ? (__bridge id)pass->retainedInline[i] : pass->retained[i - pass->retainedInlineCount];
+        assert(kept == resources[i]);
+    }
     if (report) printf("pass retain: %u resources, %.2f ns/binding\n", unique, (double)elapsed / unique / rounds);
 }
 
@@ -3432,7 +3559,7 @@ static void test_flat_draw_slab_and_retained_resources(void) {
     assert(weakBuf != nil && weakSamp != nil);
     assert(rn_test_pass_count(cb) == 1);
     RNRenderPass *rp = cb->records.lastObject;
-    assert(rp->drawCount == 1 && rp->draws && rp->byteSlabs && rp->retained.count >= 3);
+    assert(rp->drawCount == 1 && rp->draws && rp->byteSlabs && (rp->retainedInlineCount + rp->retained.count) >= 3);
     const RNDraw *dr = &rp->draws[0];
     assert(dr->pso == pso && (dr->bytesMask[0] & (1u << 1)) && (dr->bytesMask[1] & (1u << 2)));
     assert(dr->bytesLen[0][1] == sizeof(smallSrc) && dr->bytesLen[1][2] == largeLen);
@@ -3458,7 +3585,10 @@ static void test_flat_draw_slab_and_retained_resources(void) {
     [parent endEncoding];
     assert(rn_test_pass_count(pcb) == 1);
     RNRenderPass *merged = pcb->records.lastObject;
-    assert(merged->drawCount == 1 && merged->byteSlabs != NULL && [merged->retained containsObject:(id)weakParBuf]);
+    BOOL mergedKeptParBuf = [merged->retained containsObject:(id)weakParBuf];
+    for (unsigned i = 0; !mergedKeptParBuf && i < merged->retainedInlineCount; i++)
+        if ((__bridge id)merged->retainedInline[i] == (id)weakParBuf) mergedKeptParBuf = YES;
+    assert(merged->drawCount == 1 && merged->byteSlabs != NULL && mergedKeptParBuf);
     assert(merged->draws[0].bytesLen[0][1] == sizeof(smallSrc));
 }
 
@@ -3510,6 +3640,43 @@ static void test_parallel_fences(void) {
 @implementation RNLegacyDrawable
 - (void)present {}
 @end
+
+static void test_failed_drawable_release(void) {
+    dispatch_queue_t worker = dispatch_queue_create("test.drawable.execute", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t handlers = dispatch_queue_create("test.drawable.handlers", DISPATCH_QUEUE_SERIAL);
+    for (unsigned async = 0; async < 2; ++async) {
+        RNHostCommand *cb = [[RNHostCommand alloc] initWithQueue:nil device:nil
+            executionQueue:async ? worker : nil handlers:handlers];
+        __weak RNRecordingDrawable *weakDrawable = nil;
+        NSArray *calls;
+        @autoreleasepool {
+            RNRecordingDrawable *drawable = [RNRecordingDrawable new];
+            weakDrawable = drawable;
+            calls = drawable->calls;
+            [cb presentDrawable:drawable];
+            [cb presentDrawable:drawable atTime:1.5];
+            [cb presentDrawable:drawable afterMinimumDuration:0.01];
+        }
+        @autoreleasepool { assert(weakDrawable && cb->presents.count == 3); }
+        if (async) {
+            cb->allowFrame = YES;
+            cb->reject = YES;
+        } else {
+            [cb fail:@"encoding failed"];
+        }
+        __block BOOL releasedAtCompletion = NO;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            assert(buffer.status == MTLCommandBufferStatusError);
+            releasedAtCompletion = weakDrawable == nil;
+        }];
+        [cb commit];
+        [cb waitUntilCompleted];
+        // The client may keep the failed command buffer long after completion.
+        assert(releasedAtCompletion && !weakDrawable && !cb->presents && !calls.count);
+        assert([cb.error.localizedDescription isEqualToString:async ? @"mock rejected the submission" : @"encoding failed"]);
+    }
+    puts("Metal failed command buffers release unpresented drawables before callbacks: PASS");
+}
 
 static void test_queued_drawable_presents(void) {
     RedNaviMTLCommandBuffer *cb = rn_test_command_buffer();
@@ -4089,9 +4256,9 @@ static void test_frame_hazard_matrix(void) {
 
     RNFrameResources *stagingProducer = [RNFrameResources new], *reader = [RNFrameResources new];
     id staged = @(0x7300);
-    [stagingProducer->stagingUploads addObject:staged];
     [reader->reads addObject:staged];
     rn_frame_enter(stagingProducer);
+    rn_frame_publish_staging_uploads(stagingProducer, [NSMutableSet setWithObject:staged]);
     assert(!rn_frame_available(reader));
     rn_frame_leave(stagingProducer);
     assert(rn_frame_available(reader));
@@ -7320,6 +7487,95 @@ static void test_surface_full_replacement(RedNaviMTLTexture *t) {
     puts("IOSurface dense replacement: disjoint, overlapping and remapped input, partial last block and row padding: PASS");
 }
 
+// Feed the same overlapping-read shader as --caret-damage through the Metal
+// encoder, including its indexed draw, pass splitting and IOSurface handoff.
+// Seed the PSO with fixture SPIR-V so this test needs no AIR translator.
+static void test_caret_surface(id<MTLDevice> device) {
+    enum { width = 720, height = 136, row = width * 4, pitch = row + 64, edge = 13 };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch),
+        (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+    assert(surface && IOSurfaceGetBytesPerRow(surface) == pitch && !IOSurfaceLock(surface, 0, NULL));
+    memset(IOSurfaceGetBaseAddress(surface), 0xa5, pitch * height);
+    assert(!IOSurfaceUnlock(surface, 0, NULL));
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:width height:height mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    id<MTLTexture> reader = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    const uint16_t indices[] = {0, 1, 2};
+    id<MTLBuffer> ib = [device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    assert(tex && reader && tex != reader && ib && queue);
+    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
+    pso->dev = device;
+    pso->spv[0] = [NSData dataWithBytes:draw_vert_spv length:sizeof(draw_vert_spv)];
+    pso->spv[1] = [NSData dataWithBytes:rn_mtl_color_frag_spv length:sizeof(rn_mtl_color_frag_spv)];
+    pso->nt = pso->samples = 1;
+    pso->tfmt[0] = RN_VK_BGRA8;
+    pso->blend[0].write_mask = 15;
+    pso->n[1] = 3;
+    for (unsigned i = 0; i < 3; i++) {
+        pso->kind[1][i] = i == 2 ? RN_VK_BUFFER : RN_VK_SAMPLED_IMAGE;
+        pso->mi[1][i] = i;
+        pso->count[1][i] = 1;
+        pso->binds[1][i] = (rn_vk_binding){.binding = i, .metal_index = i, .kind = pso->kind[1][i], .count = 1};
+    }
+    const float params[12] = {0, edge, 0, 1.f / 255.f, 1, 1, 0, 1};
+    for (int mode = 0; mode < 3; mode++) @autoreleasepool {
+        const int count = mode ? 3 : 1, background = 179;
+        id<MTLCommandBuffer> cb = clearFrame(queue, tex, MTLClearColorMake(background / 255., background / 255., background / 255., 1));
+        [cb commit]; [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        cb = [queue commandBuffer];
+        for (int d = 0; d < count;) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc);
+            [enc setRenderPipelineState:(id)pso];
+            [enc setFragmentTexture:tex atIndex:0];
+            [enc setFragmentTexture:tex atIndex:1];
+            [enc setFragmentBytes:params length:sizeof(params) atIndex:2];
+            [enc setViewport:(MTLViewport){0, -3 * height, 4 * width, 4 * height, 0, 1}];
+            [enc setScissorRect:(MTLScissorRect){53, 9, 170, 41}];
+            const int end = mode == 2 && !d ? 1 : count;
+            for (; d < end; d++)
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0];
+            [enc endEncoding];
+        }
+        [cb commit]; [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        uint32_t seen = 0;
+        [reader getBytes:&seen bytesPerRow:4 fromRegion:MTLRegionMake2D(106, 18, 1, 1) mipmapLevel:0];
+        assert(!IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL));
+        const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+        for (int y = 0; y < height; y++) {
+            const uint32_t *pixels = (const uint32_t *)(base + y * pitch);
+            for (int x = 0; x < width; x++) {
+                int value = background, sx = x, sy = y;
+                for (int d = 0; d < count && sx >= 53 && sx < 223 && sy >= 9 && sy < 50; d++) {
+                    value -= edge;
+                    sx /= 2;
+                    sy /= 2;
+                }
+                const uint32_t expected = 0xff000000u | value * 0x010101u;
+                if (pixels[x] != expected) fprintf(stderr, "Metal feedback mode %d (%d,%d) got %08x expected %08x\n", mode, x, y, pixels[x], expected);
+                assert(pixels[x] == expected);
+                if (x == 106 && y == 18) assert(seen == expected);
+            }
+            for (int x = row; x < pitch; x++) assert(base[y * pitch + x] == 0xa5);
+        }
+        assert(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL));
+    }
+    CFRelease(surface);
+    puts("Metal feedback: indexed LOAD draws, split encoders, second IOSurface wrapper and padding: PASS");
+}
+
 // The CPU ICD cannot import an IOSurface. A cold write-only target must
 // publish its pixels in the render submission, not a second host-sync batch.
 static void test_surface_writeback(id<MTLDevice> device, rn_vk *vk) {
@@ -7352,6 +7608,56 @@ static void test_surface_writeback(id<MTLDevice> device, rn_vk *vk) {
         for (size_t x = row; x < pitch; x++) assert(base[y * pitch + x] == 0xa5);
     }
     assert(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL));
+    // A former compositor input is now a normal render target. Two failed
+    // probes put it in DCN backoff: there is no lease and no GPU handoff.
+    // A second wrapper must see the clear, not the preceding red frame.
+    RedNaviMTLTexture *writer = (RedNaviMTLTexture *)texture;
+    id<MTLTexture> reader = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    assert(reader && reader != texture);
+    const MTLRegion pixel = MTLRegionMake2D(17, 23, 1, 1);
+    uint32_t seen = 0;
+    [reader getBytes:&seen bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    assert(seen == 0xffff0000u);
+    rn_vk_image_set_scanout_source(writer->img);
+    rn_note_scanout_probe_result(writer, kIOReturnNotFound);
+    rn_note_scanout_probe_result(writer, kIOReturnNotFound);
+    const unsigned backoff = writer->scanoutSkipRemaining;
+    assert(backoff > 0);
+    const uint32_t oldSeed = IOSurfaceGetSeed(surface);
+    // Clear just a search-field-sized area of the larger compositor surface.
+    // The old frame must survive outside the damaged region, including padding.
+    enum { areaW = 640, areaH = 56 };
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.renderTargetWidth = areaW;
+    pass.renderTargetHeight = areaH;
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    cb = [[device newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    assert(enc);
+    [enc endEncoding];
+    atomic_store(&rn_test_scanout_backoff, 1);
+    [cb commit];
+    [cb waitUntilCompleted];
+    atomic_store(&rn_test_scanout_backoff, 0);
+    assert(cb.status == MTLCommandBufferStatusCompleted && writer->scanoutSkipRemaining == backoff - 1);
+    assert(IOSurfaceGetSeed(surface) != oldSeed);
+    [reader getBytes:&seen bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    if (seen) fprintf(stderr, "scanout backoff: seed %u -> %u, expected transparent, saw %08x\n",
+                      oldSeed, IOSurfaceGetSeed(surface), seen);
+    assert(seen == 0);
+    assert(!IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL));
+    base = IOSurfaceGetBaseAddress(surface);
+    for (size_t y = 0; y < height; y++) {
+        const uint32_t *pixels = (const uint32_t *)(base + y * pitch);
+        for (size_t x = 0; x < width; x++)
+            assert(pixels[x] == ((x < areaW && y < areaH) ? 0 : 0xffff0000u));
+        for (size_t x = row; x < pitch; x++) assert(base[y * pitch + x] == 0xa5);
+    }
+    assert(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL));
+    puts("IOSurface former scanout source: partial clear, second wrapper and padding during DCN backoff: PASS");
     test_surface_seed_validation((RedNaviMTLTexture *)texture);
     test_surface_patch_reader((RedNaviMTLTexture *)texture);
     test_surface_retry((RedNaviMTLTexture *)texture);
@@ -7646,7 +7952,7 @@ static int shared_publish_failure_main(const char *dir, BOOL hardware) {
         // Simulate a completed shared export whose connection disappears
         // before publication. The previous generation must lose authority.
         rn_vk_image_set_shared_vram_gen(texture->img, 41);
-        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], nil, 0)) {
+        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], 0)) {
             fprintf(stderr, "shared-publish-failure: no CPU fallback\n");
             return 1;
         }
@@ -9169,12 +9475,15 @@ static void test_phase1_icb_tile_and_mtl4_regressions(void) {
         [enc setRenderPipelineState:(id)p];
         pass->clearDepth = YES;
         for (unsigned i = 0; i < 100; i++) rn_pass_retain(pass, [NSObject new]);
-        NSArray *owned = pass->retained;
+        NSMutableArray *owned = [NSMutableArray array];
+        for (unsigned i = 0; i < pass->retainedInlineCount; i++)
+            [owned addObject:(__bridge id)pass->retainedInline[i]];
+        if (pass->retained) [owned addObjectsFromArray:pass->retained];
         assert(pass->seenOverflow && owned.count == 101);
         [enc dispatchThreadsPerTile:MTLSizeMake(1, 1, 1)];
-        assert(!pass->seenOverflow && !pass->seenCount && !pass->lastRetained && !pass->retained);
+        assert(!pass->seenOverflow && !pass->seenCount && !pass->lastRetained && !pass->retained && !pass->retainedInlineCount);
         for (id obj in owned.reverseObjectEnumerator) rn_pass_retain(pass, obj);
-        assert(pass->retained.count == owned.count);
+        assert(pass->retainedInlineCount + pass->retained.count == owned.count);
     }
     // Tile stage 128-texture mask supports slots >= 64 without truncation/UB.
     {
@@ -9390,7 +9699,11 @@ int main(int argc, char **argv, char **envp) {
             printf("ICD: %s\n", rn_vk_device_name(vk));
             if (probe) return probe_perf_switches(vk);
             if (!strcmp(argv[1], "--buffer-blits")) { test_buffer_blit_runs(device); return 0; }
-            if (!strcmp(argv[1], "--surface-writeback")) { test_surface_writeback(device, vk); return 0; }
+            if (!strcmp(argv[1], "--surface-writeback")) {
+                test_surface_writeback(device, vk);
+                test_caret_surface(device);
+                return 0;
+            }
             if (!strcmp(argv[1], "--atlas-updates")) return rn_mtl_atlas_bench(device);
             if (!strcmp(argv[1], "--bench-buffer-init")) {
                 const unsigned sizes[] = {256, 64u << 10, 128u << 10, 1000u << 10, 1u << 20, 4u << 20, 8u << 20};
@@ -9609,6 +9922,7 @@ int main(int argc, char **argv, char **envp) {
         test_reservation();
         test_async_compute_frame_reservation();
         test_texture_idle_and_surface_reads();
+        test_staging_upload_publication();
         test_event_boundaries();
         test_surface_dma_storage();
         test_surface_dma_fallback();
@@ -9628,6 +9942,7 @@ int main(int argc, char **argv, char **envp) {
         test_vt_bridge_lazy_policy();
         test_iosurface_alive_probe();
         test_pso_cache_keys_and_lru();
+        test_render_constants();
         test_descriptor_array_reflection();
         test_slot_ranges();
         test_whole_level_copies();
@@ -9660,6 +9975,7 @@ int main(int argc, char **argv, char **envp) {
         exercise_pass_retention(65, 3, NO);
         test_parallel_fences();
         test_queued_drawable_presents();
+        test_failed_drawable_release();
         test_metal3_full_features();
         test_native_driver_metal_gap_closures();
         test_inline_retire_ordering_and_handlers();

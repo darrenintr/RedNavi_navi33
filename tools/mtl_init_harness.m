@@ -2047,8 +2047,118 @@ static int metal4RenderTest(id<MTLDevice> device, BOOL testDepthStencil, BOOL te
 }
 #endif
 
+// --graphics-constants: no window, layer or presentation. Require real per-stage
+// data, not a compiler-folded constant or a successful clear on a dead pipeline.
+static uint32_t tableByte(unsigned i, unsigned seed) {
+    uint32_t x = (i + seed) * 0x9e3779b9u;
+    return 16 + ((x ^ (x >> 17) ^ (x >> 9)) % 224);
+}
+
+static int graphicsConstants(id<MTLDevice> device) {
+    enum { W = 16, H = 16, N = 256 };
+    const char *expected = getenv("RN_PERF_EXPECT_DEVICE");
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue || !expected || ![device.name containsString:@(expected)]) {
+        fprintf(stderr, "unexpected device or unavailable queue: %s\n", device.name.UTF8String ?: "nil");
+        return 2;
+    }
+    NSMutableString *source = [@"#include <metal_stdlib>\nusing namespace metal;\n" mutableCopy];
+    for (unsigned s = 0; s < 2; ++s) {
+        // Read a packed table by byte. A type-consistent array lookup can stay
+        // in SPIR-V Private storage without ever exercising ConstantBlob.
+        [source appendFormat:@"constant uint t%u[64] = {", s];
+        for (unsigned i = 0; i < N; i += 4) {
+            uint32_t word = 0;
+            for (unsigned j = 0; j < 4; j++) word |= tableByte(i + j, s ? 73 : 19) << (8 * j);
+            [source appendFormat:@"%uu,", word];
+        }
+        [source appendString:@"};\n"];
+    }
+    [source appendString:
+        @"struct Out { float4 p [[position]]; float red; };\n"
+         "vertex Out testVS(uint i [[vertex_id]], constant uint &v [[buffer(0)]]) {\n"
+         "  float2 xy = float2(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0);\n"
+         "  constant uchar *bytes = reinterpret_cast<constant uchar *>(t0);\n"
+         "  return {float4(xy, 0, 1), float(bytes[v & 255u])}; }\n"
+         "fragment float4 testFS(Out a [[stage_in]], constant uint &f [[buffer(0)]]) {\n"
+         "  constant uchar *bytes = reinterpret_cast<constant uchar *>(t1);\n"
+         "  return float4(a.red, float(bytes[(f + uint(a.p.x)) & 255u]), float(f & 255u), 255.0) / 255.0; }\n"];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+    if (!lib) { fprintf(stderr, "MSL: %s\n", err.localizedDescription.UTF8String ?: "nil"); return 3; }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"testVS"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"testFS"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    if (!pd.vertexFunction || !pd.fragmentFunction) return 4;
+    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso || err) { fprintf(stderr, "PSO: %s\n", err.localizedDescription.UTF8String ?: "nil"); return 5; }
+    Ivar iv = class_getInstanceVariable(object_getClass(pso), "stageConstants");
+    if (!iv || ivar_getOffset(iv) < 0 || (size_t)ivar_getOffset(iv) + 2 * sizeof(void *) > class_getInstanceSize(object_getClass(pso))) return 6;
+    void *buffers[2] = {0};
+    memcpy(buffers, (const char *)(__bridge const void *)pso + ivar_getOffset(iv), sizeof(buffers));
+    printf("ConstantBlob VS=%s FS=%s distinct=%d\n", buffers[0] ? "yes" : "no", buffers[1] ? "yes" : "no", buffers[0] != buffers[1]);
+    if (!buffers[0] || !buffers[1] || buffers[0] == buffers[1]) return 7;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    const uint32_t inputs[][2] = {{3, 9}, {182, 9}, {182, 249}, {3, 9}};
+    for (unsigned round = 0; round < sizeof(inputs) / sizeof(inputs[0]); ++round) @autoreleasepool {
+        uint32_t v = inputs[round][0], f = inputs[round][1];
+        id<MTLTexture> target = [device newTextureWithDescriptor:td];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!target || !cb) return 8;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return 9;
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBytes:&v length:sizeof(v) atIndex:0];
+        [enc setFragmentBytes:&f length:sizeof(f) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+            fprintf(stderr, "submit status=%ld: %s\n", (long)cb.status, cb.error.localizedDescription.UTF8String ?: "nil");
+            return 10;
+        }
+        uint8_t pixels[H][W][4] = {0};
+        [target getBytes:pixels bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        unsigned bad = 0;
+        for (unsigned y = 0; y < H; y++) for (unsigned x = 0; x < W; x++) {
+            const uint8_t want[] = {tableByte(v, 19), tableByte((f + x) & 255, 73), f, 255};
+            const uint8_t *got = pixels[y][x];
+            if (memcmp(got, want, 4) && !bad++)
+                fprintf(stderr, "(%u,%u) got %u,%u,%u,%u want %u,%u,%u,%u\n", x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+        }
+        printf("round %u v=%u f=%u status=%ld exact=%u/%u\n", round, v, f, (long)cb.status, W * H - bad, W * H);
+        if (bad) return 11;
+    }
+    puts("Metal dual-stage ConstantBlob pixel readback PASS");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        const BOOL constants = argc == 3 && !strcmp(argv[2], "--graphics-constants");
+        if (constants) {
+            const char *expected = getenv("RN_PERF_EXPECT_DEVICE"), *dir = getenv("RN_VK_DIR");
+            NSString *path = [@(argv[1]) stringByResolvingSymlinksInPath];
+            NSString *vk = [path stringByAppendingPathComponent:@"Contents/Resources/vk"];
+            NSString *icd = dir ? [[@(dir) stringByAppendingPathComponent:@"libvulkan_radeon.dylib"] stringByResolvingSymlinksInPath] : nil;
+            if (!expected || !dir || ![path hasSuffix:@"/Offscreen/RedNaviMTLDriver.bundle"] ||
+                ![[NSBundle bundleWithPath:path].bundleIdentifier isEqualToString:@"org.rednavi.RedNaviMTLPreflight"] ||
+                !getenv("RN_AIR_TRANSLATOR_DIR") || ![@(getenv("RN_AIR_TRANSLATOR_DIR")) isEqualToString:vk] ||
+                (!strcmp(expected, "SwiftShader") ? ![icd.lastPathComponent isEqualToString:@"libvk_swiftshader.dylib"] :
+                 (strcmp(expected, "RX 7600 (RADV NAVI33)") || ![@(dir) isEqualToString:vk]))) {
+                fprintf(stderr, "graphics constants require a paired offscreen bundle and explicit SwiftShader or RX 7600 ICD\n");
+                return 2;
+            }
+        }
         const BOOL atlas = argc == 3 && !strcmp(argv[2], "--atlas-updates");
         const BOOL residency = argc == 3 && !strcmp(argv[2], "--residency-submit");
         const BOOL noCopy = argc == 3 && !strcmp(argv[2], "--no-copy-transfers");
@@ -2126,6 +2236,7 @@ int main(int argc, char **argv) {
         if (r) {
             printf("class %s, conforms to MTLDevice: %d\n", class_getName(object_getClass(r)), [r conformsToProtocol:@protocol(MTLDevice)]);
             printf("name: %s\n", [[r name] UTF8String]);
+            if (constants) return graphicsConstants(r);
             if (atlas) return rn_mtl_atlas_bench(r);
             if (noCopy) return rn_mtl_nocopy_bench(r);
             if (residency) return rn_mtl_residency_bench(r);

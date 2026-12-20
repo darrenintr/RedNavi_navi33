@@ -5834,7 +5834,7 @@ static void test_big_buf_cache_and_img_mem_pool(void) {
 
 static struct {
     unsigned beginRpCalls, clearColorCalls, clearDepthCalls, clearAttCalls, copyImgCalls, drawCalls;
-    VkRect2D lastRenderArea;
+    VkRect2D lastRenderArea, lastClearRpArea;
     VkFramebuffer lastBeginFb;
     VkViewport lastViewport;
     VkRect2D lastScissor;
@@ -5846,15 +5846,43 @@ static struct {
     VkImageView lastFbAttachments[4];
     unsigned undefDiscardTargets;
     VkImage trackedTargetImg;
+    int rendering;
+    unsigned copyBeforeDraw[4], clearsBeforeCopy, clearRpCalls, clearRpsBeforeCopy, pushCalls;
+    VkDescriptorImageInfo sampled, stored;
 } raMock;
 
+static void ra_descriptors(VkDevice dev, uint32_t count, const VkWriteDescriptorSet *writes,
+                           uint32_t nc, const VkCopyDescriptorSet *copies) {
+    (void)dev; (void)nc; (void)copies;
+    for (unsigned i = 0; i < count; i++) {
+        if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) raMock.sampled = writes[i].pImageInfo[0];
+        if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) raMock.stored = writes[i].pImageInfo[0];
+    }
+}
+static void ra_push(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl,
+                    uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes) {
+    (void)cb; (void)pl;
+    assert(raMock.rendering && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && set == 1);
+    raMock.pushCalls++;
+    ra_descriptors(VK_NULL_HANDLE, count, writes, 0, NULL);
+}
 static void ra_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
     (void)cb; (void)c;
+    assert(!raMock.rendering);
+    raMock.rendering = 1;
     raMock.beginRpCalls++;
+    if (bi->clearValueCount > 0) {
+        raMock.clearRpCalls++;
+        raMock.lastClearRpArea = bi->renderArea;
+    }
     raMock.lastRenderArea = bi->renderArea;
     raMock.lastBeginFb = bi->framebuffer;
 }
-static void ra_end_rp(VkCommandBuffer cb) { (void)cb; }
+static void ra_end_rp(VkCommandBuffer cb) {
+    (void)cb;
+    assert(raMock.rendering);
+    raMock.rendering = 0;
+}
 static void ra_set_vp(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *vp) {
     (void)cb; (void)f;
     if (c && vp) raMock.lastViewport = vp[0];
@@ -5878,7 +5906,11 @@ static void ra_clear_attachments(VkCommandBuffer cb, uint32_t ac, const VkClearA
     if (rc && rects) raMock.lastClearRect = rects[0];
 }
 static void ra_copy_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t c, const VkImageCopy *r) {
-    (void)cb; (void)sl; (void)dl;
+    (void)cb;
+    assert(!raMock.rendering && sl == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && dl == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (raMock.copyImgCalls < 4) raMock.copyBeforeDraw[raMock.copyImgCalls] = raMock.drawCalls;
+    raMock.clearsBeforeCopy = raMock.clearColorCalls;
+    raMock.clearRpsBeforeCopy = raMock.clearRpCalls;
     raMock.copyImgCalls++;
     raMock.lastCopySrc = s;
     raMock.lastCopyDst = d;
@@ -6020,6 +6052,7 @@ static void test_render_area_and_clear_sample_scratch(void) {
     vk.CreateImageView = slab_create_view;
     vk.DestroyImageView = heap_destroy_view;
     vk.CreateFramebuffer = ra_create_fb;
+    vk.UpdateDescriptorSets = ra_descriptors;
     vk.CmdBeginRenderPass = ra_begin_rp;
     vk.CmdEndRenderPass = ra_end_rp;
     vk.CmdSetViewport = ra_set_vp;
@@ -6054,7 +6087,9 @@ static void test_render_area_and_clear_sample_scratch(void) {
     assert(raMock.lastClearAspect == VK_IMAGE_ASPECT_DEPTH_BIT);
     assert(raMock.lastClearRect.rect.extent.width == 16 && raMock.lastClearRect.rect.extent.height == 20);
     assert(raMock.undefDiscardTargets == 0);
+    assert(rt.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     rn_vk_render_batch_abort(b);
+    assert(rt.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && rt.initialized);
 
     // 2. Render pass (nd > 0) with extra.render_area_w/h clamps renderArea, default viewport/scissor, and suppresses discOld.
     const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
@@ -6079,7 +6114,9 @@ static void test_render_area_and_clear_sample_scratch(void) {
     assert(raMock.undefDiscardTargets == 0);
     rn_vk_render_batch_abort(b);
 
-    // 3. Clear-and-sample same color target: redirects attachment to cached clrScratch and copies back [0..AW, 0..AH).
+    // 3. Clear-and-sample same color target: pre-clears the real target first,
+    // snapshots the cleared image into cached clrScratch, and draws into rt
+    // (never redirects away from the clear to expose stale pre-pass pixels).
     rn_vk_binding fbind = {.binding = 0, .kind = RN_VK_SAMPLED_IMAGE, .count = 1};
     rn_vk_render_desc sdesc = pdesc;
     sdesc.nfbind = 1;
@@ -6089,35 +6126,139 @@ static void test_render_area_and_clear_sample_scratch(void) {
     rn_vk_arg farg = {.image = &rt};
     rn_vk_draw drSample = {.pipe = rpSample, .fargs = &farg, .vertex_count = 3, .instance_count = 1};
     rt.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    raMock.beginRpCalls = 0;
+    raMock.clearRpCalls = 0;
+    raMock.clearRpsBeforeCopy = 0;
     raMock.copyImgCalls = 0;
+    raMock.clearColorCalls = 0;
+    raMock.clearsBeforeCopy = 0;
+    raMock.drawCalls = 0;
     raMock.undefDiscardTargets = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, &exPartial, &drSample, 1) == 0);
     assert(vk.clrScratch[0] != NULL);
     rn_vk_image *scratch0 = vk.clrScratch[0];
-    assert(raMock.lastFbAttachments[0] == scratch0->view && raMock.lastFbAttachments[0] != rt.view);
-    assert(raMock.copyImgCalls == 1 && raMock.lastCopySrc == scratch0->img && raMock.lastCopyDst == rt.img);
-    assert(raMock.lastCopyExtent.width == 24 && raMock.lastCopyExtent.height == 30 && raMock.lastCopyExtent.depth == 1);
+    assert(raMock.lastBeginFb == rt.singleFramebuffer && raMock.lastFbAttachments[0] != scratch0->view);
+    assert(raMock.sampled.imageView == scratch0->view && raMock.sampled.imageLayout == sampled_layout_for(scratch0));
+    assert(raMock.copyImgCalls == 1 && raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
+    assert(raMock.beginRpCalls == 2 && raMock.copyBeforeDraw[0] == 0 && raMock.clearRpsBeforeCopy == 1 &&
+           raMock.clearsBeforeCopy == 0 && raMock.lastClearRpArea.extent.width == 24 &&
+           raMock.lastClearRpArea.extent.height == 30);
+    assert(raMock.lastCopyExtent.width == 64 && raMock.lastCopyExtent.height == 64 && raMock.lastCopyExtent.depth == 1);
     assert(raMock.undefDiscardTargets == 0);
     rn_vk_render_batch_abort(b);
 
-    // Second pass with full area reuses the same clrScratch[0] and copies full 64x64 extent.
+    // Second pass with full area reuses the same clrScratch[0] snapshot image.
     const unsigned imgsAfterFirst = heapImgMock.created;
     raMock.copyImgCalls = 0;
+    raMock.drawCalls = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, &drSample, 1) == 0);
     assert(vk.clrScratch[0] == scratch0 && heapImgMock.created == imgsAfterFirst);
-    assert(raMock.copyImgCalls == 1 && raMock.lastCopyExtent.width == 64 && raMock.lastCopyExtent.height == 64);
+    assert(raMock.copyImgCalls == 1 && raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
+    assert(raMock.lastCopyExtent.width == 64 && raMock.lastCopyExtent.height == 64);
     rn_vk_render_batch_abort(b);
 
-    // Discarded cleared+sampled target skips post-pass CmdCopyImage.
+    // Discarded cleared+sampled target pre-clears and snapshots before draw 0 without reverse copy.
     rn_vk_target tgDiscard = tgPartial;
     tgDiscard.discard = 1;
     raMock.copyImgCalls = 0;
+    raMock.drawCalls = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgDiscard, 1, NULL, NULL, &drSample, 1) == 0);
-    assert(raMock.copyImgCalls == 0);
+    assert(raMock.copyImgCalls == 1 && raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
     rn_vk_render_batch_abort(b);
+
+    // LOAD keeps the framebuffer and redirects the sampled view. A reused
+    // descriptor must see a new full-size copy before each overlapping draw.
+    const rn_vk_target tgLoad = {.image = &rt};
+    rn_vk_draw repeated[] = {drSample, drSample, drSample};
+    const VkImageLayout savedLayout = rt.layout, scratchLayout = scratch0->layout;
+    const int savedInit = rt.initialized, scratchInit = scratch0->initialized;
+    assert(rpSample->pushDescStage < 0 && !rpSample->useDescBuf && raMock.sampled.imageView == scratch0->view);
+    raMock.drawCalls = raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgLoad, 1, NULL, &exPartial, repeated, 3) == 0);
+    assert(raMock.lastBeginFb == rt.singleFramebuffer && raMock.lastBeginFb != scratch0->singleFramebuffer);
+    assert(raMock.sampled.imageView == scratch0->view && raMock.sampled.imageLayout == sampled_layout_for(scratch0));
+    assert(raMock.copyImgCalls == 3 && raMock.drawCalls == 3 && raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
+    for (unsigned i = 0; i < 3; i++) assert(raMock.copyBeforeDraw[i] == i);
+    assert(raMock.lastRenderArea.extent.width == 24 && raMock.lastRenderArea.extent.height == 30);
+    assert(raMock.lastCopyExtent.width == 64 && raMock.lastCopyExtent.height == 64 && raMock.lastCopyExtent.depth == 1);
+    assert(scratch0->initialized && scratch0->layout == raMock.sampled.imageLayout && farg.image == &rt);
+    // Reuse the same snapshot scratch on a subsequent full-area CLEAR self-sample pass.
+    // clear_attachments may discard prior contents on the full-area clearPass (1 UNDEFINED),
+    // then snapshots the freshly cleared target before draw 0.
+    raMock.trackedTargetImg = rt.img;
+    raMock.undefDiscardTargets = 0;
+    raMock.clearRpCalls = 0;
+    raMock.clearRpsBeforeCopy = 0;
+    raMock.copyImgCalls = 0;
+    raMock.drawCalls = 0;
+    assert(rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, &drSample, 1) == 0);
+    assert(raMock.undefDiscardTargets == 1 && raMock.clearRpsBeforeCopy == 1 &&
+           raMock.lastClearRpArea.extent.width == 64 && raMock.lastClearRpArea.extent.height == 64);
+    assert(raMock.copyImgCalls == 1 && raMock.copyBeforeDraw[0] == 0 &&
+           raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
+    assert(raMock.sampled.imageView == scratch0->view && heapImgMock.created == imgsAfterFirst);
+    rn_vk_render_batch_abort(b);
+    assert(rt.layout == savedLayout && rt.initialized == savedInit);
+    assert(scratch0->layout == scratchLayout && scratch0->initialized == scratchInit);
+
+    // Alternate self, unrelated and aliased views. A later first use cannot
+    // copy before the preceding draw, even when the descriptors are cached.
+    rn_vk_image other = rt, alias = rt;
+    other.img = (VkImage)(uintptr_t)0xD005;
+    other.view = (VkImageView)(uintptr_t)0xE005;
+    alias.base = &rt;
+    alias.view = (VkImageView)(uintptr_t)0xE006;
+    rn_vk_arg readOther = {.image = &other}, readAlias = {.image = &alias};
+    rn_vk_draw mixed[] = {drSample, drSample, drSample, drSample};
+    mixed[0].fargs = mixed[2].fargs = &readOther;
+    mixed[1].fargs = &readAlias;
+    raMock.copyImgCalls = raMock.drawCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgLoad, 1, NULL, NULL, mixed, 1) == 0);
+    assert(!raMock.copyImgCalls && raMock.sampled.imageView == other.view);
+    raMock.drawCalls = 0;
+    assert(rn_vk_render_pass_ex(b, &tgLoad, 1, NULL, NULL, mixed, 4) == 0);
+    assert(raMock.copyImgCalls == 2 && raMock.copyBeforeDraw[0] == 1 && raMock.copyBeforeDraw[1] == 3);
+    rn_vk_render_batch_abort(b);
+
+    // Storage access still restarts rendering, but only sampled reads use the copy.
+    rn_vk_binding storeBind = {.kind = RN_VK_STORAGE_IMAGE, .count = 1};
+    rn_vk_render_desc storeDesc = sdesc;
+    storeDesc.fbinds = &storeBind;
+    rn_vk_render *rpStore = rn_vk_render_create(&vk, &storeDesc);
+    assert(rpStore);
+    rt.storage = 1;
+    rn_vk_draw storeThenSample[] = {drSample, drSample};
+    storeThenSample[0].pipe = rpStore;
+    raMock.copyImgCalls = raMock.drawCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgLoad, 1, NULL, NULL, storeThenSample, 2) == 0);
+    assert(raMock.copyImgCalls == 1 && raMock.copyBeforeDraw[0] == 1);
+    assert(raMock.stored.imageView == rt.view && raMock.sampled.imageView == scratch0->view);
+    rn_vk_render_batch_abort(b);
+    rt.storage = 0;
+    rn_vk_render_destroy(&vk, rpStore);
+
+    vk.pushDescriptor = 1;
+    vk.maxPushDescriptors = 32;
+    vk.CmdPushDescriptorSetKHR = ra_push;
+    rn_vk_render *rpPush = rn_vk_render_create(&vk, &sdesc);
+    assert(rpPush && rpPush->pushDescStage == 1);
+    rn_vk_draw pushed[] = {drSample, drSample};
+    pushed[0].pipe = pushed[1].pipe = rpPush;
+    raMock.copyImgCalls = raMock.drawCalls = 0;
+    raMock.sampled = (VkDescriptorImageInfo){0};
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && rn_vk_render_pass_ex(b, &tgLoad, 1, NULL, NULL, pushed, 2) == 0);
+    assert(raMock.pushCalls == 2 && raMock.copyImgCalls == 2 && raMock.sampled.imageView == scratch0->view);
+    assert(raMock.sampled.imageLayout == scratch0->layout && !raMock.rendering);
+    rn_vk_render_batch_abort(b);
+    rn_vk_render_destroy(&vk, rpPush);
+    vk.pushDescriptor = 0;
 
     // 4. Uninitialized target in partialArea pass gets full zero-clear once so stale slab VRAM cannot leak outside renderArea.
     rn_vk_image rtUninit = {.img = (VkImage)(uintptr_t)0xD003, .view = (VkImageView)(uintptr_t)0xE003,
@@ -6132,25 +6273,42 @@ static void test_render_area_and_clear_sample_scratch(void) {
     assert(raMock.clearColorCalls == 1 && rtUninit.initialized == 1);
     rn_vk_render_batch_abort(b);
 
-    // 5. Uninitialized cleared+sampled target must NOT redirect to clrScratch (would sample stale slab VRAM).
-    rtUninit.initialized = 0;
-    rtUninit.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // 5. An uninitialized image has no prior contents. Clear the actual target
+    // before sampling it, never redirect the attachment and read stale VRAM.
+    assert(!rtUninit.initialized && rtUninit.layout == VK_IMAGE_LAYOUT_UNDEFINED);
     rn_vk_arg fargUninit = {.image = &rtUninit};
     rn_vk_draw drSampleUninit = {.pipe = rpSample, .fargs = &fargUninit, .vertex_count = 3, .instance_count = 1};
-    raMock.copyImgCalls = 0;
+    raMock.copyImgCalls = raMock.drawCalls = raMock.clearColorCalls = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgUninit, 1, NULL, NULL, &drSampleUninit, 1) == 0);
-    assert(raMock.copyImgCalls == 0);
+    assert(raMock.lastBeginFb == rtUninit.singleFramebuffer && raMock.sampled.imageView == scratch0->view);
+    assert(raMock.copyImgCalls == 1 && raMock.copyBeforeDraw[0] == 0 && raMock.lastCopySrc == rtUninit.img &&
+           raMock.lastCopyDst == scratch0->img && raMock.clearsBeforeCopy == 1);
     rn_vk_render_batch_abort(b);
+    assert(!rtUninit.initialized && rtUninit.layout == VK_IMAGE_LAYOUT_UNDEFINED);
 
-    // 6. Multi-draw pass with barrier_before sampling the same target skips clrScratch so draw 1 observes draw 0's output.
+    // 6. A texture barrier makes the second sample observe the first draw.
+    // Each reads its own snapshot, with no end-of-pass copy in reverse.
     rn_vk_draw drBarrierPair[2] = {drSample, drSample};
     drBarrierPair[1].barrier_before = 1;
-    raMock.copyImgCalls = 0;
+    raMock.copyImgCalls = raMock.drawCalls = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, NULL, drBarrierPair, 2) == 0);
-    assert(raMock.copyImgCalls == 0);
+    assert(raMock.copyImgCalls == 2 && raMock.copyBeforeDraw[0] == 0 && raMock.copyBeforeDraw[1] == 1);
+    assert(raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img && raMock.lastBeginFb == rt.singleFramebuffer);
     rn_vk_render_batch_abort(b);
+    assert(rt.layout == savedLayout && rt.initialized == savedInit);
+
+    // A pre-clear followed by an ordinary background draw only needs one
+    // snapshot, after the background and before the overlapping sample.
+    rn_vk_draw afterClear[] = {drPlain, drSample};
+    raMock.copyImgCalls = raMock.drawCalls = 0;
+    b = rn_vk_render_batch_begin(&vk);
+    assert(b && !rn_vk_render_pass_ex(b, &tgPartial, 1, NULL, &exPartial, afterClear, 2));
+    assert(raMock.copyImgCalls == 1 && raMock.copyBeforeDraw[0] == 1 && raMock.drawCalls == 2);
+    assert(raMock.sampled.imageView == scratch0->view && raMock.lastCopySrc == rt.img && raMock.lastCopyDst == scratch0->img);
+    rn_vk_render_batch_abort(b);
+    assert(rt.layout == savedLayout && rt.initialized == savedInit);
 
     // 7. Uninitialized private target opened with MTLLoadActionLoad (even full area) gets zero-cleared once.
     rtUninit.initialized = 0;
@@ -6209,12 +6367,58 @@ static void test_render_area_and_clear_sample_scratch(void) {
     raMock.clearColorCalls = 0;
     b = rn_vk_render_batch_begin(&vk);
     assert(b && rn_vk_render_pass_ex(b, &tgPriv, 1, NULL, &exPartial, &drSamplePriv, 1) == 0);
-    assert(raMock.copyImgCalls == 0 && raMock.clearColorCalls == 1 && priv2->initialized == 1);
+    assert(raMock.clearColorCalls == 1 && priv2->initialized == 1);
+    assert(raMock.copyImgCalls == 1 && raMock.clearsBeforeCopy == 1 && raMock.lastCopySrc == priv2->img &&
+           raMock.lastCopyDst == scratch0->img && raMock.lastBeginFb == priv2->singleFramebuffer);
     rn_vk_render_batch_abort(b);
+    assert(!priv2->initialized && priv2->layout == VK_IMAGE_LAYOUT_UNDEFINED);
     image_destroy_now(&vk, priv2);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
         if (vk.imageCache[i]) { image_destroy_now(&vk, vk.imageCache[i]); vk.imageCache[i] = NULL; }
     }
+
+    // A failed deferred retirement must leave the cell in place. Its old
+    // image can still be referenced by a recorded draw or submitted batch.
+    rn_vk_image shape = rt;
+    for (unsigned i = 1; i < 8; i++) {
+        shape.w = 64 - i;
+        assert(scratch_for_color_target(&vk, &shape, NULL, 0) == vk.clrScratch[i] && vk.clrScratch[i]);
+    }
+    const unsigned destroyed = heapImgMock.destroyed;
+    const int retireInit = vk.retireInit;
+    vk.retireInit = 0;
+    shape.w = 32;
+    assert(!scratch_for_color_target(&vk, &shape, NULL, 0));
+    assert(vk.clrScratch[0] == scratch0 && vk.clrScratchNext == 0 && heapImgMock.destroyed == destroyed + 1);
+    vk.retireInit = retireInit;
+    assert(scratch_for_color_target(&vk, &rt, NULL, 0) == scratch0);
+
+    // A rejected submit must roll back both layouts before the next recording.
+    b = rn_vk_render_batch_begin_async(&vk);
+    assert(b && !rn_vk_render_pass(b, &tgLoad, 1, &drSample, 1));
+    gpu.reject = 1;
+    assert(rn_vk_render_batch_submit(b) != 0);
+    gpu.reject = 0;
+    assert(!vk.frameSlots && rt.layout == savedLayout && rt.initialized == savedInit);
+    assert(scratch0->layout == scratchLayout && scratch0->initialized == scratchInit);
+
+    // Two submissions share one snapshot on the same queue. Evict it during
+    // the second recording and complete only the first fence initially.
+    rn_vk_render_batch *first = rn_vk_render_batch_begin_async(&vk);
+    assert(first && !rn_vk_render_pass(first, &tgLoad, 1, &drSample, 1));
+    assert(raMock.sampled.imageView == scratch0->view && !rn_vk_render_batch_submit(first));
+    rn_vk_render_batch *second = rn_vk_render_batch_begin_async(&vk);
+    assert(second && !rn_vk_render_pass(second, &tgLoad, 1, &drSample, 1));
+    assert(raMock.sampled.imageView == scratch0->view);
+    rn_vk_image *replacement = scratch_for_color_target(&vk, &shape, NULL, 0);
+    assert(replacement && vk.clrScratch[0] == replacement && replacement != scratch0);
+    assert(!rn_vk_render_batch_submit(second));
+    signal_fence(fence_id(first->fence));
+    assert(!rn_vk_render_batch_retire(first));
+    assert(heapImgMock.destroyed == destroyed + 1 && vk.retiredHead && vk.retiredHead->image == scratch0);
+    signal_fence(fence_id(second->fence));
+    assert(!rn_vk_render_batch_retire(second));
+    assert(heapImgMock.destroyed == destroyed + 2 && !vk.retiredHead && !vk.frameSlots);
 
     if (rtUninit.singleFramebuffer) vk.DestroyFramebuffer(vk.dev, rtUninit.singleFramebuffer, NULL);
     for (unsigned i = 0; i < 8; i++) {
@@ -7027,6 +7231,8 @@ static struct {
     unsigned gplLinkCreateCalls;
     unsigned monoCreateCalls;
     unsigned getDescCalls;
+    VkDescriptorImageInfo sampled;
+    VkImageView attachment;
     unsigned bindDescBufCalls;
     unsigned setDescOffCalls;
     unsigned allocDescSetCalls;
@@ -7115,6 +7321,7 @@ static void m2_get_dsl_bind_off(VkDevice dev, VkDescriptorSetLayout dsl, uint32_
 static void m2_get_desc(VkDevice dev, const VkDescriptorGetInfoEXT *info, size_t sz, void *dst) {
     (void)dev;
     m2Mock.getDescCalls++;
+    if (info->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) m2Mock.sampled = *info->data.pSampledImage;
     memset(dst, (int)(0xA0 + (info->type & 0x1F)), sz);
     if (info->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && info->data.pStorageBuffer && sz >= 8)
         memcpy(dst, &info->data.pStorageBuffer->address, 8);
@@ -7142,6 +7349,9 @@ static void m2_update_desc_sets(VkDevice dev, uint32_t wc, const VkWriteDescript
 }
 static void m2_cmd_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     (void)cb;
+    assert(!raMock.rendering);
+    raMock.rendering = 1;
+    if (ri->colorAttachmentCount) m2Mock.attachment = ri->pColorAttachments[0].imageView;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ri->pNext; s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR) {
             m2Mock.lastVrsAtt = *(const VkRenderingFragmentShadingRateAttachmentInfoKHR *)s;
@@ -7170,7 +7380,6 @@ static VkResult m2_map_mem(VkDevice dev, VkDeviceMemory mem, VkDeviceSize off, V
 static void m2_free_mem_noop(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
     (void)dev; (void)mem; (void)a;
 }
-static void m2_noop_end_rendering(VkCommandBuffer cb) { (void)cb; }
 static void m2_noop_bind_pipe(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { (void)cb; (void)bp; (void)p; }
 static void m2_noop_viewport(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkViewport *v) { (void)cb; (void)f; (void)c; (void)v; }
 static void m2_noop_scissor(VkCommandBuffer cb, uint32_t f, uint32_t c, const VkRect2D *s) { (void)cb; (void)f; (void)c; (void)s; }
@@ -7271,7 +7480,8 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     svk.AllocateDescriptorSets = m2_alloc_desc_sets;
     svk.UpdateDescriptorSets = m2_update_desc_sets;
     svk.CmdBeginRendering = m2_cmd_begin_rendering;
-    svk.CmdEndRendering = m2_noop_end_rendering;
+    svk.CmdEndRendering = ra_end_rp;
+    svk.CmdCopyImage = ra_copy_image;
     svk.CmdSetFragmentShadingRateKHR = m2_cmd_set_fsr;
     svk.CmdBindPipeline = m2_noop_bind_pipe;
     svk.CmdSetViewport = m2_noop_viewport;
@@ -7339,6 +7549,23 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     assert(m2Mock.allocDescSetCalls == 0 && m2Mock.updateDescSetCalls == 0);
     assert(m2Mock.bindDescBufCalls == 1 && m2Mock.setDescOffCalls == 1 && m2Mock.lastSetCount == 2);
     assert(smp.descReady == 1);
+    assert(m2Mock.sampled.imageView == tex->view && !svk.clrScratch[0]);
+
+    // The dynamic-rendering/descriptor-buffer path keeps the real attachment
+    // through the restart and encodes the private view with its sampled layout.
+    fargs[0].image = rt;
+    tgt.clear = 0;
+    raMock.copyImgCalls = 0;
+    b = rn_vk_render_batch_begin(&svk);
+    assert(b && rn_vk_render_pass_ex(b, &tgt, 1, NULL, NULL, draws, 2) == 0);
+    rn_vk_image *snapshot = svk.clrScratch[0];
+    assert(snapshot && m2Mock.attachment == rt->view && m2Mock.sampled.imageView == snapshot->view);
+    assert(m2Mock.sampled.imageView != rt->view && m2Mock.sampled.imageLayout == sampled_layout_for(snapshot));
+    assert(!raMock.rendering && raMock.copyImgCalls == 2 && raMock.lastCopySrc == rt->img && raMock.lastCopyDst == snapshot->img);
+    assert(!m2Mock.allocDescSetCalls && !m2Mock.updateDescSetCalls && fargs[0].image == rt);
+    assert(rn_vk_render_batch_finish(b) == 0);
+    fargs[0].image = tex;
+    tgt.clear = 1;
 
     // 4. Per-tile VRS attachment: rn_vk_vrs_image_create + VkRenderingFragmentShadingRateAttachmentInfoKHR + {KEEP, REPLACE}.
     uint8_t vrsRates[4] = {0x00, 0x05, 0x05, 0x0A};
@@ -7363,6 +7590,8 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     rn_vk_render_destroy(&svk, p2);
     rn_vk_render_destroy(&svk, pVrs);
     rn_vk_image_destroy(&svk, vrsImg);
+    image_destroy_now(&svk, snapshot);
+    svk.clrScratch[0] = NULL;
     rn_vk_image_destroy(&svk, tex);
     rn_vk_image_destroy(&svk, rt);
     image_cache_purge(&svk);

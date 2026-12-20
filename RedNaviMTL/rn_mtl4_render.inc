@@ -106,11 +106,14 @@ static MTLRenderPassDescriptor * _Nullable rn_mtl4_render_pass(id<MTLDevice> dev
 }
 @end
 
-static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> _Nullable state) {
-    return object_getClass(state) == [RNMetal4RenderPipeline class];
+static BOOL rn_mtl4_is_render_pipeline(id<MTLRenderPipelineState> __unsafe_unretained _Nullable state) {
+    static Class g_cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g_cls = [RNMetal4RenderPipeline class]; });
+    return object_getClass(state) == g_cls;
 }
 
-static BOOL rn_mtl4_pipeline_inherits_color_mapping(id<MTLRenderPipelineState> state) {
+static BOOL rn_mtl4_pipeline_inherits_color_mapping(id<MTLRenderPipelineState> __unsafe_unretained state) {
     return rn_mtl4_is_render_pipeline(state) && ((RNMetal4RenderPipeline *)state).inheritsColorAttachmentMapping;
 }
 

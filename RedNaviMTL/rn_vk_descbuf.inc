@@ -244,7 +244,8 @@ static uint8_t *rn_vk_descbuf_alloc(rn_vk *vk, VkDeviceSize *slotCursor, rn_vk_d
 
 static int rn_vk_descbuf_write_stage(rn_vk *vk, const char *stage, const rn_vk_render *p, int s,
                                      const rn_vk_arg *args, uint8_t *slicePtr,
-                                     rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
+                                     rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout,
+                                     rn_color_feedback *feedback) {
     const unsigned n = p->n[s];
     if (!n || !slicePtr) return 0;
     memset(slicePtr, 0, (size_t)p->dslSize[s]);
@@ -309,7 +310,8 @@ static int rn_vk_descbuf_write_stage(rn_vk *vk, const char *stage, const rn_vk_r
                     return 6;
                 }
                 const int isStore = kind != RN_VK_SAMPLED_IMAGE;
-                rn_vk_image *bound = isStore ? store_target(vk, stage, a->image) : a->image;
+                rn_vk_image *bound = isStore ? store_target(vk, stage, a->image) : sampled_binding(vk, a->image, feedback);
+                if (!bound && !isStore) return 2;
                 if (!bound) {
                     vk_err(vk, "the %s image at the binding %u cannot be a storage image: Vulkan format %u, %u samples, swizzle %d",
                         stage, bind, (unsigned)a->image->fmt, (unsigned)a->image->samples, a->image->hasSwizzle);

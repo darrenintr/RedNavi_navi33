@@ -264,7 +264,15 @@ MTL_OBJCFLAGS := -fobjc-arc -fobjc-arc-exceptions
 MTL_TEST_FLAGS :=
 ifeq ($(RN_MTL_OFFSCREEN_TEST),1)
 MTLBUNDLE := $(OUT)/Offscreen/RedNaviMTLDriver.bundle
-MTL_TEST_FLAGS := -DRN_MTL_OFFSCREEN_TEST
+MTL_TEST_FLAGS := -DRN_MTL_OFFSCREEN_TEST -DRN_VK_CARET_TRACE
+endif
+# Explicit bench artifact only. No preflight admission exception or release-path writes.
+ifeq ($(RN_MTL_CARET_BENCH),1)
+ifeq ($(RN_MTL_OFFSCREEN_TEST),1)
+$(error Select either the desktop caret bench or the offscreen bundle, not both)
+endif
+MTLBUNDLE := $(OUT)/CaretBench/RedNaviMTLDriver.bundle
+MTL_TEST_FLAGS := -DRN_VK_CARET_TRACE -DRN_MTL_CARET_BENCH
 endif
 # The RADV ICD the plug-in opens is built with Mesa (mesa-bridge/README.md), not here. A copy of it goes into the bundle, because the window server may only map
 # executable code under /Library/GPUBundles (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb): the shared folder /Library/Application Support is readable
@@ -571,9 +579,10 @@ $(OUT)/rn_mtl_selftest: tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/vulkan-headers-install/include -IRedNaviMTL -Imesa-bridge/test tools/rn_mtl_selftest.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -framework CoreFoundation -o $@
 
-$(OUT)/rn_mtl_attachments_test: tools/rn_mtl_attachments_test.c tests/host/metal_swiftshader_guard.h tools/rn_mtl_layer_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_draw_spv.h
+$(OUT)/rn_mtl_attachments_test_caret: CPPFLAGS += -DRN_VK_CARET_TRACE
+$(OUT)/rn_mtl_attachments_test $(OUT)/rn_mtl_attachments_test_caret: tools/rn_mtl_attachments_test.c tests/host/metal_swiftshader_guard.h tools/rn_mtl_layer_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_draw_spv.h
 	@mkdir -p $(OUT)
-	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
+	clang $(CPPFLAGS) -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -Ibuild/toolchain/vulkan-headers/include -IRedNaviMTL -Imesa-bridge/test -Itests/host tools/rn_mtl_attachments_test.c RedNaviMTL/rn_vk.c -o $@
 
 $(OUT)/rn_mtl_heap_test: tools/rn_mtl_heap_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS)
 	@mkdir -p $(OUT)
@@ -937,18 +946,26 @@ test-metal-descriptor-array: build/metal_descriptor_array_test
 .PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool
 
 
-build/metal_pipeline_test: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
+build/metal_pipeline_test build/metal_pipeline_test_caret: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
+build/metal_pipeline_test_caret: CPPFLAGS += -DRN_VK_CARET_TRACE
+
+build/caret_bench_test: tests/host/caret_bench_test.c RedNaviMTL/rn_vk_caret_bench.inc
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $< -pthread -o $@
+
 .PHONY: test-metal-pipeline
-test-metal-pipeline: build/metal_pipeline_test
+test-metal-pipeline: build/metal_pipeline_test build/metal_pipeline_test_caret build/caret_bench_test
 	python3 tests/host/metal_pipeline_trace_test.py $<
+	python3 tests/host/caret_trace_test.py $< build/metal_pipeline_test_caret
+	./build/caret_bench_test
 	python3 -m unittest discover -s tests/host -p 'test_rn_metal_perf_ab.py'
 
 # This harness catches validation exceptions and checks ownership after unwinding.
 build/metal_command_lifecycle_bench: MTL_OBJCFLAGS += -O3
-build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< tools/rn_mtl_atlas_bench.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@

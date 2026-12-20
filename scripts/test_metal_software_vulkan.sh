@@ -20,7 +20,7 @@ ln -s "$icd" "$tmp/vk/libvulkan_radeon.dylib" || exit 1
 echo "scratch directory: $tmp"
 
 make build/metal_command_lifecycle_test || exit 1
-make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" "$tmp/out/rn_mtl_color_test" "$tmp/out/rn_mtl_heap_test" || exit 1
+make OUT="$tmp/out" "$tmp/out/rn_mtl_attachments_test" "$tmp/out/rn_mtl_attachments_test_caret" "$tmp/out/rn_mtl_color_test" "$tmp/out/rn_mtl_heap_test" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_inline_args.ll -o "$tmp/inline.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_args.ll -o "$tmp/fetch.bc" || exit 1
 xcrun clang -Wno-override-module -x ir -emit-llvm -c tests/host/metal_fetch_vertex.ll -o "$tmp/fetch_vertex.bc" || exit 1
@@ -46,6 +46,80 @@ echo "== surface-writeback"
 for async in 0 1; do
   RN_MTL_ASYNC_FRAMES=$async ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async): FAILED ($?)"; status=1; }
   RN_MTL_ASYNC_FRAMES=$async RN_VK_SERIAL_SURFACE_COPY=1 ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async, serial): FAILED ($?)"; status=1; }
+done
+echo "== caret-field"
+glslang=${GLSLANG_VALIDATOR:-build/toolchain/glslang/bin/glslangValidator}
+if [ -x "$glslang" ] && {
+  "$glslang" -V --target-env vulkan1.1 -o "$tmp/field.vert.spv" tools/rn_mtl_caret.vert &&
+  "$glslang" -V --target-env vulkan1.1 -o "$tmp/copy.spv" tools/rn_mtl_caret.frag &&
+  "$glslang" -V --target-env vulkan1.1 -DFIELD_BINDING=1 -o "$tmp/field1.spv" tools/rn_mtl_caret.frag &&
+  "$glslang" -V --target-env vulkan1.1 -DFIELD_BINDING=2 -o "$tmp/field2.spv" tools/rn_mtl_caret.frag
+} >"$tmp/glslang-field.log" 2>&1; then
+  for legacy in 0 1; do
+    RN_CARET_TRACE_FILE="$tmp/field-$legacy.trace" RN_VK_DRAWSYNC=0 RN_VK_BLENDSYNC=0 RN_VK_NO_DYNAMIC_RENDERING=$legacy \
+      "$tmp/out/rn_mtl_attachments_test_caret" --caret-field "$tmp/vk" "$tmp/field.vert.spv" "$tmp/copy.spv" "$tmp/field1.spv" "$tmp/field2.spv" || {
+        echo "caret-field (legacy=$legacy): FAILED ($?)"; status=1; continue;
+      }
+    python3 - "$tmp/field-$legacy.trace" "$((1 - legacy))" <<'PY' || status=1
+import sys
+from pathlib import Path
+
+copies, draws, counts, groups = [], [], [], {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    key, event, *fields = line.split()
+    info = dict(item.split('=', 1) for item in fields)
+    if event == 'snapshot':
+        copies.append((key, info['d']))
+    elif event == 'draw' and info['feedback'] == '1':
+        draws.append((key, info['d']))
+        groups[key] = groups.get(key, 0) + 1
+        if info['dynamic'] != sys.argv[2] or copies != draws:
+            sys.exit(f'caret-field: wrong rendering mode or missing snapshot before {line}')
+    elif event == 'command' and key in groups:
+        if info['op'] != 'vkCmdDrawIndexed':
+            sys.exit(f'caret-field: expected indexed draw: {line}')
+        counts.append(int(info['count']))
+if list(groups.values()) != [1, 3, 1, 1, 2] * 3 or counts != [6, 6, 6, 24] * 6 or copies != draws:
+    sys.exit(f'caret-field: unexpected draw groups {groups} or counts {counts}')
+print(f'Caret field dynamic={sys.argv[2]} verified {len(copies)} indexed snapshots')
+PY
+  done
+else
+  echo "caret-field: FAILED (no glslangValidator output; see $tmp/glslang-field.log)"; status=1
+fi
+echo "== caret-damage"
+# SwiftShader normally forces legacy passes for draw ordering. Check the
+# recorded path, since allowing dynamic rendering alone does not select it.
+for legacy in 0 1; do
+  trace="$tmp/caret-$legacy.trace"
+  RN_CARET_TRACE_FILE="$trace" RN_VK_DRAWSYNC=0 RN_VK_BLENDSYNC=0 RN_VK_NO_DYNAMIC_RENDERING=$legacy \
+    "$tmp/out/rn_mtl_attachments_test_caret" --caret-damage "$tmp/vk" || { echo "caret-damage (legacy=$legacy): FAILED ($?)"; status=1; continue; }
+  python3 - "$trace" "$((1 - legacy))" <<'PY' || status=1
+import sys
+from pathlib import Path
+
+snapshots, draws, loads = [], [], {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    key, event, *fields = line.split()
+    info = dict(item.split('=', 1) for item in fields)
+    if event == 'target':
+        loads[key] = info['load']
+    elif event == 'snapshot':
+        snapshots.append((key, info['d']))
+    elif event == 'draw' and info['feedback'] == '1':
+        draws.append((key, info['d']))
+        if info['dynamic'] != sys.argv[2] or snapshots != draws:
+            sys.exit(f'caret-damage: expected dynamic={sys.argv[2]} and a fresh snapshot before {line}')
+retained = [d for key, d in draws if loads[key] == 'load']
+cleared = [d for key, d in draws if loads[key] == 'clear']
+if len(retained) != 10 or cleared != ['1'] or draws != snapshots:
+    sys.exit(f'caret-damage: incorrect feedback sequence {draws} and {snapshots}')
+print(f'Caret feedback dynamic={sys.argv[2]} rechecked {len(retained)} LOAD snapshots and the post-clear sample')
+PY
+done
+for async in 0 1; do
+  RN_MTL_ASYNC_FRAMES=$async RN_VK_DRAWSYNC=0 RN_VK_BLENDSYNC=0 RN_VK_NO_DYNAMIC_RENDERING=0 \
+    ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async, dynamic): FAILED ($?)"; status=1; }
 done
 echo "== visibility"
 "$tmp/out/rn_mtl_attachments_test" --visibility "$tmp/vk" || { echo "visibility: FAILED ($?)"; status=1; }
@@ -90,7 +164,6 @@ echo "== shared-publish-failure"
 echo "== inline-execute"
 RN_AIR_TRANSLATOR_DIR="$translator" ./build/metal_command_lifecycle_test --inline-execute "$tmp/inline.bc" "$tmp/vk" || { echo "inline-execute: FAILED ($?)"; status=1; }
 echo "== fetch"
-glslang=build/toolchain/glslang/bin/glslangValidator
 if [ -x "$glslang" ] && "$glslang" -V --target-env vulkan1.1 -o "$tmp/fetch.spv" tools/rn_mtl_fetch.frag >"$tmp/glslang.log" 2>&1; then
   RN_MTL_FRAMEBUFFER_FETCH=1 "$tmp/out/rn_mtl_attachments_test" --fetch "$tmp/vk" "$tmp/fetch.spv" || { echo "fetch: FAILED ($?)"; status=1; }
 else

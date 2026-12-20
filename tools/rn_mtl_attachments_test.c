@@ -1,6 +1,7 @@
 #include "rn_vk.h"
 #include "vk_draw_spv.h"
 #include "rn_mtl_layer_spv.h"
+#include "rn_mtl_color_spv.h"
 #include "metal_swiftshader_guard.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +60,151 @@ static int test_ordered_blend(rn_vk *vk) {
     rn_vk_render_destroy(vk, opaque);
     rn_vk_image_destroy(vk, image);
     if (ok) puts("Opaque and blended draws matched with clear, batched load and separate load");
+    return ok;
+}
+
+// Model one antialiased edge on a retained target, not a trace of WindowServer.
+// The red triangle covers the entire test strip after the Metal viewport flip.
+// In the deliberately mismatched control, x >= 88 must accumulate subtraction:
+// a driver that clears every LOAD to hide overdraw would break this case.
+static int test_caret_damage(rn_vk *vk) {
+    enum { width = 640, height = 56, frames = 6, background = 179, edge = 13 };
+    enum { CLEAR, MATCHED, NARROW_RESTORE, LOAD_ONLY };
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, width, height);
+    rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3,
+        .blend = {{.enabled = 1, .src_rgb = 10, .src_a = 1, .write_mask = 1}}}; // constant color, red only
+    rn_vk_render *restore = rn_vk_render_create(vk, &desc);
+    desc.blend[0].op_rgb = 2; // reverse subtract
+    desc.blend[0].dst_rgb = 1;
+    rn_vk_render *subtract = rn_vk_render_create(vk, &desc);
+    rn_vk_draw draws[] = {
+        {.pipe = restore, .vertex_count = 3, .instance_count = 1, .has_scissor = 1, .scissor = {59, 22, 164, 20},
+         .has_blend_color = 1, .blend_color = {background / 255.f}},
+        {.pipe = subtract, .vertex_count = 3, .instance_count = 1, .has_scissor = 1, .scissor = {59, 22, 164, 20},
+         .has_blend_color = 1, .blend_color = {edge / 255.f}},
+    };
+    int ok = image && restore && subtract;
+    for (int mode = CLEAR; ok && mode <= LOAD_ONLY; mode++) {
+        const int first = mode == MATCHED || mode == NARROW_RESTORE ? 0 : 1;
+        draws[0].scissor[2] = mode == NARROW_RESTORE ? 29 : 164;
+        for (int frame = 0; ok && frame < frames; frame++) {
+            const rn_vk_target target = {.image = image, .clear = !frame || mode == CLEAR,
+                .color = {background / 255.f, background / 255.f, background / 255.f, 1}};
+            rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+            if (!batch) { ok = 0; break; }
+            if (rn_vk_render_pass(batch, &target, 1, draws + first, 2 - first)) {
+                rn_vk_render_batch_abort(batch);
+                ok = 0;
+                break;
+            }
+            if (rn_vk_render_batch_finish(batch)) { ok = 0; break; }
+            const uint8_t *pixels = rn_vk_image_staging(image);
+            if (!pixels) { ok = 0; break; }
+            for (int y = 0; ok && y < height; y++) for (int x = 0; x < width; x++) {
+                const int inside = x >= 59 && x < 223 && y >= 22 && y < 42;
+                const int accumulates = mode == LOAD_ONLY || (mode == NARROW_RESTORE && x >= 88);
+                const int red = background - (inside ? edge * (accumulates ? frame + 1 : 1) : 0);
+                const uint8_t *p = pixels + 4 * (y * width + x);
+                if (p[0] != background || p[1] != background || p[2] != red || p[3] != 255) {
+                    fprintf(stderr, "caret damage: mode %d frame %d (%d,%d) BGRA %u/%u/%u/%u, expected 179/179/%d/255\n",
+                            mode, frame, x, y, p[0], p[1], p[2], p[3], red);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (subtract) rn_vk_render_destroy(vk, subtract);
+    if (restore) rn_vk_render_destroy(vk, restore);
+    if (image) rn_vk_image_destroy(vk, image);
+    if (ok) puts("Caret damage: clear, matched restore, narrow restore and retained subtraction passed");
+    return ok;
+}
+
+// The desktop trace has consecutive draws sampling their own LOAD attachment.
+// Reuse the color fixture's chroma fetch at floor(gl_FragCoord / 2) to make
+// overlapping reads observable. A snapshot must be fresh for EACH draw, even
+// with identical descriptors. This is a synthetic shader, not Apple's shader.
+static int test_caret_feedback(rn_vk *vk) {
+    enum { width = 720, height = 136, background = 179, edge = 13 };
+    const rn_vk_binding binds[] = {{.binding = 0, .kind = RN_VK_SAMPLED_IMAGE},
+        {.binding = 1, .kind = RN_VK_SAMPLED_IMAGE}, {.binding = 2, .kind = RN_VK_BUFFER}};
+    const rn_vk_render_desc desc = {.vs = (const uint32_t *)draw_vert_spv, .vs_bytes = sizeof(draw_vert_spv),
+        .fs = (const uint32_t *)rn_mtl_color_frag_spv, .fs_bytes = sizeof(rn_mtl_color_frag_spv),
+        .fbinds = binds, .nfbind = 3, .ntargets = 1, .target_formats = {RN_VK_BGRA8},
+        .topology = 3, .blend = {{.write_mask = 15}}};
+    const float params[12] = {0, edge, 0, 1.f / 255.f, 1, 1, 0, 1};
+    rn_vk_image *image = rn_vk_image_create(vk, RN_VK_BGRA8, width, height);
+    rn_vk_render *pipe = rn_vk_render_create(vk, &desc);
+    rn_vk_buffer *constants = rn_vk_buffer_create_initialized(vk, sizeof(params), params);
+    const rn_vk_arg args[] = {{.image = image}, {.image = image}, {.buffer = constants}};
+    enum { outside = 97 };
+    const rn_vk_target clear = {.image = image, .clear = 1,
+        .color = {background / 255.f, background / 255.f, background / 255.f, 1}};
+    const rn_vk_target previous = {.image = image, .clear = 1,
+        .color = {outside / 255.f, outside / 255.f, outside / 255.f, 1}};
+    const rn_vk_draw draw = {.pipe = pipe, .fargs = args, .vertex_count = 3, .instance_count = 1,
+        .has_viewport = 1, .viewport = {0, -3 * height, 4 * width, 4 * height, 0, 1},
+        .has_scissor = 1, .scissor = {53, 9, 170, 41}};
+    // QuartzCore also clears an intermediate, draws its background, then
+    // samples the result. Clear to cyan and supply red in the first draw so
+    // copying immediately after the clear cannot produce the expected grey.
+    const rn_vk_render_desc fillDesc = {.vs = desc.vs, .vs_bytes = desc.vs_bytes,
+        .fs = (const uint32_t *)draw_frag_spv, .fs_bytes = sizeof(draw_frag_spv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3,
+        .blend = {{.enabled = 1, .src_rgb = 10, .src_a = 1, .write_mask = 1}}};
+    rn_vk_render *fill = rn_vk_render_create(vk, &fillDesc);
+    rn_vk_draw draws[] = {draw, draw, draw, draw};
+    draws[0].pipe = fill;
+    draws[0].fargs = NULL;
+    draws[0].has_scissor = 0;
+    draws[0].has_blend_color = 1;
+    draws[0].blend_color[0] = background / 255.f;
+    int ok = image && pipe && constants && fill;
+    enum { SINGLE, CONSECUTIVE, SPLIT, PARTIAL, AFTER_CLEAR };
+    for (unsigned mode = SINGLE; ok && mode <= AFTER_CLEAR; mode++) {
+        const int partial = mode == PARTIAL || mode == AFTER_CLEAR;
+        const int afterClear = mode == AFTER_CLEAR;
+        const rn_vk_target target = {.image = image, .area_w = partial ? 640 : 0, .area_h = partial ? 56 : 0,
+            .clear = afterClear, .color = {0, background / 255.f, background / 255.f, 1}};
+        const unsigned count = mode == SINGLE || afterClear ? 1 : 3;
+        const unsigned first = mode == SPLIT ? 1 : count;
+        rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+        if (!batch) { ok = 0; break; }
+        if (rn_vk_render_pass(batch, afterClear ? &previous : &clear, 1, NULL, 0) ||
+            rn_vk_render_pass(batch, &target, 1, afterClear ? draws : draws + 1, first + afterClear) ||
+            (first < count && rn_vk_render_pass(batch, &target, 1, draws + 1 + first, count - first))) {
+            rn_vk_render_batch_abort(batch);
+            ok = 0;
+            break;
+        }
+        if (rn_vk_render_batch_finish(batch)) { ok = 0; break; }
+        const uint8_t *pixels = rn_vk_image_staging(image);
+        if (!pixels) { ok = 0; break; }
+        for (int y = 0; ok && y < height; y++) for (int x = 0; x < width; x++) {
+            int value = afterClear && (x >= 640 || y >= 56) ? outside : background;
+            int sx = x, sy = y;
+            for (unsigned d = 0; d < count && sx >= 53 && sx < 223 && sy >= 9 && sy < 50; d++) {
+                value -= edge;
+                sx /= 2;
+                sy /= 2;
+            }
+            const uint8_t *p = pixels + 4 * (y * width + x);
+            if (p[0] != value || p[1] != value || p[2] != value || p[3] != 255) {
+                fprintf(stderr, "caret feedback mode %u (%d,%d) BGRA %u/%u/%u/%u expected %d/%d/%d/255\n",
+                        mode, x, y, p[0], p[1], p[2], p[3], value, value, value);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (fill) rn_vk_render_destroy(vk, fill);
+    if (constants) rn_vk_buffer_destroy(vk, constants);
+    if (pipe) rn_vk_render_destroy(vk, pipe);
+    if (image) rn_vk_image_destroy(vk, image);
+    if (ok) puts("Caret feedback: overlapping reads, consecutive draws, split passes, partial area and pre-clear passed");
     return ok;
 }
 
@@ -254,20 +400,127 @@ static int fetch_compare(const char *what, rn_vk_image *image, uint32_t outside,
     return !bad;
 }
 
-static int test_fetch(rn_vk *vk, const char *spvPath) {
-    const char *gate = getenv("RN_MTL_FRAMEBUFFER_FETCH");
-    if (!gate || !strcmp(gate, "0")) { fprintf(stderr, "unsupported: RN_MTL_FRAMEBUFFER_FETCH is not set\n"); return 0; }
-    FILE *f = fopen(spvPath, "rb");
+static uint32_t *read_spv(const char *path, size_t *length) {
+    FILE *f = fopen(path, "rb");
     uint32_t *spv = NULL;
     long bytes = 0;
     if (f) { fseek(f, 0, SEEK_END); bytes = ftell(f); fseek(f, 0, SEEK_SET); }
     if (!f || bytes <= 0 || bytes % 4 || !(spv = malloc((size_t)bytes)) || fread(spv, 1, (size_t)bytes, f) != (size_t)bytes) {
-        fprintf(stderr, "cannot read %s\n", spvPath);
+        fprintf(stderr, "cannot read %s\n", path);
         if (f) fclose(f);
         free(spv);
-        return 0;
+        return NULL;
     }
     fclose(f);
+    *length = (size_t)bytes;
+    return spv;
+}
+
+// Reproduce the two observed groupings of four indexed LOAD draws. Vary only
+// the source texel: sampling in place can hide a missing feedback snapshot.
+// Use synthetic vertices, masks and a regular image; test_caret_surface covers
+// the separate Metal/IOSurface handoff. Never run this workload on the card.
+static int test_caret_field(rn_vk *vk, char **paths) {
+    enum { width = 720, height = 136, background = 179 };
+    const uint16_t indices[] = {0,1,2, 1,3,2, 4,5,6, 5,7,6, 8,9,10, 9,11,10, 12,13,14, 13,15,14, 16,17,18, 17,19,18};
+    const int32_t offsets[] = {0, 1, 16};
+    rn_vk_render *pipes[3] = {0}; // copy, sample at binding 1, sample at binding 2
+    size_t vsBytes;
+    uint32_t *vs = read_spv(paths[0], &vsBytes);
+    if (!vs) return 0;
+    rn_vk_buffer *ib = rn_vk_buffer_create_initialized(vk, sizeof(indices), indices);
+    rn_vk_image *field = rn_vk_image_create(vk, RN_VK_BGRA8, width, height);
+    rn_vk_image *aux[] = {rn_vk_image_create(vk, RN_VK_RGBA16F, 768, 192), rn_vk_image_create(vk, RN_VK_BGRA8, 29, 28),
+                          rn_vk_image_create(vk, RN_VK_BGRA8, 1920, 64), rn_vk_image_create(vk, RN_VK_BGRA8, 128, 128)};
+    int ok = ib && field && aux[0] && aux[1] && aux[2] && aux[3];
+    for (unsigned i = 0; ok && i < 3; i++) {
+        size_t fsBytes;
+        uint32_t *fs = read_spv(paths[i + 1], &fsBytes);
+        if (!fs) { ok = 0; break; }
+        const rn_vk_binding binds[] = {{.binding = 0, .kind = RN_VK_BUFFER},
+            {.binding = i ? i : 1, .kind = RN_VK_SAMPLED_IMAGE}, {.binding = i + 1, .kind = RN_VK_SAMPLED_IMAGE}};
+        const rn_vk_render_desc desc = {.vs = vs, .vs_bytes = vsBytes, .fs = fs, .fs_bytes = fsBytes,
+            .fbinds = i ? binds : binds + 1, .nfbind = i ? 3 : 1, .ntargets = 1, .target_formats = {RN_VK_BGRA8},
+            .topology = 3, .blend = {{.write_mask = 15}}};
+        pipes[i] = rn_vk_render_create(vk, &desc);
+        free(fs);
+        ok = pipes[i] != NULL;
+    }
+    free(vs);
+    const rn_vk_target load = {.image = field}, copy = {.image = aux[3], .area_w = 91, .area_h = 63, .load_dont_care = 1};
+    const rn_vk_target clear = {.image = field, .clear = 1, .color = {background / 255.f, background / 255.f, background / 255.f, 1}};
+    const rn_vk_arg src = {.image = field};
+    const rn_vk_draw capture = {.pipe = pipes[0], .fargs = &src, .index_buffer = ib, .index_offset = 6 * sizeof(uint16_t),
+        .vertex_count = 24, .instance_count = 1, .has_viewport = 1, .viewport = {0, 0, 128, 128, 0, 1}};
+    for (unsigned mode = 0; ok && mode < sizeof(offsets) / sizeof(offsets[0]); mode++) {
+        const int dx = offsets[mode];
+        rn_vk_buffer *params = rn_vk_buffer_create_initialized(vk, sizeof(offsets[mode]), &offsets[mode]);
+        if (!params) { ok = 0; break; }
+        rn_vk_arg args[4][3] = {0};
+        rn_vk_draw draws[4];
+        for (unsigned d = 0; d < 4; d++) {
+            const int clipped = d == 0 || d == 3;
+            args[d][0].buffer = params;
+            args[d][1].image = field;
+            args[d][2].image = aux[d];
+            draws[d] = (rn_vk_draw){.pipe = pipes[clipped ? 2 : 1], .fargs = args[d], .index_buffer = ib,
+                .index_offset = d == 3 ? 6 * sizeof(uint16_t) : 0, .vertex_count = d == 3 ? 24 : 6, .instance_count = 1,
+                .has_scissor = 1, .scissor = {0, 0, clipped ? 640 : width, clipped ? 56 : height}};
+        }
+        for (int split = 0; ok && split <= 1; split++) {
+            rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+            if (!batch) { ok = 0; break; }
+            for (unsigned i = 0; ok && i < 3; i++) {
+                const rn_vk_target fill = {.image = aux[i], .clear = 1, .color = {(i + 1) / 5.f, 0, 0, 1}};
+                ok = !rn_vk_render_pass(batch, &fill, 1, NULL, 0);
+            }
+            if (!ok || rn_vk_render_pass(batch, &clear, 1, NULL, 0) || rn_vk_render_pass(batch, &load, 1, draws, 1) ||
+                rn_vk_render_pass(batch, &copy, 1, &capture, 1) ||
+                (split && rn_vk_render_pass(batch, &load, 1, draws + 1, 1)) ||
+                rn_vk_render_pass(batch, &load, 1, draws + 1 + split, 3 - split)) {
+                rn_vk_render_batch_abort(batch);
+                ok = 0;
+                break;
+            }
+            if (rn_vk_render_batch_finish(batch)) { ok = 0; break; }
+            const uint8_t *mask = rn_vk_image_staging(aux[3]), *pixels = rn_vk_image_staging(field);
+            if (!mask || !pixels || mask[2] != background - 1) { ok = 0; break; }
+            // Walk backwards through the draws, respecting each destination scissor.
+            // The final mask is the copy of (0,0) after draw 0, not a fourth constant.
+            const int weights[] = {1, 2, 3, (5 * (background - 1) + 127) / 255};
+            for (int y = 0; ok && y < height; y++) for (int x = 0; x < width; x++) {
+                int value = background, q = x;
+                for (int d = 3; d >= 0; d--) {
+                    if ((d == 0 || d == 3) && (q >= 640 || y >= 56)) continue;
+                    value -= weights[d] + (q >= 53 && q < 223 && y >= 9 && y < 50 ? 13 : 0);
+                    q = q > dx ? q - dx : 0;
+                }
+                const uint8_t *p = pixels + 4 * (y * width + x);
+                if (p[0] != value || p[1] != value || p[2] != value || p[3] != 255) {
+                    fprintf(stderr, "caret field dx=%d split=%d (%d,%d) BGRA %u/%u/%u/%u expected %d/%d/%d/255\n",
+                            dx, split, x, y, p[0], p[1], p[2], p[3], value, value, value);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        rn_vk_buffer_destroy(vk, params);
+    }
+    for (unsigned i = 0; i < 3; i++) if (pipes[i]) rn_vk_render_destroy(vk, pipes[i]);
+    for (unsigned i = 0; i < 4; i++) if (aux[i]) rn_vk_image_destroy(vk, aux[i]);
+    if (field) rn_vk_image_destroy(vk, field);
+    if (ib) rn_vk_buffer_destroy(vk, ib);
+    if (ok) puts("Caret field: indexed 1+3 and 1+1+2, same texel and offsets 1/16 passed");
+    else fprintf(stderr, "caret field failed: %s\n", rn_vk_last_error(vk));
+    return ok;
+}
+
+static int test_fetch(rn_vk *vk, const char *spvPath) {
+    const char *gate = getenv("RN_MTL_FRAMEBUFFER_FETCH");
+    if (!gate || !strcmp(gate, "0")) { fprintf(stderr, "unsupported: RN_MTL_FRAMEBUFFER_FETCH is not set\n"); return 0; }
+    size_t bytes;
+    uint32_t *spv = read_spv(spvPath, &bytes);
+    if (!spv) return 0;
     int ok = 1;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "fetch check failed at line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
     rn_vk_image *c0 = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16), *c2 = rn_vk_image_create(vk, RN_VK_BGRA8, 16, 16);
@@ -448,6 +701,20 @@ cleanup:
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "--caret-damage") || !strcmp(argv[1], "--caret-field"))) {
+        const int field = !strcmp(argv[1], "--caret-field");
+        if (argc != (field ? 7 : 3)) {
+            fprintf(stderr, "usage: %s --caret-damage DIR | --caret-field DIR vert.spv copy.spv field1.spv field2.spv\n", argv[0]);
+            return 2;
+        }
+        if (!rn_test_swiftshader_dir(argv[2])) return 2;
+        char error[256];
+        rn_vk *vk = rn_vk_open(argv[2], error, sizeof(error));
+        if (!vk) { fprintf(stderr, "%s\n", error); return 1; }
+        const int ok = field ? test_caret_field(vk, argv + 3) : test_caret_damage(vk) && test_caret_feedback(vk);
+        rn_vk_close(vk);
+        return ok ? 0 : 1;
+    }
     if (argc >= 2 && !strcmp(argv[1], "--fetch") && argc != 4) {
         fprintf(stderr, "usage: %s --fetch DIR fetch.spv\n", argv[0]);
         return 2;

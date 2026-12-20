@@ -272,7 +272,7 @@ static void rn_mtl4_validate_bindings(const RNMetal4BindingSnapshot *snapshot, u
     for (unsigned i = 0; i < n; i++) {
         const unsigned kind = kinds[i] & 0xff;
         if (kind == RN_VK_STATIC_SAMPLER || kind == RN_AIR_NULL_TEXTURE || kind == RN_AIR_COLOR_INPUT ||
-            kind == RN_MTL_KERNEL_CONSTANTS) continue;
+            kind == RN_MTL_STAGE_CONSTANTS) continue;
         const unsigned first = indices[i];
         const unsigned count = kind == RN_VK_STORAGE_MIP_CHAIN ? 1u : MAX(1u, counts[i]);
         switch (kind) {

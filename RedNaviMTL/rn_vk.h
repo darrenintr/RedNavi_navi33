@@ -309,6 +309,9 @@ struct rn_uc_shared_surface_req;
 struct rn_uc_shared_surface_resp;
 struct rn_uc_shared_surface_req_v2;
 struct rn_uc_shared_surface_resp_v2;
+#ifdef RN_MTL_CARET_BENCH
+int rn_caret_display_authorized(void);
+#endif
 int rn_vk_bridge_caps(const rn_vk *vk, uint32_t *out_caps);
 int rn_vk_has_shared_surface(const rn_vk *vk);
 int rn_vk_shared_surface_call(rn_vk *vk, const struct rn_uc_shared_surface_req *req,
@@ -497,6 +500,9 @@ typedef struct {
     uint32_t aux;     /* Metal slot index when applicable */
     uint32_t size;    /* byte size */
 } rn_vk_push_field;
+// The low 16 bits select a Metal slot. Synthetic constant buffers must not replace
+// slot zero in the buffer-length push fields or argument-buffer root table.
+#define RN_VK_NO_METAL_SLOT UINT16_MAX
 // count: descriptors of this binding (1 or 0 for a single one): a Metal array of textures, buffers or samplers is one binding
 // whose descriptorCount is the array length; its elements take consecutive Metal indices metal_index..metal_index+count-1 and
 // consecutive rn_vk_arg entries in the args of a dispatch or draw.
@@ -520,6 +526,8 @@ int rn_vk_image_ensure_gpu(rn_vk *vk, rn_vk_image *img);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
 int rn_vk_compute_binding_writable(const rn_vk_compute *c, unsigned index);
+// Immutable pipeline bytes copied into a zero-padded storage buffer. Owner calls rn_vk_buffer_destroy.
+rn_vk_buffer *rn_vk_constants_create(rn_vk *vk, const void *data, size_t size);
 // The constant data of a compute module (the blob its SPIR-V reads through a binding of its own): one buffer, owned by c and released with it. Set once; 0 on success, non-zero
 // when refused (no data, a size of 0 or over 64 MiB, a buffer already set, or no memory). The bytes beyond size up to the buffer's length are zero.
 rn_vk_buffer *rn_vk_compute_constants(const rn_vk_compute *c);
