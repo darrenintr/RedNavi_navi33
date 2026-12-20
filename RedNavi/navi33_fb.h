@@ -73,6 +73,28 @@ inline bool detailedTiming(const void *raw, size_t len, uint32_t w, uint32_t h, 
     return detailedTimingFromMode(m, w, h, out);
 }
 
+// A fixed GOP provider may expose only the timing on the wire. Use it only
+// for the matching mode. Different refresh rates can share the same geometry.
+inline bool wireTiming(const void *raw, size_t len, const Mode &mode, rn_mode &out) {
+    if (!raw || len != sizeof(rn_mode) || !mode.w || !mode.h || !mode.refresh) return false;
+    rn_mode m;
+    memcpy(&m, raw, sizeof(m));
+    DetailedTiming dt;
+    if (!detailedTimingFromMode(m, mode.w, mode.h, &dt) || !m.hsync || !m.vsync) return false;
+    const uint64_t pixels = static_cast<uint64_t>(m.htotal) * m.vtotal;
+    if ((dt.pixelClockHz + pixels / 2) / pixels != mode.refresh) return false;
+    out = m;
+    return true;
+}
+
+// Both 8-bit and 10-bit scanouts use four bytes per pixel. A padded GOP
+// surface can have a larger stride than the driver's allocation alignment.
+inline uint32_t queryPitch(const Mode &mode, bool current, uint32_t width, uint32_t height,
+                           uint32_t pitch, uint32_t allocatedPitch) {
+    return current && mode.w == width && mode.h == height && pitch % 4 == 0 && pitch / 4 >= width
+        ? pitch : allocatedPitch;
+}
+
 // raw/len: array of struct rn_mode ("fb-mode-timings"), indexed 1-to-1 with "fb-modes".
 inline bool detailedTimingAt(const void *raw, size_t len, uint32_t index, uint32_t w, uint32_t h, DetailedTiming *out) {
     if (!raw || !out) return false;

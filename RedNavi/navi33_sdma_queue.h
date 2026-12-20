@@ -218,16 +218,9 @@ inline uint32_t buildFence(uint32_t *out, uint32_t maxDwords,
     return need;
 }
 
-// GFX11 PM4 PKT3_DMA_DATA (opcode 0x50) constant-fill emitter for fallback kernel VRAM zeroing
-// on the already-live Compute/GFX queue (runs even when SDMA is not mapped).
-// Matches Linux PACKET3_DMA_DATA / CP_DMA_COMMAND layout (gfx11):
-//   dw0: PACKET3(0x50, 5)
-//   dw1: CP_SYNC (1<<31) | SRC_SEL=2 (DATA, 2<<29) | DST_SEL=0 (DST_ADDR_USING_L2)
-//   dw2: src_data (fill value, 0 for zeroing)
-//   dw3: 0
-//   dw4: dst_addr_lo
-//   dw5: dst_addr_hi
-//   dw6: byte_count (bits 25:0, max 0x3fffffc = ~64 MiB - 4 bytes per packet) | WR_CONFIRM (1<<27)
+// GFX11 DMA_DATA: immediate source, L2 memory destination. In the command
+// word bit 27 is DAS (register address space), not write confirmation.
+// Keep DAS and DIS_WC clear; synchronize the last chunk before the fence.
 constexpr uint32_t kPkt3DmaData = 0x50u;
 constexpr uint32_t kCpDmaMaxChunk = 32u * 1024u * 1024u; // 32 MiB aligned chunks
 
@@ -244,12 +237,12 @@ inline uint32_t buildCpDmaFill(uint32_t *out, uint32_t maxDwords,
         const bool last = (off + chunk == byteCount);
         // PACKET3(0x50, 5): type 3 (3<<30), count 5 (5<<16), opcode 0x50 (0x50<<8)
         out[n++] = (3u << 30) | (5u << 16) | (kPkt3DmaData << 8);
-        out[n++] = (last ? (1u << 31) : 0u) | (2u << 29); // CP_SYNC on final chunk, SRC_SEL=DATA(2), DST_SEL=L2(0)
+        out[n++] = (last ? (1u << 31) : 0u) | (2u << 29) | (3u << 20);
         out[n++] = fillValue;
         out[n++] = 0u;
         out[n++] = static_cast<uint32_t>(addr & 0xffffffffu);
         out[n++] = static_cast<uint32_t>(addr >> 32);
-        out[n++] = chunk | (1u << 27); // WR_CONFIRM
+        out[n++] = chunk;
         off += chunk;
     }
     return n;

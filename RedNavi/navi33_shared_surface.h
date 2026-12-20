@@ -28,7 +28,7 @@
 
 namespace rn_navi33 { namespace shared_surface {
 
-constexpr uint32_t kCapacity = 512u;
+constexpr uint32_t kCapacity = 1024u;
 constexpr uint32_t kInterestCapacity = 1024u;
 constexpr uint32_t kProducerSeenCapacity = 1024u;
 constexpr uint64_t kMaxTotalVramBytes = 2048ull << 20;
@@ -37,7 +37,7 @@ constexpr uint64_t kMaxDynamicTotalVramBytes = 3584ull << 20;
 constexpr uint32_t kMaxSingleBytes = 128u << 20;
 constexpr uint32_t kMaxBackingBytes = 256u << 20;
 constexpr uint32_t kMaxBackingSamples = 8u;
-constexpr uint32_t kMaxSlotsPerOwner = 384u;
+constexpr uint32_t kMaxSlotsPerOwner = 768u;
 constexpr uint64_t kMaxVramBytesPerOwner = 1024ull << 20;
 constexpr uint64_t kStaleClockDelta = 16384ull;
 constexpr uint64_t kIdleStagingTtlNs = 4000000000ull;       // shrink extra double-buffer staging BO after 4s idle

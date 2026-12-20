@@ -78,7 +78,17 @@ int main() {
     assert(cpN == 64u * 7u);
     assert((cpBuf[1] & (1u << 31)) == 0u);             // intermediate chunk has no CP_SYNC
     assert((cpBuf[cpN - 6u] & (1u << 31)) != 0u);      // final chunk sets CP_SYNC
-    assert((cpBuf[cpN - 1u] & (1u << 27)) != 0u);      // WR_CONFIRM set
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint32_t *p = cpBuf + 7 * i;
+        assert(p[0] == 0xc0055000u);
+        assert(p[1] == (i == 63 ? 0xc0300000u : 0x40300000u));
+        assert(p[4] == i * 0x02000000u && p[5] == 0x80u);
+        assert(p[6] == 0x02000000u);
+    }
+    assert(buildCpDmaFill(cpBuf, 7, 0x8010000000ull, 0u, 4096) == 7);
+    assert(cpBuf[1] == 0xc0300000u && cpBuf[6] == 4096u);
+    assert(buildCpDmaFill(cpBuf, 14, 0x80ff000000ull, 0u, (32ull << 20) + 4096) == 14);
+    assert(cpBuf[11] == 0x01000000u && cpBuf[12] == 0x81u && cpBuf[13] == 4096u);
 
     std::puts("navi33_sdma_queue_test: ok");
     return 0;

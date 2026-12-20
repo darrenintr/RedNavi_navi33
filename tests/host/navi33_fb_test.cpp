@@ -91,6 +91,26 @@ int main() {
     check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t),
           "a front porch and sync past the blanking is refused");
 
+    const Mode active {1920, 1080, 60, 0};
+    rn_mode wire {};
+    check(rn_navi33::fb::wireTiming(wireTiming, sizeof(wireTiming), active, wire) &&
+          wire.pclk_khz == 148496, "the GOP timing works without a per-mode table");
+    check(rn_navi33::fb::wireTiming(&timings[1], sizeof(rn_mode), active, wire) &&
+          rn_navi33::fb::refreshFixed1616(wire) == 3928241u, "59.94 Hz is valid for nominal 60 Hz");
+    check(!rn_navi33::fb::wireTiming(&timings[1], sizeof(rn_mode), {1920, 1080, 75, 0}, wire),
+          "same geometry at a different refresh must not borrow the live timing");
+    check(!rn_navi33::fb::wireTiming(wireTiming, 31, active, wire) &&
+          !rn_navi33::fb::wireTiming(nullptr, sizeof(rn_mode), active, wire), "missing or truncated wire timing");
+    m = timings[0];
+    m.hsync = 0;
+    check(!rn_navi33::fb::wireTiming(&m, sizeof(m), active, wire), "missing sync pulse");
+    using rn_navi33::fb::queryPitch;
+    check(queryPitch(active, true, 1920, 1080, 8192, 7680) == 8192, "preserve the padded live pitch");
+    check(queryPitch(active, false, 1920, 1080, 8192, 7680) == 7680 &&
+          queryPitch(active, true, 1920, 1200, 8192, 7680) == 7680, "other modes keep their computed pitch");
+    check(queryPitch(active, true, 1920, 1080, 7676, 7680) == 7680 &&
+          queryPitch(active, true, 1920, 1080, 7681, 7680) == 7680, "reject short or unaligned pitch");
+
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;

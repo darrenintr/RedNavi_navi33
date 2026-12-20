@@ -52,8 +52,8 @@ struct GfxOffController {
         return GfxOffAction::None;
     }
 
-    void release(uint64_t nowNs) {
-        if (activeRefs > 0u) activeRefs--;
+    void release(uint64_t nowNs, uint32_t count = 1u) {
+        activeRefs = count < activeRefs ? activeRefs - count : 0u;
         if (activeRefs == 0u) idleSinceNs = nowNs;
     }
 

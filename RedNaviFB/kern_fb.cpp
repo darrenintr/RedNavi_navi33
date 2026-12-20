@@ -66,6 +66,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t pmTries {0};
     bool ghostGone {false};
     bool hasModeTimings {false};
+    rn_mode singleTiming {}; // validated fb-timing when no per-mode table exists
     bool displayConnected {true};
     uint32_t lastHpdGen {0};
     uint32_t hpdNotifications {0};
@@ -551,6 +552,16 @@ class AMDRedNaviFB : public IOFramebuffer {
                     if (rm.preferred) { defaultMode = i; break; }
                 }
             }
+        }
+        // The upstream GOP probe only publishes fb-timing. Latch it before
+        // IOFramebuffer::start builds its mode list, and clear it on hotplug.
+        singleTiming = {};
+        if (!hasModeTimings && modeCount == 1 && curIndex == modes[0].probeIndex) {
+            OSObject *property = provider->copyProperty("fb-timing");
+            if (OSData *wire = OSDynamicCast(OSData, property))
+                hasModeTimings = rn_navi33::fb::wireTiming(wire->getBytesNoCopy(), wire->getLength(),
+                                                          modes[0], singleTiming);
+            if (property) property->release();
         }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         if (scanoutPhys && fbPitch && fbHeight) {
@@ -1222,13 +1233,12 @@ public:
         return kIOReturnSuccess;
     }
 
-    // The family asks for the mode 0 as well as the modes it got from getDisplayModes (the probe of the 0.0.3 kext
-    // shows it ask for the pixel information of the mode 0, which this driver had no answer for, and that is the
-    // one call that failed: "Failed to obtain mode info from IOFBGetDisplayModeInformation()", after which CoreDisplay
-    // set the mode of the display to 0 and nothing was ever presented). The mode 0 is the mode on the wire.
+    // Zero names the live mode for read-only queries. Only the one-based IDs
+    // returned by getDisplayModes may be passed to setDisplayMode.
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
-        uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
-        if (mode > modeCount || index >= modeCount) {
+        if (!info) return kIOReturnBadArgument;
+        const uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+        if (index >= modeCount) {
             noteMode(3, mode, modeCount, 0, 0, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
@@ -1238,8 +1248,11 @@ public:
         info->nominalWidth = hiDpi ? (m.w / 2u) : m.w;
         info->nominalHeight = hiDpi ? (m.h / 2u) : m.h;
         info->refreshRate = m.refresh << 16;
-        if (IOService *probe = getProvider()) {
-            if (OSData *mt = OSDynamicCast(OSData, probe->getProperty("fb-mode-timings"))) {
+        if (singleTiming.pclk_khz && index == curMode) {
+            info->refreshRate = rn_navi33::fb::refreshFixed1616(singleTiming);
+        } else if (IOService *probe = getProvider()) {
+            OSObject *property = probe->copyProperty("fb-mode-timings");
+            if (OSData *mt = OSDynamicCast(OSData, property)) {
                 const size_t nTimings = mt->getLength() / sizeof(rn_mode);
                 if (m.probeIndex < nTimings) {
                     rn_mode rm;
@@ -1249,6 +1262,7 @@ public:
                         info->refreshRate = rn_navi33::fb::refreshFixed1616(rm);
                 }
             }
+            if (property) property->release();
         }
         info->maxDepthIndex = deepColor10Bit() ? 1 : 0;
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |
@@ -1275,11 +1289,15 @@ public:
         info->flags = 0;
         IOService *probe = getProvider();
         rn_navi33::fb::DetailedTiming dt;
-        bool have = false;
-        OSData *mt = probe ? OSDynamicCast(OSData, probe->getProperty("fb-mode-timings")) : nullptr;
-        if (mt && rn_navi33::fb::detailedTimingAt(mt->getBytesNoCopy(), mt->getLength(),
-                                                modes[index].probeIndex, modes[index].w, modes[index].h, &dt))
-            have = true;
+        bool have = singleTiming.pclk_khz && index == curMode &&
+            rn_navi33::fb::detailedTimingFromMode(singleTiming, modes[index].w, modes[index].h, &dt);
+        if (!have && probe) {
+            OSObject *property = probe->copyProperty("fb-mode-timings");
+            if (OSData *mt = OSDynamicCast(OSData, property))
+                have = rn_navi33::fb::detailedTimingAt(mt->getBytesNoCopy(), mt->getLength(),
+                                                      modes[index].probeIndex, modes[index].w, modes[index].h, &dt);
+            if (property) property->release();
+        }
         if (!have && index == curMode && probe) {
             OSObject *property = probe->copyProperty("fb-timing");
             OSData *t = OSDynamicCast(OSData, property);
@@ -1320,11 +1338,8 @@ public:
         return kIOReturnSuccess;
     }
 
-    // The mask of the pixel formats a mode has. It was 0, which says "this mode has no pixel format at all", while
-    // getInformationForDisplayMode says maxDepthIndex = 0, that is, depth 0 exists, and getPixelInformation answers
-    // depth 0. A mode with no pixel format has no mode information to give, which is what CoreDisplay says it got
-    // ("Failed to obtain mode info from IOFBGetDisplayModeInformation()", 2026-11-17). The mask now has the bit of the
-    // one format this driver has (IO32BitDirectPixels is index 0).
+    // Keep the existing P4 depth masks. The SDK marks this method obsolete.
+    // A CoreDisplay lookup warning alone does not identify the failed callback.
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE {
         UInt64 formats = 0ULL;
         if (depth == 0) formats = 1ULL;
@@ -1335,9 +1350,10 @@ public:
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
-        uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+        if (!pi) return kIOReturnBadArgument;
+        const uint32_t index = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
         const bool depthOk = (depth == 0) || (depth == 1 && deepColor10Bit());
-        if (mode > modeCount || index >= modeCount || !depthOk || aperture != kIOFBSystemAperture) {
+        if (index >= modeCount || !depthOk || aperture != kIOFBSystemAperture) {
             noteMode(5, mode, depth, aperture, 0, 0, 0, kIOReturnUnsupportedMode);
             return kIOReturnUnsupportedMode;
         }
@@ -1360,7 +1376,7 @@ public:
         pi->pixelType = kIORGBDirectPixels;
         pi->componentCount = 3;
         pi->bitsPerPixel = 32;
-        pi->bytesPerRow = pitchBytes(m.w);
+        pi->bytesPerRow = rn_navi33::fb::queryPitch(m, index == curMode, fbWidth, fbHeight, fbPitch, pitchBytes(m.w));
         pi->activeWidth = m.w;
         pi->activeHeight = m.h;
         noteMode(5, mode, depth, aperture, pi->bitsPerPixel, pi->bytesPerRow, pi->flags, kIOReturnSuccess);

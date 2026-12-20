@@ -117,7 +117,7 @@
 #include "navi33_irq_eop.h"
 #include "navi33_sdma_queue.h"
 #include "navi33_hang_recovery.h"
-#include "navi33_gfxoff.h"
+#include "navi33_gov_activity.h"
 #include "navi33_gfx_cg.h"
 #include "rn_accel_perf_stats.h"
 #include "navi33_present_pacing.h"
@@ -1193,7 +1193,6 @@ class RedNaviProbe : public IOService {
     uint32_t sdmaQueueResets {0};
     // SMU backoff recovery, refcounted idle GFXOFF (rednavi_navi33_gfxoff=1), and S3 PM (rednavi_navi33_pm_suspend=1).
     rn_navi33::power::SmuBackoff navi33SmuBackoff {};
-    rn_navi33::power::GfxOffController navi33GfxOff {};
     rn_uc_smu_telemetry navi33SensorCache {};
     uint64_t navi33SensorCacheNs {0};
     bool navi33PmRegistered {false};
@@ -1506,8 +1505,10 @@ private:
     __attribute__((noinline)) void initNavi33SmuGovernor();
     __attribute__((noinline)) void tickNavi33SmuGovernor();
     __attribute__((noinline)) void publishNavi33SmuGov();
-    void recordNavi33GovSubmit(uint32_t totalDwords, int32_t clientPid = 0, const char *clientCreator = nullptr);
-    void recordNavi33EngineSubmit(uint32_t ring, int32_t clientPid, const char *clientCreator);
+    void beginNavi33GovSubmit();
+    void finishNavi33GovSubmit(uint32_t ring, bool success, uint32_t totalDwords, int32_t clientPid, const char *clientCreator);
+    void checkNavi33GovFences();
+    bool clientsIdleLocked() const;
     void recordNavi33PidVramDelta(int32_t clientPid, const char *clientCreator, int64_t deltaBytes);
     void recordNavi33GovEop(uint32_t eopDelta);
     void updateNavi33PerfSensors(const rn_navi33::smu_telemetry::MetricsSnapshot &m, uint64_t nowNs);
@@ -1515,7 +1516,7 @@ private:
     IOReturn fillAccelClientUsage(void *out);
     rn_accel_stats::UtilWindow navi33UtilWindow {};
     rn_accel_stats::SensorCache navi33PerfSensors {};
-    rn_accel_stats::PidUsageTable navi33PidUsage {};
+    rn_navi33::smu_governor::Activity govActivity {};
     IOLock *smuTableLock {nullptr};
     IOLock *govStatLock {nullptr};
     IOTimerEventSource *govTimer {nullptr};
@@ -1539,15 +1540,6 @@ private:
     uint32_t navi33GfxSoftMinMhz {0};
     uint32_t navi33GfxSoftMaxMhz {0};
     rn_navi33::smu_governor::State navi33Gov {};
-    uint32_t govInFlight {0};
-    uint32_t govPeriodSubmits {0};
-    uint32_t govPeriodEops {0};
-    uint64_t govBusySinceNs {0};
-    uint64_t govPeriodBusyNs {0};
-    uint64_t govPeriodDwords {0};
-    uint64_t govLastSubmitNs {0};
-    uint64_t govLastEopNs {0};
-    uint64_t govLastTickNs {0};
     uint32_t govThermalTick {0};
     uint32_t govSharedReapTick {0};
     uint32_t govLastHotspotC {0};
@@ -3764,51 +3756,38 @@ IOReturn RedNaviProbe::setNavi33SmuPptLimitLocked(uint32_t watts, uint32_t *appl
     return kIOReturnSuccess;
 }
 
-void RedNaviProbe::recordNavi33GovSubmit(uint32_t totalDwords, int32_t clientPid, const char *clientCreator) {
+// queueLock serializes posts. Do not hold govStatLock across a ring-space
+// wait, SMU transaction or doorbell: IRQ delivery must be able to proceed.
+void RedNaviProbe::beginNavi33GovSubmit() {
     if (!govStatLock) return;
-    const uint64_t nowNs = rn_now_ns();
+    IOLockLock(govStatLock);
+    const auto act = govActivity.begin(rn_now_ns());
+    IOLockUnlock(govStatLock);
+    if (act != rn_navi33::power::GfxOffAction::None) applyGfxOffAction(act);
+}
+
+void RedNaviProbe::finishNavi33GovSubmit(uint32_t ring, bool success, uint32_t totalDwords, int32_t clientPid, const char *clientCreator) {
+    if (!govStatLock) return;
     uint64_t nowAbs = 0ull;
     clock_get_uptime(&nowAbs);
-    rn_navi33::power::GfxOffAction gfxAct = rn_navi33::power::GfxOffAction::None;
     IOLockLock(govStatLock);
-    if (govInFlight == 0u) govBusySinceNs = nowNs;
-    govInFlight++;
-    govPeriodSubmits++;
-    govPeriodDwords += totalDwords;
-    govLastSubmitNs = nowNs;
-    if (clientPid > 0) {
-        navi33PidUsage.onSubmit(clientPid, clientCreator, nowNs, nowAbs);
-    }
-    if (govWakeSrc && !govStopping &&
-        govPeriodSubmits == rn_navi33::smu_governor::kInteractiveBurstSubmits &&
+    const uint64_t nowNs = rn_now_ns();
+    if (success) govActivity.usage.onEngineSubmit(clientPid, clientCreator, ring, nowNs, nowAbs);
+    const bool trackCp = rn_navi33::smu_governor::tracksCp(ring);
+    if (trackCp) govActivity.finish(success, totalDwords, clientPid, clientCreator, nowNs, nowAbs);
+    if (trackCp && success && govWakeSrc && !govStopping &&
+        govActivity.period.submits == rn_navi33::smu_governor::kInteractiveBurstSubmits &&
         __atomic_load_n(&govNeedsWake, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&govWakeBurstPending, true, __ATOMIC_RELEASE);
         govWakeSrc->interruptOccurred(nullptr, this, 0);
     }
-    gfxAct = navi33GfxOff.acquire();
     IOLockUnlock(govStatLock);
-    if (gfxAct != rn_navi33::power::GfxOffAction::None) applyGfxOffAction(gfxAct);
 }
 
 void RedNaviProbe::recordNavi33GovEop(uint32_t eopDelta) {
     if (!govStatLock || eopDelta == 0u) return;
-    const uint64_t nowNs = rn_now_ns();
     IOLockLock(govStatLock);
-    if (govInFlight > 0u) {
-        if (eopDelta >= govInFlight) {
-            if (govBusySinceNs > 0ull && nowNs > govBusySinceNs) {
-                govPeriodBusyNs += nowNs - govBusySinceNs;
-            }
-            govInFlight = 0u;
-            govBusySinceNs = 0ull;
-        } else {
-            govInFlight -= eopDelta;
-        }
-    }
-    navi33PidUsage.onEop(eopDelta, nowNs);
-    for (uint32_t i = 0; i < eopDelta; i++) navi33GfxOff.release(nowNs);
-    govPeriodEops += eopDelta;
-    govLastEopNs = nowNs;
+    govActivity.complete(eopDelta, rn_now_ns());
     IOLockUnlock(govStatLock);
 }
 
@@ -3817,12 +3796,21 @@ void RedNaviProbe::publishNavi33SmuGov() {
     IOLockLock(smuTableLock);
     const rn_navi33::smu_governor::State st = navi33Gov;
     IOLockUnlock(smuTableLock);
+    uint32_t earlyEops = 0, idleCorrections = 0;
+    if (govStatLock) {
+        IOLockLock(govStatLock);
+        earlyEops = govActivity.earlyEops;
+        idleCorrections = govActivity.idleCorrections;
+        IOLockUnlock(govStatLock);
+    }
     static const char *const keys[] = {
+        "early_eops", "idle_corrections",
         "enabled", "tier", "busy_pct", "target_mhz",
         "floor_mhz", "ceil_mhz", "transitions", "smu_errors",
         "thermal_hot_block_c", "thermal_step_down_c", "thermal_emergency_c", "thermal_from_pptable"
     };
     const uint32_t values[] = {
+        earlyEops, idleCorrections,
         st.enabled ? 1u : 0u,
         st.currentTier,
         st.lastBusyPct,
@@ -3836,6 +3824,7 @@ void RedNaviProbe::publishNavi33SmuGov() {
         st.thermal.emergencyC,
         st.thermal.fromPptable ? 1u : 0u
     };
+    static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]), "SMU governor fields");
     rnPublish(this, "navi33-smu-gov", keys, values, sizeof(values) / sizeof(values[0]));
 }
 
@@ -3843,8 +3832,8 @@ void RedNaviProbe::updateNavi33PerfSensors(const rn_navi33::smu_telemetry::Metri
     if (!m.valid || !govStatLock) return;
     using namespace rn_navi33::smu_telemetry;
     rn_accel_stats::SensorCache sc{};
-    sc.coreClockMhz = m.currClockMhz[kClkGfx] ? m.currClockMhz[kClkGfx] : m.avgGfxclkPreDsMhz;
-    sc.memClockMhz = m.currClockMhz[kClkUclk] ? m.currClockMhz[kClkUclk] : m.avgUclkPreDsMhz;
+    sc.coreClockMhz = m.avgGfxclkPreDsMhz ? m.avgGfxclkPreDsMhz : m.currClockMhz[kClkGfx];
+    sc.memClockMhz = m.avgUclkPreDsMhz ? m.avgUclkPreDsMhz : m.currClockMhz[kClkUclk];
     if (sc.coreClockMhz > 0u || sc.memClockMhz > 0u) sc.validFlags |= rn_accel_stats::kFlagClocksValid;
     sc.tempEdgeC = m.avgTempC[kTempEdge];
     sc.tempHotspotC = m.avgTempC[kTempHotspot];
@@ -3860,20 +3849,10 @@ void RedNaviProbe::updateNavi33PerfSensors(const rn_navi33::smu_telemetry::Metri
     IOLockUnlock(govStatLock);
 }
 
-void RedNaviProbe::recordNavi33EngineSubmit(uint32_t ring, int32_t clientPid, const char *clientCreator) {
-    if (!govStatLock) return;
-    const uint64_t nowNs = rn_now_ns();
-    uint64_t nowAbs = 0ull;
-    clock_get_uptime(&nowAbs);
-    IOLockLock(govStatLock);
-    navi33PidUsage.onEngineSubmit(clientPid, clientCreator, ring, nowNs, nowAbs);
-    IOLockUnlock(govStatLock);
-}
-
 void RedNaviProbe::recordNavi33PidVramDelta(int32_t clientPid, const char *clientCreator, int64_t deltaBytes) {
     if (!govStatLock || clientPid <= 0 || deltaBytes == 0) return;
     IOLockLock(govStatLock);
-    navi33PidUsage.adjustVram(clientPid, clientCreator, deltaBytes);
+    govActivity.usage.adjustVram(clientPid, clientCreator, deltaBytes);
     IOLockUnlock(govStatLock);
 }
 
@@ -3900,17 +3879,17 @@ IOReturn RedNaviProbe::fillAccelPerfStats(void *rawOut) {
             utilValid = true;
         } else if (navi33Card) {
             // Governor timer may be off (gov=0): report instantaneous submit/EOP busy state cleanly.
-            utilPct = (govInFlight > 0u) ? 100u : 0u;
+            utilPct = (govActivity.inFlight > 0u) ? 100u : 0u;
             utilValid = true;
         }
-        vcnSubmits = navi33PidUsage.totalVcnSubmits;
-        sdmaSubmits = navi33PidUsage.totalSdmaSubmits;
-        if (navi33PidUsage.lastVcnSubmitNs > 0ull && nowNs >= navi33PidUsage.lastVcnSubmitNs &&
-            (nowNs - navi33PidUsage.lastVcnSubmitNs) < 1000000000ull) {
+        vcnSubmits = govActivity.usage.totalVcnSubmits;
+        sdmaSubmits = govActivity.usage.totalSdmaSubmits;
+        if (govActivity.usage.lastVcnSubmitNs > 0ull && nowNs >= govActivity.usage.lastVcnSubmitNs &&
+            (nowNs - govActivity.usage.lastVcnSubmitNs) < 1000000000ull) {
             vcnUtilPct = 100u;
         }
-        if (navi33PidUsage.lastSdmaSubmitNs > 0ull && nowNs >= navi33PidUsage.lastSdmaSubmitNs &&
-            (nowNs - navi33PidUsage.lastSdmaSubmitNs) < 1000000000ull) {
+        if (govActivity.usage.lastSdmaSubmitNs > 0ull && nowNs >= govActivity.usage.lastSdmaSubmitNs &&
+            (nowNs - govActivity.usage.lastSdmaSubmitNs) < 1000000000ull) {
             sdmaUtilPct = 100u;
         }
         sensors = navi33PerfSensors;
@@ -3951,9 +3930,9 @@ IOReturn RedNaviProbe::fillAccelClientUsage(void *rawOut) {
     }
     const uint64_t nowNs = rn_now_ns();
     IOLockLock(govStatLock);
-    navi33PidUsage.onTick(nowNs);
-    if (isV2) navi33PidUsage.exportSnapshotV2(*static_cast<rn_accel_stats::ClientUsageSnapshotV2 *>(rawOut));
-    else navi33PidUsage.exportSnapshot(*static_cast<rn_accel_stats::ClientUsageSnapshot *>(rawOut));
+    govActivity.usage.creditHead(nowNs);
+    if (isV2) govActivity.usage.exportSnapshotV2(*static_cast<rn_accel_stats::ClientUsageSnapshotV2 *>(rawOut));
+    else govActivity.usage.exportSnapshot(*static_cast<rn_accel_stats::ClientUsageSnapshot *>(rawOut));
     IOLockUnlock(govStatLock);
     return kIOReturnSuccess;
 }
@@ -4034,7 +4013,7 @@ void RedNaviProbe::initNavi33SmuGovernor() {
 
     IOLockLock(govStatLock);
     govWakeSrc = wakeSrc;
-    govLastTickNs = rn_now_ns();
+    govActivity.lastTickNs = rn_now_ns();
     IOLockUnlock(govStatLock);
 
     IOLockLock(smuTableLock);
@@ -4063,40 +4042,20 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
         return;
     }
 
-    const uint64_t nowNs = rn_now_ns();
-    rn_navi33::smu_governor::Sample sample{};
     IOLockLock(govStatLock);
-    const uint64_t prevTickNs = govLastTickNs;
-    const uint64_t dtNs = (prevTickNs > 0ull && nowNs > prevTickNs)
-        ? (nowNs - prevTickNs)
-        : (static_cast<uint64_t>(rn_navi33::smu_governor::kTickMs) * 1000000ull);
-    govLastTickNs = nowNs;
-    if (govInFlight > 0u) {
-        const uint64_t lastAct = (govLastSubmitNs > govLastEopNs) ? govLastSubmitNs : govLastEopNs;
-        if (lastAct > 0ull && nowNs > lastAct && (nowNs - lastAct) >= 1500000000ull) {
-            govInFlight = 0u;
-            govBusySinceNs = 0ull;
-        } else if (govBusySinceNs > 0ull && nowNs > govBusySinceNs) {
-            govPeriodBusyNs += nowNs - govBusySinceNs;
-            govBusySinceNs = nowNs;
-        }
+    if (govActivity.needsFenceCheck(rn_now_ns())) {
+        IOLockUnlock(govStatLock);
+        checkNavi33GovFences();
+        IOLockLock(govStatLock);
     }
-    sample.dtNs = dtNs;
-    sample.busyNs = govPeriodBusyNs;
-    sample.submits = govPeriodSubmits;
-    sample.eops = govPeriodEops;
-    sample.submitDwords = govPeriodDwords;
+    const uint64_t nowNs = rn_now_ns();
+    auto sample = govActivity.sample(nowNs);
     sample.wakeBurst = __atomic_exchange_n(&govWakeBurstPending, false, __ATOMIC_ACQ_REL);
     if (sample.submits > 0u && sample.eops == 0u && sample.busyNs == 0ull) {
         navi33UtilWindow.recordPct(sample.dtNs, rn_navi33::smu_governor::detail::computeBusyPct(sample), nowNs);
     } else {
         navi33UtilWindow.record(sample.dtNs, sample.busyNs, nowNs);
     }
-    navi33PidUsage.onTick(nowNs);
-    govPeriodBusyNs = 0ull;
-    govPeriodSubmits = 0u;
-    govPeriodEops = 0u;
-    govPeriodDwords = 0ull;
     IOLockUnlock(govStatLock);
 
     bool stillEnabled = false;
@@ -4185,12 +4144,21 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
             publishNavi33VmTelemetry();
         }
         publishNavi33GfxPrio(false);
+        // Refresh the counters even when the clock tier stays unchanged.
+        changed = true;
     }
-    if (!govStopping && govStatLock && navi33GfxOff.enabled) {
-        IOLockLock(govStatLock);
-        const auto act = navi33GfxOff.tick(rn_now_ns());
-        IOLockUnlock(govStatLock);
-        if (act != rn_navi33::power::GfxOffAction::None) applyGfxOffAction(act);
+    // Serialize Allow with the pre-doorbell Disallow. Never delay the timer
+    // behind a submit waiting for space on the ring.
+    if (!govStopping && queueLock && govActivity.gfxOff.enabled && IOLockTryLock(queueLock)) {
+        // A late IRQ after a fence correction must never power-gate a newer
+        // job. Check all engines, including SDMA and VCN, before allowing it.
+        if (!navi33UnconfirmedDmaOnClose && !navi33MesResetFailed && clientsIdleLocked()) {
+            IOLockLock(govStatLock);
+            const auto act = govActivity.gfxOff.tick(rn_now_ns());
+            IOLockUnlock(govStatLock);
+            if (act != rn_navi33::power::GfxOffAction::None) applyGfxOffAction(act);
+        }
+        IOLockUnlock(queueLock);
     }
     if (changed) {
         publishNavi33SmuGov();
@@ -7611,6 +7579,7 @@ public:
                 CompletionWait bindIrq = needMux ? completionWait(true) : CompletionWait{};
                 bool waitedForVmid = false;
                 IOReturn bindRc = kIOReturnSuccess;
+                if (gpuOwner->navi33Card && clientPid <= 0) captureClientCreator();
                 const bool trackDispWaiting = isDisplayGfx && gpuOwner->navi33GfxPrioEnabled;
                 if (trackDispWaiting) __atomic_add_fetch(&gpuOwner->displayGfxWaiting, 1u, __ATOMIC_ACQ_REL);
                 for (;;) {
@@ -7684,6 +7653,9 @@ public:
                 // The graphics block stays awake until the wait returns. Navi 33 asked the
                 // SMU to disallow GFXOFF at boot, so it does not need this.
                 if (!gpuOwner->navi33Card) rn_gc_safe_mode(&gpuOwner->gpu, 1);
+                // SDMA and VCN use separate traps, not CP EOP interrupts.
+                if (gpuOwner->navi33Card && rn_navi33::smu_governor::tracksCp(targetRing))
+                    gpuOwner->beginNavi33GovSubmit();
                 int r = sdma ? rn_navi33_sdma_submit_ib(&gpuOwner->gpu, &gpuOwner->navi33SdmaQueue, chain[0].va, chain[0].dwords,
                                                         gpuOwner->bos[fenceIdx].gpuVa + 24, seq, submitVmid,
                                                         gpuOwner->navi33IrqOwner ? 1 : 0)
@@ -7715,21 +7687,16 @@ public:
                     }
                     else seqSubmitted = seq;
                 }   // taken under the queue lock, in the order the packets reach the ring
+                if (gpuOwner->navi33Card) {
+                    uint32_t totalDwords = 0u;
+                    for (uint32_t i = 0u; i < ibCount; i++) totalDwords += chain[i].dwords;
+                    gpuOwner->finishNavi33GovSubmit(targetRing, r == 0, totalDwords, clientPid, clientCreator);
+                }
                 IOLockUnlock(gpuOwner->queueLock);
                 if (trackDispWaiting) __atomic_sub_fetch(&gpuOwner->displayGfxWaiting, 1u, __ATOMIC_ACQ_REL);
                 if (r == 0 && isDisplayGfx) {
                     __atomic_store_n(&gpuOwner->lastDisplayGfxSubmitNs, rn_now_ns(), __ATOMIC_RELEASE);
                     __atomic_add_fetch(&gpuOwner->gfxPrioDisplaySubmits, 1u, __ATOMIC_RELAXED);
-                }
-                if (r == 0 && gpuOwner->navi33Card) {
-                    if (clientPid <= 0) captureClientCreator();
-                    const uint32_t ringId = sdma ? 3u : (vcn ? 2u : (gfx ? 1u : 0u));
-                    gpuOwner->recordNavi33EngineSubmit(ringId, clientPid, clientCreator);
-                    if (!vcn) {
-                        uint32_t totalDwords = 0u;
-                        for (uint32_t i = 0u; i < ibCount; i++) totalDwords += chain[i].dwords;
-                        gpuOwner->recordNavi33GovSubmit(totalDwords, clientPid, clientCreator);
-                    }
                 }
                 if (r == 0) {
                     bool touchedSharedOut = false;
@@ -8868,17 +8835,33 @@ int RedNaviProbe::resetNavi33Ring(uint32_t ring, uint32_t info[4]) {
     return 0;
 }
 
+bool RedNaviProbe::clientsIdleLocked() const {
+    for (uint32_t i = 0; i < kMaxClients; ++i) {
+        if (clients[i] && !clients[i]->gpuIdleLocked()) return false;
+    }
+    return true;
+}
+
+void RedNaviProbe::checkNavi33GovFences() {
+    // Ring read pointers may advance before execution ends. Only use the
+    // writeback fences, keeping queueLock through the accounting correction
+    // so no new submit or client teardown can invalidate the observation.
+    if (!queueLock || !IOLockTryLock(queueLock)) return;
+    if (!navi33UnconfirmedDmaOnClose && !navi33MesResetFailed && clientsIdleLocked()) {
+        IOLockLock(govStatLock);
+        govActivity.reconcileIdle(rn_now_ns());
+        IOLockUnlock(govStatLock);
+    }
+    IOLockUnlock(queueLock);
+}
+
 bool RedNaviProbe::drainAllInFlightFences(uint32_t timeoutMs) {
     if (!queueLock) return true;
     const uint64_t startNs = rn_now_ns();
     const uint64_t limitNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
     for (;;) {
-        bool allIdle = true;
         IOLockLock(queueLock);
-        for (uint32_t i = 0; i < kMaxClients; i++) {
-            IOAccelRedNaviClient *c = clients[i];
-            if (c && !c->gpuIdleLocked()) { allIdle = false; break; }
-        }
+        const bool allIdle = clientsIdleLocked();
         IOLockUnlock(queueLock);
         if (allIdle) return true;
         if (rn_now_ns() - startNs >= limitNs) return false;
@@ -15735,7 +15718,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_hang_reset", &v, sizeof(v))) navi33HangResetEnabled = (v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_asic_reset", &v, sizeof(v))) { navi33AsicResetEnabled = (v == 1 || v == 2); navi33AsicResetPreferBaco = (v == 2); } }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_multipipe", &v, sizeof(v))) navi33MultipipeEnabled = (v == 1); }
-    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gfxoff", &v, sizeof(v))) navi33GfxOff.init(v == 1); }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_gfxoff", &v, sizeof(v))) govActivity.gfxOff.init(v == 1); }
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_navi33_pm_suspend", &v, sizeof(v))) navi33PmSuspendEnabled = (v == 1); }
     rn_compute_lock_init();
     rn_vcn4_lock_init();
