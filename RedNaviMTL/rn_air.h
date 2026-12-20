@@ -327,6 +327,22 @@ int rn_air_translate_render_linked(const char *dir,
     rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
     rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
     char *err, size_t errlen);
+// Optional native graphics ABI. Same owned bytes as compute, but mip_count must be zero.
+// Free each data pointer with free(). A pair returns [vertex set 0, fragment set 1].
+int rn_air_translate_graphics_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry,
+    const rn_air_const *consts, unsigned nconsts, const rn_air_render_state *rs, rn_air_kernel_info *info,
+    uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *out, char *err, size_t errlen);
+int rn_air_translate_render_resources(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    rn_air_compute_resources out[2], char *err, size_t errlen);
 
 // Unified multi-stage Set 0 stage tag in `metal_index >> RN_AIR_STAGE_SHIFT`:
 // 0 = vertex/eval/kernel, 1 = fragment, 2 = object, 3 = mesh.
@@ -450,7 +466,7 @@ uint32_t rn_air_probe_caps(const char *dir);
 int rn_air_stage_for_prewarm(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
 // One descriptor a SPIR-V module reads: the set, the binding, and how many descriptors of it (0 when the array has no fixed length).
-typedef struct { uint32_t set; uint32_t binding; uint32_t count; uint32_t input_attachment_index; } rn_air_descriptor;   // input_attachment_index: the InputAttachmentIndex decoration, UINT32_MAX when absent
+typedef struct { uint32_t set; uint32_t binding; uint32_t count; uint32_t input_attachment_index; uint32_t storage_class; } rn_air_descriptor;   // input_attachment_index: the InputAttachmentIndex decoration, UINT32_MAX when absent
 // The descriptors a SPIR-V module reads, one by one.
 //
 // The plug-in binds one descriptor per binding: the resources of the vertex stage in set 0, those of the fragment stage in set 1, and the colour inputs of a

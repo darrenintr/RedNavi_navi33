@@ -81,6 +81,17 @@ typedef int (*translate_render_linked_fn)(
     const rn_air_dynamic_library *, uint32_t, const rn_air_dynamic_library *, uint32_t,
     rn_air_kernel_info *, uint32_t **, size_t *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_render_linked_fn g_translate_render_linked;
+typedef int (*translate_graphics_stage_fn)(int, const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_render_state *, rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
+static translate_graphics_stage_fn g_graphics_stage;
+typedef int (*translate_render_resources_fn)(
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const void *, size_t, const char *, const rn_air_const *, unsigned,
+    const rn_air_render_state *,
+    const rn_air_linked_function *, uint32_t, const rn_air_linked_function *, uint32_t,
+    const rn_air_dynamic_library *, uint32_t, const rn_air_dynamic_library *, uint32_t,
+    rn_air_kernel_info *, uint32_t **, size_t *, rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
+static translate_render_resources_fn g_render_resources;
 typedef int (*func_table_handles_fn)(const rn_air_linked_function *, uint32_t, uint32_t *, char *, size_t);
 static func_table_handles_fn g_func_table_handles;
 typedef int (*translate_tess_fn)(const rn_air_stage_input *, const rn_air_stage_input *, const rn_air_render_state *,
@@ -329,6 +340,8 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_compute_linked = (translate_linked_fn)dlsym(lib, "rn_air_translate_compute_linked_v1");
     g_dynamic_library_info = (dynamic_library_info_fn)dlsym(lib, "rn_air_dynamic_library_info_v1");
     g_translate_compute_dynamic = (translate_dynamic_fn)dlsym(lib, "rn_air_translate_compute_dynamic_v1");
+    g_graphics_stage = (translate_graphics_stage_fn)dlsym(lib, "rn_air_translate_graphics_stage_v1");
+    g_render_resources = (translate_render_resources_fn)dlsym(lib, "rn_air_translate_render_resources_v1");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
     g_translate_render_dynamic = (translate_render_dynamic_fn)dlsym(lib, "rn_air_translate_render_dynamic_v1");
     g_translate_render_linked = (translate_render_linked_fn)dlsym(lib, "rn_air_translate_render_linked_v1");
@@ -935,7 +948,9 @@ static int translate_once(unsigned stage, const void *bitcode, size_t bytes, con
         info->required_subgroup_size = 0;
         info->requires_full_subgroups = 0;
     }
-    if (blob && g_translate_compute_resources)
+    if (blob && stage != RN_AIR_KERNEL && g_graphics_stage)
+        return g_graphics_stage(stage, bitcode, bytes, entry, consts, nconsts, rs, info, spirv, spirv_bytes, blob, err, errlen);
+    if (blob && stage == RN_AIR_KERNEL && g_translate_compute_resources)
         return g_translate_compute_resources(bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, blob, err, errlen);
     return rs ? g_translate_rp(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
               : ntgs ? g_translate_tg(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
@@ -973,6 +988,11 @@ static void resources_clear(rn_air_compute_resources *res) {
     memset(res, 0, sizeof(*res));
 }
 
+// Validate before a cache can retain malformed bytes or discard a resource as empty.
+static int graphics_resources_ok(const rn_air_compute_resources *res) {
+    return !res->mip_count && (res->size != 0) == (res->data != NULL) && res->size <= ((size_t)64 << 20);
+}
+
 static int translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen, int offline_staging, rn_air_compute_resources *blob) {
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
@@ -985,13 +1005,16 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     const char *wdir = NULL, *rdir = NULL;
     if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
     const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
-    const int cache_resources = blob && g_translate_compute_resources && simulator_resource_cache_enabled();
+    const int graphics_resources = blob && stage != RN_AIR_KERNEL && g_graphics_stage;
+    const int compute_resources = blob && stage == RN_AIR_KERNEL && g_translate_compute_resources;
+    const int cache_resources = graphics_resources || (compute_resources && simulator_resource_cache_enabled());
     uint64_t key = 0;
     if (use_memory_cache || wdir || rdir) {
         key = cache_key(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs);
         // Only the resource entry point can certify that no sidecar is
         // needed. Plain stage results must never satisfy a resource request.
-        if (blob && g_translate_compute_resources) key = rn_air_hash(key, "CR01", 4);
+        if (compute_resources) key = rn_air_hash(key, "CR01", 4);
+        if (graphics_resources) key = rn_air_hash(key, "GS01", 4);
         if (use_memory_cache && memory_cache_load(key, info, spirv, spirv_bytes, cache_resources ? blob : NULL)) return 0;
         if ((wdir && cache_load(wdir, key, info, spirv, spirv_bytes)) ||
             (rdir && cache_load(rdir, key, info, spirv, spirv_bytes))) {
@@ -1056,6 +1079,7 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
                         wcount = out;
                         rn_log("AIR %s: function constant %s ignored: not declared by this function", entry, name);
                     }
+                    resources_clear(blob);
                     rc = translate_once((unsigned)stage, bitcode, bytes, entry, wcount ? work : NULL, wcount, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen, blob);
                     if (!rc) { if (err && errlen) err[0] = '\0'; break; }
                 }
@@ -1069,6 +1093,12 @@ static int translate_stage_tg(const char *dir, int stage, const void *bitcode, s
         g_free(*spirv, *spirv_bytes);
         *spirv = NULL;
         *spirv_bytes = 0;
+        rc = 1;
+    }
+    if (!rc && graphics_resources && !graphics_resources_ok(blob)) {
+        snprintf(err, errlen, "invalid graphics constant data");
+        g_free(*spirv, *spirv_bytes);
+        *spirv = NULL; *spirv_bytes = 0;
         rc = 1;
     }
     if (rc) resources_clear(blob);
@@ -1185,6 +1215,18 @@ int rn_air_translate_compute_linked(const char *dir, const void *bitcode, size_t
     uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *blob, char *err, size_t errlen) {
     return rn_air_translate_compute_dynamic(dir, bitcode, bytes, entry, consts, nconsts, tgs, ntgs,
         links, nlinks, NULL, 0, info, spirv, spirv_bytes, blob, err, errlen);
+}
+
+int rn_air_translate_graphics_stage(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry,
+    const rn_air_const *consts, unsigned nconsts, const rn_air_render_state *rs, rn_air_kernel_info *info,
+    uint32_t **spirv, size_t *spirv_bytes, rn_air_compute_resources *out, char *err, size_t errlen) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out || (stage != RN_AIR_VERTEX && stage != RN_AIR_FRAGMENT)) {
+        snprintf(err, errlen, "expected a graphics stage and resource output");
+        return 1;
+    }
+    return translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, rs,
+                              info, spirv, spirv_bytes, err, errlen, 0, out);
 }
 
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
@@ -1354,32 +1396,57 @@ static uint64_t render_pair_key(
     return h;
 }
 
-int rn_air_translate_render_pair(const char *dir,
+int rn_air_translate_render_resources(const char *dir,
     const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
     const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
     const rn_air_render_state *rs,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
     rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
     rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
-    char *err, size_t errlen) {
+    rn_air_compute_resources out[2], char *err, size_t errlen) {
+    if (out) memset(out, 0, 2 * sizeof(*out));
+    *vs_spirv = *fs_spirv = NULL;
+    *vs_spirv_bytes = *fs_spirv_bytes = 0;
     if (load(dir, err, errlen)) return 1;
-    if (!g_translate_pair) {
+    const int extended = out && g_render_resources;
+    const int linked = vs_nlinks || fs_nlinks || vs_nlibraries || fs_nlibraries || !fs_bitcode;
+    if ((vs_nlinks && !vs_links) || (fs_nlinks && !fs_links) ||
+        (vs_nlibraries && !vs_libraries) || (fs_nlibraries && !fs_libraries)) {
+        snprintf(err, errlen, "missing render links or libraries");
+        return 1;
+    }
+    if (linked && !extended)
+        return rn_air_translate_render_linked(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+            fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, vs_links, vs_nlinks, fs_links, fs_nlinks,
+            vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+            vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (!extended && !g_translate_pair) {
         snprintf(err, errlen, "the AIR translator library has no rn_air_translate_render_pair");
         return 1;
     }
     log_compositor_specialization(vs_entry, vs_consts, vs_nconsts);
-    log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
+    if (fs_bitcode) log_compositor_specialization(fs_entry, fs_consts, fs_nconsts);
     const char *wdir = NULL, *rdir = NULL;
-    if (g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
-    const int use_memory_cache = !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
+    if (!linked && g_translator_stamp) resolve_cache_dirs(&wdir, &rdir);
+    const int use_memory_cache = vs_bitcode && fs_bitcode && !getenv("RN_AIR_NO_CACHE") && !getenv("RN_AIR_NO_MEMORY_CACHE");
     uint64_t kbase = 0, vk = 0, fk = 0;
     if (use_memory_cache || wdir || rdir) {
         kbase = render_pair_key(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
                                 fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
+        if (extended) kbase = rn_air_hash(kbase, "GP01", 4);
+        if (linked) {
+            kbase = hash_links_and_libs(kbase, vs_links, vs_nlinks, vs_libraries, vs_nlibraries);
+            kbase = hash_links_and_libs(kbase, fs_links, fs_nlinks, fs_libraries, fs_nlibraries);
+        }
         vk = kbase ^ 1ull;
         fk = kbase ^ 2ull;
         if (use_memory_cache &&
-            memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
-            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) return 0;
+            memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, extended ? &out[0] : NULL)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, extended ? &out[1] : NULL)) return 0;
+            if (extended) resources_clear(&out[0]);
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
@@ -1403,11 +1470,12 @@ int rn_air_translate_render_pair(const char *dir,
     if (use_memory_cache) {
         flight = &g_compile_mu[kbase % (sizeof(g_compile_mu) / sizeof(g_compile_mu[0]))];
         pthread_mutex_lock(flight);
-        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, NULL)) {
-            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, NULL)) {
+        if (memory_cache_load(vk, vs_info, vs_spirv, vs_spirv_bytes, extended ? &out[0] : NULL)) {
+            if (memory_cache_load(fk, fs_info, fs_spirv, fs_spirv_bytes, extended ? &out[1] : NULL)) {
                 pthread_mutex_unlock(flight);
                 return 0;
             }
+            if (extended) resources_clear(&out[0]);
             rn_air_free(*vs_spirv, *vs_spirv_bytes);
             *vs_spirv = NULL; *vs_spirv_bytes = 0;
         }
@@ -1416,30 +1484,55 @@ int rn_air_translate_render_pair(const char *dir,
         if (vs_info) { vs_info->required_subgroup_size = 0; vs_info->requires_full_subgroups = 0; }
         if (fs_info) { fs_info->required_subgroup_size = 0; fs_info->requires_full_subgroups = 0; }
     }
-    int rc = g_translate_pair(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
-                              fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-                              rs, vs_info, vs_spirv, vs_spirv_bytes,
-                              fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
-    if (!rc && (vs_info->binding_count > RN_AIR_MAX_BINDINGS || fs_info->binding_count > RN_AIR_MAX_BINDINGS)) {
-        snprintf(err, errlen, "%s+%s reports too many AIR bindings (capacity %u)", vs_entry, fs_entry, RN_AIR_MAX_BINDINGS);
-        g_free(*vs_spirv, *vs_spirv_bytes);
-        g_free(*fs_spirv, *fs_spirv_bytes);
-        *vs_spirv = NULL; *vs_spirv_bytes = 0;
-        *fs_spirv = NULL; *fs_spirv_bytes = 0;
+    int rc = extended ? g_render_resources(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, vs_links, vs_nlinks, fs_links, fs_nlinks,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, out, err, errlen)
+        : g_translate_pair(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+            fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs,
+            vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (!rc && (vs_info->binding_count > RN_AIR_MAX_BINDINGS || (fs_bitcode && fs_info->binding_count > RN_AIR_MAX_BINDINGS))) {
+        snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
         rc = 1;
     }
-    if (!rc) {
+    if (!rc && extended && (!graphics_resources_ok(&out[0]) || !graphics_resources_ok(&out[1]) ||
+                            (!fs_bitcode && out[1].size))) {
+        snprintf(err, errlen, "invalid render constant data");
+        rc = 1;
+    }
+    if (rc) {
+        if (*vs_spirv) g_free(*vs_spirv, *vs_spirv_bytes);
+        if (*fs_spirv) g_free(*fs_spirv, *fs_spirv_bytes);
+        *vs_spirv = *fs_spirv = NULL;
+        *vs_spirv_bytes = *fs_spirv_bytes = 0;
+        if (out) { resources_clear(&out[0]); resources_clear(&out[1]); }
+    } else {
+        const rn_air_compute_resources *vr = extended && out[0].size ? &out[0] : NULL;
+        const rn_air_compute_resources *fr = extended && out[1].size ? &out[1] : NULL;
         if (use_memory_cache) {
-            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, NULL);
-            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, NULL);
+            memory_cache_store(vk, vs_info, *vs_spirv, *vs_spirv_bytes, vr);
+            memory_cache_store(fk, fs_info, *fs_spirv, *fs_spirv_bytes, fr);
         }
-        if (wdir && allow_disk_write()) {
+        // Disk entries cannot represent either payload. Never publish half a pair.
+        if (!vr && !fr && wdir && allow_disk_write()) {
             cache_store(wdir, vk, vs_info, *vs_spirv, *vs_spirv_bytes);
             cache_store(wdir, fk, fs_info, *fs_spirv, *fs_spirv_bytes);
         }
     }
     if (flight) pthread_mutex_unlock(flight);
     return rc;
+}
+
+int rn_air_translate_render_pair(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    char *err, size_t errlen) {
+    return rn_air_translate_render_resources(dir, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, NULL, err, errlen);
 }
 
 int rn_air_translate_render_dynamic(const char *dir,
@@ -1820,6 +1913,7 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
                         out[n].set = tbl[id].set;
                         out[n].binding = tbl[id].binding;
                         out[n].count = descCount;
+                        out[n].storage_class = sc;
                         out[n].input_attachment_index = tbl[id].set == 3 ? tbl[id].inputIdx : (uint32_t)-1;
                         n++;
                     }
@@ -1847,6 +1941,7 @@ unsigned rn_air_spirv_descriptors(const uint32_t *spirv, size_t bytes, rn_air_de
                     out[n].set = set;
                     out[n].binding = binding;
                     out[n].count = spirv_count(spirv, words, ptr[3]);
+                    out[n].storage_class = sc;
                     out[n].input_attachment_index = set == 3 ? spirv_decoration(spirv, words, id, RN_SPIRV_DECORATION_INPUT_ATTACHMENT_INDEX) : (uint32_t)-1;
                     n++;
                 }
@@ -1890,7 +1985,7 @@ static int spirv_trace_sampler(spirv_compare_scan *c, uint32_t id, unsigned dept
             if (set == (uint32_t)-1 || binding == (uint32_t)-1) return 0;
             for (unsigned k = 0; k < c->n; k++) if (c->out[k].set == set && c->out[k].binding == binding) return 1;
             if (c->n >= c->max) return 0;
-            c->out[c->n++] = (rn_air_descriptor){set, binding, 1, (uint32_t)-1};
+            c->out[c->n++] = (rn_air_descriptor){set, binding, 1, (uint32_t)-1, RN_SPIRV_SC_UNIFORM_CONSTANT};
             return 1;
         }
         if (c->kind[id] == 2) {                      // a parameter: every call of its function passes a sampler that must be traced

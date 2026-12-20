@@ -103,4 +103,36 @@ int rn_air_translate_compute_resources(const void *bitcode, size_t length, const
     return emit_fixture(RN_FIXTURE_MARKER + 10, info, spirv, bytes);
 }
 
+#if RN_FIXTURE_MARKER == 1
+int rn_air_translate_graphics_stage_v1(int stage, const void *code, size_t len, const char *entry,
+    const rn_air_const *fc, unsigned nfc, const rn_air_render_state *rs,
+    rn_air_kernel_info *info, uint32_t **spirv, size_t *bytes, rn_air_compute_resources *out, char *err, size_t cap) {
+    (void)entry; (void)fc; (void)nfc; (void)rs; (void)err; (void)cap;
+    if (getenv("RN_AIR_TEST_DENY_RESOURCE_TRANSLATION")) return 1;
+    if (len && *(const unsigned char *)code) {
+        out->data = malloc(1);
+        if (!out->data) return 1;
+        *(unsigned char *)out->data = (unsigned char)stage;
+        out->size = 1;
+        out->binding = 2;
+    }
+    return emit_fixture(30 + stage, info, spirv, bytes);
+}
+
+int rn_air_translate_render_resources_v1(
+    const void *v, size_t nv, const char *ve, const rn_air_const *vc, unsigned nvc,
+    const void *f, size_t nf, const char *fe, const rn_air_const *fc, unsigned nfc, const rn_air_render_state *rs,
+    const rn_air_linked_function *vl, unsigned nvl, const rn_air_linked_function *fl, unsigned nfl,
+    const rn_air_dynamic_library *vd, unsigned nvd, const rn_air_dynamic_library *fd, unsigned nfd,
+    rn_air_kernel_info *vi, uint32_t **vs, size_t *vb, rn_air_kernel_info *fi, uint32_t **fs, size_t *fb,
+    rn_air_compute_resources out[2], char *err, size_t cap) {
+    (void)vl; (void)nvl; (void)fl; (void)nfl; (void)vd; (void)nvd; (void)fd; (void)nfd;
+    if (rn_air_translate_graphics_stage_v1(RN_AIR_VERTEX, v, nv, ve, vc, nvc, NULL, vi, vs, vb, out, err, cap)) return 1;
+    if (rn_air_translate_graphics_stage_v1(RN_AIR_FRAGMENT, f, nf, fe, fc, nfc, rs, fi, fs, fb, out + 1, err, cap)) return 1;
+    // A malformed second stage must invalidate both results without poisoning either cache entry.
+    if (nf && *(const unsigned char *)f == 2) out[1].mip_count = 1;
+    return 0;
+}
+#endif
+
 void rn_air_free(uint32_t *spirv, size_t bytes) { (void)bytes; free(spirv); }

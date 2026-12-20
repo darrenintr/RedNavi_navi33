@@ -89,6 +89,44 @@ static void translate(const char *dir, unsigned char input, int mode, uint32_t w
     free(resources.data);
 }
 
+static void test_graphics_resources(const char *dir) {
+    const unsigned char v = 1;
+    rn_air_kernel_info info[2] = {0};
+    rn_air_compute_resources r[2];
+    uint32_t *spv[2] = {0};
+    size_t bytes[2] = {0};
+    char err[256] = "";
+    const unsigned before = count_spv_files(getenv("RN_AIR_CACHE_DIR"));
+    for (unsigned run = 0; run < 3; run++) {
+        const unsigned char f = run == 0 ? 2 : 1;
+        if (run == 2) assert(setenv("RN_AIR_TEST_DENY_RESOURCE_TRANSLATION", "1", 1) == 0);
+        int rc = rn_air_translate_render_resources(dir, &v, 1, "vs", NULL, 0, &f, 1, "fs", NULL, 0,
+            NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0, info, spv, bytes, info + 1, spv + 1, bytes + 1,
+            r, err, sizeof(err));
+        if (!run) {
+            assert(rc && !spv[0] && !spv[1] && !bytes[0] && !bytes[1]);
+            assert(!r[0].data && !r[1].data && !r[0].size && !r[1].size && !r[1].mip_count);
+            continue;
+        }
+        assert(!rc);
+        for (unsigned s = 0; s < 2; s++) {
+            assert(spv[s][1] == 31 + s && r[s].size == 1 && r[s].binding == 2);
+            assert(*(unsigned char *)r[s].data == 1 + s);
+            *(unsigned char *)r[s].data = 0;
+            free(r[s].data);
+            rn_air_free(spv[s], bytes[s]);
+        }
+        assert(!rn_air_translate_graphics_stage(dir, RN_AIR_FRAGMENT, &f, 1, "fs", NULL, 0, NULL,
+            info, spv, bytes, r, err, sizeof(err)));
+        assert(spv[0][1] == 32 && r[0].size == 1 && *(unsigned char *)r[0].data == RN_AIR_FRAGMENT);
+        free(r[0].data);
+        rn_air_free(spv[0], bytes[0]);
+    }
+    assert(unsetenv("RN_AIR_TEST_DENY_RESOURCE_TRANSLATION") == 0);
+    assert(count_spv_files(getenv("RN_AIR_CACHE_DIR")) == before);
+    puts("AIR graphics resources: independent cached copies, rollback and no partial disk entries PASS");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     if (!strcmp(argv[1], "populate")) {
@@ -118,6 +156,7 @@ int main(int argc, char **argv) {
         assert(!spirv && !bytes && strstr(error, "64-slot AIR translator ABI"));
         puts("AIR rejected a translator without a matching layout before translation");
     } else if (!strcmp(argv[1], "resources")) {
+        test_graphics_resources(argv[2]);
         translate(argv[2], 1, plain, 1, 0);
         translate(argv[2], 1, resource, 11, 1);
         translate(argv[2], 1, resource, 11, 1);
