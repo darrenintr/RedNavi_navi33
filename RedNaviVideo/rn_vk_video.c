@@ -312,6 +312,7 @@ struct rn_vk_video_ctx {
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR owned_vm1;
     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR owned_vp9;
     size_t            host_addr_align, host_size_align;
+    size_t            non_coherent_atom_size;
 
     // Direct persistent-host-import Vulkan transfer dispatch
     bool              direct_xfer_ready;
@@ -730,25 +731,32 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
 
     bool has_ext_host = false;
     for (uint32_t i = 0; i < enabled_ext_count; i++) {
-        if (strcmp(enabled_exts[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) continue;
-        has_ext_host = true;
+        if (!strcmp(enabled_exts[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            has_ext_host = true;
+            break;
+        }
+    }
+    {
         PFN_vkGetPhysicalDeviceProperties2 get = (PFN_vkGetPhysicalDeviceProperties2)
             ctx->gipa(ctx->vk_inst, "vkGetPhysicalDeviceProperties2");
-        if (!get) break;
-        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
-        };
-        VkPhysicalDeviceProperties2 props = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &host,
-        };
-        get(ctx->vk_pd, &props);
-        if (host.minImportedHostPointerAlignment <= SIZE_MAX &&
-            props.properties.limits.minMemoryMapAlignment <= SIZE_MAX) {
-            ctx->host_addr_align = (size_t)host.minImportedHostPointerAlignment;
-            ctx->host_size_align = (size_t)props.properties.limits.minMemoryMapAlignment;
+        if (get) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceProperties2 props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = has_ext_host ? &host : NULL,
+            };
+            get(ctx->vk_pd, &props);
+            if (props.properties.limits.nonCoherentAtomSize <= SIZE_MAX)
+                ctx->non_coherent_atom_size = (size_t)props.properties.limits.nonCoherentAtomSize;
+            if (has_ext_host &&
+                host.minImportedHostPointerAlignment <= SIZE_MAX &&
+                props.properties.limits.minMemoryMapAlignment <= SIZE_MAX) {
+                ctx->host_addr_align = (size_t)host.minImportedHostPointerAlignment;
+                ctx->host_size_align = (size_t)props.properties.limits.minMemoryMapAlignment;
+            }
         }
-        break;
     }
 
     const char *direct_env = getenv("RN_VIDEO_DIRECT_DOWNLOAD");
@@ -2367,11 +2375,18 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
                 &hy, &huv, has_vram ? &vy : NULL, has_vram ? &vuv : NULL);
             if (brc == 0) {
                 if (!s->xfer_bounce_coherent && ctx->vkInvalidateMappedMemoryRanges) {
+                    VkDeviceSize inv_size = VK_WHOLE_SIZE;
+                    if (ctx->non_coherent_atom_size > 0) {
+                        size_t atom = ctx->non_coherent_atom_size;
+                        size_t aligned = ((total_bytes + atom - 1u) / atom) * atom;
+                        if (aligned >= total_bytes && aligned < s->xfer_bounce_size)
+                            inv_size = (VkDeviceSize)aligned;
+                    }
                     VkMappedMemoryRange rng = {
                         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                         .memory = s->xfer_bounce_mem,
                         .offset = 0,
-                        .size = VK_WHOLE_SIZE,
+                        .size = inv_size,
                     };
                     ctx->vkInvalidateMappedMemoryRanges(ctx->vk_dev, 1, &rng);
                 }
@@ -2553,14 +2568,20 @@ int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
 
     size_t need = sample_size + AV_INPUT_BUFFER_PADDING_SIZE;
     if (need > session->pkt_cap) {
-        uint8_t *nb = (uint8_t *)realloc(session->pkt_buf, need);
+        size_t grow = session->pkt_cap > 0 ? session->pkt_cap : 65536u;
+        while (grow < need) {
+            if (grow > SIZE_MAX / 2u) { grow = need; break; }
+            grow *= 2u;
+        }
+        if (grow <= SIZE_MAX - 4095u) grow = (grow + 4095u) & ~(size_t)4095u;
+        uint8_t *nb = (uint8_t *)realloc(session->pkt_buf, grow);
         if (!nb) {
             pthread_mutex_unlock(&session->lock);
             if (opaque_release) opaque_release(frame_opaque);
             return -ENOMEM;
         }
         session->pkt_buf = nb;
-        session->pkt_cap = need;
+        session->pkt_cap = grow;
     }
     memcpy(session->pkt_buf, sample_data, sample_size);
     memset(session->pkt_buf + sample_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);

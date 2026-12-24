@@ -1752,6 +1752,23 @@ static void rn_vt_schedule_decoder_registration(void) {
 @implementation RNVTEncWeakBox
 @end
 
+#define RN_VT_ENC_INFLIGHT_CAP 4u
+
+typedef struct {
+    void               *sourceFrameRefCon;
+    const void         *outputHandler;
+    CMTimeScale         timeScale;
+    CMTime              duration;
+    CVImageBufferRef    retainedRgbBuffer; // kept read-only locked while async GPU-CSC reads it
+} rn_vt_enc_inflight_t;
+
+typedef struct {
+    CMSampleBufferRef   sbuf;
+    void               *sourceFrameRefCon;
+    const void         *outputHandler;
+    OSStatus            status;
+} rn_vt_enc_delivery_t;
+
 @interface RedNaviVTEncodeSession : NSObject {
 @public
     rn_vk_venc_session_t *_encSession;
@@ -1771,6 +1788,9 @@ static void rn_vt_schedule_decoder_registration(void) {
     size_t                _lpCap;
     uint8_t              *_nv12Scratch;
     size_t                _nv12ScratchCap;
+    rn_vt_enc_inflight_t  _inflight[RN_VT_ENC_INFLIGHT_CAP];
+    uint32_t              _inflightHead;
+    uint32_t              _inflightCount;
     BOOL                  _realTime;
     BOOL                  _hasDataRateLimit;
     BOOL                  _allowReordering;
@@ -1779,6 +1799,79 @@ static void rn_vt_schedule_decoder_registration(void) {
     atomic_int            _invalidated;
 }
 @end
+
+static void rn_vt_enc_release_inflight_entry(rn_vt_enc_inflight_t *e) {
+    if (e->retainedRgbBuffer) {
+        CVPixelBufferUnlockBaseAddress(e->retainedRgbBuffer, kCVPixelBufferLock_ReadOnly);
+        CFRelease(e->retainedRgbBuffer);
+        e->retainedRgbBuffer = NULL;
+    }
+    if (e->outputHandler) {
+        _Block_release(e->outputHandler);
+        e->outputHandler = NULL;
+    }
+    e->sourceFrameRefCon = NULL;
+}
+
+static void rn_vt_enc_discard_inflight_locked(RedNaviVTEncodeSession *s) {
+    while (s->_inflightCount > 0u) {
+        rn_vt_enc_inflight_t *e = &s->_inflight[s->_inflightHead];
+        rn_vt_enc_release_inflight_entry(e);
+        s->_inflightHead = (s->_inflightHead + 1u) % RN_VT_ENC_INFLIGHT_CAP;
+        s->_inflightCount--;
+    }
+}
+
+static void rn_vt_enc_pop_inflight_meta(RedNaviVTEncodeSession *s, rn_vt_enc_inflight_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (s->_inflightCount == 0u) return;
+    *out = s->_inflight[s->_inflightHead];
+    memset(&s->_inflight[s->_inflightHead], 0, sizeof(s->_inflight[s->_inflightHead]));
+    s->_inflightHead = (s->_inflightHead + 1u) % RN_VT_ENC_INFLIGHT_CAP;
+    s->_inflightCount--;
+}
+
+static void rn_vt_enc_push_inflight_meta(RedNaviVTEncodeSession *s,
+                                         void *sourceFrameRefCon,
+                                         VTCompressionOutputHandler outputHandler,
+                                         CMTimeScale timeScale,
+                                         CMTime duration,
+                                         CVImageBufferRef rgbBufferToRetain) {
+    if (s->_inflightCount >= RN_VT_ENC_INFLIGHT_CAP) return;
+    const uint32_t tail = (s->_inflightHead + s->_inflightCount) % RN_VT_ENC_INFLIGHT_CAP;
+    rn_vt_enc_inflight_t *e = &s->_inflight[tail];
+    e->sourceFrameRefCon = sourceFrameRefCon;
+    e->outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
+    e->timeScale = timeScale;
+    e->duration = duration;
+    if (rgbBufferToRetain) {
+        CFRetain(rgbBufferToRetain);
+        CVPixelBufferLockBaseAddress(rgbBufferToRetain, kCVPixelBufferLock_ReadOnly);
+        e->retainedRgbBuffer = rgbBufferToRetain;
+    } else {
+        e->retainedRgbBuffer = NULL;
+    }
+    s->_inflightCount++;
+}
+
+static void rn_vt_enc_dispatch_deliveries(const rn_vt_enc_delivery_t *deliveries,
+                                          uint32_t count,
+                                          VTCompressionOutputCallback outCb,
+                                          void *outRef) {
+    for (uint32_t i = 0u; i < count; i++) {
+        VTCompressionOutputHandler h = (__bridge VTCompressionOutputHandler)deliveries[i].outputHandler;
+        if (h) h(deliveries[i].status, 0, deliveries[i].sbuf);
+        else if (outCb) outCb(outRef, deliveries[i].sourceFrameRefCon, deliveries[i].status, 0, deliveries[i].sbuf);
+        if (deliveries[i].sbuf) CFRelease(deliveries[i].sbuf);
+        if (deliveries[i].outputHandler) _Block_release(deliveries[i].outputHandler);
+    }
+}
+
+static BOOL rn_vt_enc_async_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = (getenv("RN_VT_ENC_SYNC") != NULL) ? 0 : 1;
+    return cached != 0;
+}
 
 static void rn_vt_enc_sync(RedNaviVTEncodeSession *s, dispatch_block_t block) {
     if (!s || !s->_encodeQueue || !block) return;
@@ -1836,6 +1929,7 @@ static RedNaviVTEncodeSession *rn_vt_lookup_enc_session(const void *ref) {
         dispatch_sync(_encodeQueue, ^{});
     }
     if (_encSession) { rn_vk_venc_session_destroy(_encSession); _encSession = NULL; }
+    rn_vt_enc_discard_inflight_locked(self);
     if (_srcPool) { CVPixelBufferPoolRelease(_srcPool); _srcPool = NULL; }
     if (_fmtDesc) { CFRelease(_fmtDesc); _fmtDesc = NULL; }
     free(_annexbBuf); _annexbBuf = NULL;
@@ -2299,16 +2393,40 @@ static OSStatus rn_vt_encode_common(
     }
     CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     __block OSStatus st = noErr;
-    CMSampleBufferRef outSbufs[6] = { NULL };
-    CMSampleBufferRef *outSbufPtr = outSbufs;
-    __block uint32_t outSbufCount = 0u;
+    __block BOOL queuedAsync = NO;
+    rn_vt_enc_delivery_t deliveries[8];
+    memset(deliveries, 0, sizeof(deliveries));
+    rn_vt_enc_delivery_t *deliveriesPtr = deliveries;
+    __block uint32_t deliveryCount = 0u;
     __block VTCompressionOutputCallback outCb = NULL;
     __block void *outRef = NULL;
     rn_vt_enc_sync(s, ^{
         if (atomic_load(&s->_invalidated)) { st = kVTInvalidSessionErr; return; }
         if (s->_encSession && s->_cfg.bit_depth != bd) {
+            while (s->_inflightCount > 0u) {
+                rn_vk_venc_frame_out_t dfout;
+                memset(&dfout, 0, sizeof(dfout));
+                dfout.bitstream = s->_annexbBuf;
+                dfout.bitstream_cap = s->_annexbCap;
+                int got = rn_vk_venc_flush_next(s->_encSession, true, &dfout);
+                rn_vt_enc_inflight_t meta;
+                rn_vt_enc_pop_inflight_meta(s, &meta);
+                if (got > 0 && dfout.bitstream_size > 0 && deliveryCount < 8u) {
+                    OSStatus bSt = noErr;
+                    CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &dfout, meta.timeScale, meta.duration, &bSt);
+                    deliveriesPtr[deliveryCount].sbuf = sb;
+                    deliveriesPtr[deliveryCount].sourceFrameRefCon = meta.sourceFrameRefCon;
+                    deliveriesPtr[deliveryCount].outputHandler = meta.outputHandler;
+                    deliveriesPtr[deliveryCount].status = sb ? noErr : bSt;
+                    meta.outputHandler = NULL;
+                    deliveryCount++;
+                }
+                rn_vt_enc_release_inflight_entry(&meta);
+                if (got <= 0) break;
+            }
             rn_vk_venc_session_destroy(s->_encSession);
             s->_encSession = NULL;
+            rn_vt_enc_discard_inflight_locked(s);
             if (s->_fmtDesc) { CFRelease(s->_fmtDesc); s->_fmtDesc = NULL; }
         }
         if (!s->_encSession) {
@@ -2325,12 +2443,15 @@ static OSStatus rn_vt_encode_common(
         }
         s->_lastTimeScale = presentationTimeStamp.timescale;
         s->_lastDuration = duration;
+        outCb = s->_outputCallback;
+        outRef = s->_outputRefCon;
 
         rn_vk_venc_frame_out_t fout;
         memset(&fout, 0, sizeof(fout));
         fout.bitstream = s->_annexbBuf;
         fout.bitstream_cap = s->_annexbCap;
 
+        const BOOL useAsync = (s->_cfg.max_b_frames == 0u) && rn_vt_enc_async_enabled();
         int encRc = 0;
         if (isRgb) {
             // Fast path: route packed BGRA8/ARGB8 directly through VCN4 GPU compute CSC
@@ -2350,6 +2471,35 @@ static OSStatus rn_vt_encode_common(
             rgbin.rgb_alloc_size = allocSize;
             rgbin.pts = presentationTimeStamp.value;
             rgbin.force_keyframe = forceKey ? true : false;
+            if (useAsync) {
+                encRc = rn_vk_venc_submit_frame_rgb_async(s->_encSession, &rgbin, &fout);
+                if (encRc > 0 || (encRc < 0 && fout.bitstream_size > 0)) {
+                    rn_vt_enc_inflight_t meta;
+                    rn_vt_enc_pop_inflight_meta(s, &meta);
+                    if (fout.bitstream_size > 0 && deliveryCount < 8u) {
+                        OSStatus bSt = noErr;
+                        CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, meta.timeScale, meta.duration, &bSt);
+                        deliveriesPtr[deliveryCount].sbuf = sb;
+                        deliveriesPtr[deliveryCount].sourceFrameRefCon = meta.sourceFrameRefCon;
+                        deliveriesPtr[deliveryCount].outputHandler = meta.outputHandler;
+                        deliveriesPtr[deliveryCount].status = sb ? noErr : bSt;
+                        meta.outputHandler = NULL;
+                        deliveryCount++;
+                    }
+                    rn_vt_enc_release_inflight_entry(&meta);
+                }
+                if (encRc < 0) {
+                    st = kVTVideoEncoderMalfunctionErr;
+                    return;
+                }
+                const BOOL keepRgb = rn_vk_venc_session_uses_gpu_csc(s->_encSession) &&
+                                     ((((uintptr_t)rgb) & 4095u) == 0u);
+                rn_vt_enc_push_inflight_meta(s, sourceFrameRefCon, outputHandler,
+                                             presentationTimeStamp.timescale, duration,
+                                             keepRgb ? imageBuffer : NULL);
+                queuedAsync = YES;
+                return;
+            }
             if (rn_vk_venc_session_uses_gpu_csc(s->_encSession)) {
                 encRc = rn_vk_venc_encode_frame_rgb(s->_encSession, &rgbin, &fout);
             } else {
@@ -2402,19 +2552,49 @@ static OSStatus rn_vt_encode_common(
             }
             fin.pts = presentationTimeStamp.value;
             fin.force_keyframe = forceKey ? true : false;
+            if (useAsync) {
+                encRc = rn_vk_venc_submit_frame_async(s->_encSession, &fin, &fout);
+                if (encRc > 0 || (encRc < 0 && fout.bitstream_size > 0)) {
+                    rn_vt_enc_inflight_t meta;
+                    rn_vt_enc_pop_inflight_meta(s, &meta);
+                    if (fout.bitstream_size > 0 && deliveryCount < 8u) {
+                        OSStatus bSt = noErr;
+                        CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, meta.timeScale, meta.duration, &bSt);
+                        deliveriesPtr[deliveryCount].sbuf = sb;
+                        deliveriesPtr[deliveryCount].sourceFrameRefCon = meta.sourceFrameRefCon;
+                        deliveriesPtr[deliveryCount].outputHandler = meta.outputHandler;
+                        deliveriesPtr[deliveryCount].status = sb ? noErr : bSt;
+                        meta.outputHandler = NULL;
+                        deliveryCount++;
+                    }
+                    rn_vt_enc_release_inflight_entry(&meta);
+                }
+                if (encRc < 0) {
+                    st = kVTVideoEncoderMalfunctionErr;
+                    return;
+                }
+                rn_vt_enc_push_inflight_meta(s, sourceFrameRefCon, outputHandler,
+                                             presentationTimeStamp.timescale, duration, NULL);
+                queuedAsync = YES;
+                return;
+            }
             encRc = rn_vk_venc_encode_frame(s->_encSession, &fin, &fout);
         }
         if (encRc != 0 || (fout.bitstream_size == 0 && s->_cfg.max_b_frames == 0u)) {
             st = kVTVideoEncoderMalfunctionErr;
             return;
         }
-        if (fout.bitstream_size > 0 && outSbufCount < 6u) {
+        if (fout.bitstream_size > 0 && deliveryCount < 8u) {
             OSStatus bSt = noErr;
             CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, presentationTimeStamp.timescale, duration, &bSt);
             if (!sb) { st = bSt; return; }
-            outSbufPtr[outSbufCount++] = sb;
+            deliveriesPtr[deliveryCount].sbuf = sb;
+            deliveriesPtr[deliveryCount].sourceFrameRefCon = sourceFrameRefCon;
+            deliveriesPtr[deliveryCount].outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
+            deliveriesPtr[deliveryCount].status = noErr;
+            deliveryCount++;
         }
-        while (s->_cfg.max_b_frames > 0u && outSbufCount < 6u) {
+        while (s->_cfg.max_b_frames > 0u && deliveryCount < 8u) {
             memset(&fout, 0, sizeof(fout));
             fout.bitstream = s->_annexbBuf;
             fout.bitstream_cap = s->_annexbCap;
@@ -2424,21 +2604,19 @@ static OSStatus rn_vt_encode_common(
             OSStatus bSt = noErr;
             CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, presentationTimeStamp.timescale, duration, &bSt);
             if (!sb) { st = bSt; return; }
-            outSbufPtr[outSbufCount++] = sb;
+            deliveriesPtr[deliveryCount].sbuf = sb;
+            deliveriesPtr[deliveryCount].sourceFrameRefCon = sourceFrameRefCon;
+            deliveriesPtr[deliveryCount].outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
+            deliveriesPtr[deliveryCount].status = noErr;
+            deliveryCount++;
         }
-        outCb = s->_outputCallback;
-        outRef = s->_outputRefCon;
     });
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-    if (st == noErr) {
-        if (infoFlagsOut) *infoFlagsOut = 0;
-        for (uint32_t i = 0; i < outSbufCount; i++) {
-            if (outputHandler) outputHandler(noErr, 0, outSbufs[i]);
-            else if (outCb) outCb(outRef, sourceFrameRefCon, noErr, 0, outSbufs[i]);
-            CFRelease(outSbufs[i]);
-        }
-    } else {
-        for (uint32_t i = 0; i < outSbufCount; i++) CFRelease(outSbufs[i]);
+    if (deliveryCount > 0u) {
+        rn_vt_enc_dispatch_deliveries(deliveries, deliveryCount, outCb, outRef);
+    }
+    if (st == noErr && infoFlagsOut) {
+        *infoFlagsOut = queuedAsync ? kVTEncodeInfo_Asynchronous : 0;
     }
     return st;
 }
@@ -2557,8 +2735,9 @@ static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef 
     RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
     if (s) {
         if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
-        CMSampleBufferRef flushed[8] = { NULL };
-        CMSampleBufferRef *flushedPtr = flushed;
+        rn_vt_enc_delivery_t flushed[8];
+        memset(flushed, 0, sizeof(flushed));
+        rn_vt_enc_delivery_t *flushedPtr = flushed;
         __block uint32_t flushedCount = 0u;
         __block VTCompressionOutputCallback outCb = NULL;
         __block void *outRef = NULL;
@@ -2570,18 +2749,42 @@ static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef 
                 fout.bitstream = s->_annexbBuf;
                 fout.bitstream_cap = s->_annexbCap;
                 int got = rn_vk_venc_flush_next(s->_encSession, true, &fout);
-                if (got <= 0 || fout.bitstream_size == 0) break;
-                CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, s->_lastTimeScale, s->_lastDuration, NULL);
-                if (!sb) break;
-                flushedPtr[flushedCount++] = sb;
+                rn_vt_enc_inflight_t meta;
+                memset(&meta, 0, sizeof(meta));
+                const BOOL hadMeta = (s->_inflightCount > 0u);
+                if (hadMeta) rn_vt_enc_pop_inflight_meta(s, &meta);
+                if (got <= 0) {
+                    if (hadMeta) {
+                        if (got < 0 && flushedCount < 8u) {
+                            flushedPtr[flushedCount].sbuf = NULL;
+                            flushedPtr[flushedCount].sourceFrameRefCon = meta.sourceFrameRefCon;
+                            flushedPtr[flushedCount].outputHandler = meta.outputHandler;
+                            flushedPtr[flushedCount].status = kVTVideoEncoderMalfunctionErr;
+                            meta.outputHandler = NULL;
+                            flushedCount++;
+                        }
+                        rn_vt_enc_release_inflight_entry(&meta);
+                    }
+                    break;
+                }
+                if (fout.bitstream_size > 0) {
+                    CMTimeScale ts = hadMeta ? meta.timeScale : s->_lastTimeScale;
+                    CMTime dur = hadMeta ? meta.duration : s->_lastDuration;
+                    OSStatus bSt = noErr;
+                    CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, ts, dur, &bSt);
+                    flushedPtr[flushedCount].sbuf = sb;
+                    flushedPtr[flushedCount].sourceFrameRefCon = hadMeta ? meta.sourceFrameRefCon : NULL;
+                    flushedPtr[flushedCount].outputHandler = hadMeta ? meta.outputHandler : NULL;
+                    flushedPtr[flushedCount].status = sb ? noErr : bSt;
+                    meta.outputHandler = NULL;
+                    flushedCount++;
+                }
+                if (hadMeta) rn_vt_enc_release_inflight_entry(&meta);
             }
             outCb = s->_outputCallback;
             outRef = s->_outputRefCon;
         });
-        for (uint32_t i = 0; i < flushedCount; i++) {
-            if (outCb) outCb(outRef, NULL, noErr, 0, flushed[i]);
-            CFRelease(flushed[i]);
-        }
+        rn_vt_enc_dispatch_deliveries(flushed, flushedCount, outCb, outRef);
         return noErr;
     }
     return orig_VTCompressionSessionCompleteFrames
@@ -2595,6 +2798,7 @@ static void hook_VTCompressionSessionInvalidate(VTCompressionSessionRef session)
         if (atomic_exchange(&s->_invalidated, 1) == 0 && s->_encodeQueue) {
             void (^cleanup)(void) = ^{
                 if (s->_encSession) { rn_vk_venc_session_destroy(s->_encSession); s->_encSession = NULL; }
+                rn_vt_enc_discard_inflight_locked(s);
                 if (s->_srcPool) { CVPixelBufferPoolRelease(s->_srcPool); s->_srcPool = NULL; }
             };
             if (dispatch_get_specific(&g_encode_queue_key) == (__bridge void *)s) {

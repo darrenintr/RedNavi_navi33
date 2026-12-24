@@ -27,6 +27,18 @@ static inline void rn_video_copy_plane(uint8_t *dst, size_t dst_stride,
             return;
         }
     }
+    size_t dst_span = 0, src_span = 0;
+    if (!__builtin_mul_overflow(dst_stride, (size_t)(rows - 1u), &dst_span) &&
+        !__builtin_add_overflow(dst_span, row_bytes, &dst_span) &&
+        !__builtin_mul_overflow(src_stride, (size_t)(rows - 1u), &src_span) &&
+        !__builtin_add_overflow(src_span, row_bytes, &src_span)) {
+        uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+        if ((d >= s && d - s >= src_span) || (s > d && s - d >= dst_span)) {
+            for (uint32_t r = 0; r < rows; r++)
+                memcpy(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
+            return;
+        }
+    }
     for (uint32_t r = 0; r < rows; r++)
         memmove(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
 }

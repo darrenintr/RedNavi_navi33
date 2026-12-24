@@ -251,6 +251,13 @@ int rn_vk_venc_submit_frame_async(rn_vk_venc_session_t *session,
                                   const rn_vk_venc_frame_in_t *in_frame,
                                   rn_vk_venc_frame_out_t *out_ready_frame);
 
+// Pipelined multi-slot async submission for packed BGRA8/ARGB8 frames (max_b_frames == 0).
+// When the session uses GPU CSC with zero-copy host import, the caller must keep
+// in_frame->rgb_plane readable until the frame is reaped.
+int rn_vk_venc_submit_frame_rgb_async(rn_vk_venc_session_t *session,
+                                      const rn_vk_venc_rgb_frame_in_t *in_frame,
+                                      rn_vk_venc_frame_out_t *out_ready_frame);
+
 // Drain the next ready encoded frame from the B-frame reorder queue or async ring.
 // Set flush_reorder = true at EOS to promote buffered B-frames into a final mini-GOP.
 // Returns 1 if out_frame was populated, 0 when completely drained, or negative errno.

@@ -700,6 +700,9 @@ struct rn_vk_venc_session {
     rn_vk_venc_pending_enc_t pending_q[RN_VENC_PENDING_CAP];
     uint32_t pending_head;
     uint32_t pending_count;
+    // Reusable YUV staging pool for B-frame reorder/pending queues (avoids per-frame multi-MB vm_allocate/free).
+    uint8_t *yuv_pool[RN_VENC_MAX_REORDER + RN_VENC_PENDING_CAP + 2u];
+    uint32_t yuv_pool_count;
     int64_t pts_ring[16];
     uint64_t input_frame_count;
     uint64_t dts_emit_count;
@@ -1057,6 +1060,7 @@ static int alloc_zeroed_video_mem(rn_vk_venc_ctx_t *c, const VkMemoryRequirement
 }
 
 static int alloc_host_buffer(rn_vk_venc_ctx_t *c, size_t size, VkBufferUsageFlags usage,
+                             bool prefer_cached,
                              const VkVideoProfileListInfoKHR *prof_list,
                              VkBuffer *buf_out, VkDeviceMemory *mem_out, void **ptr_out) {
     VkBufferCreateInfo bci;
@@ -1070,8 +1074,19 @@ static int alloc_host_buffer(rn_vk_venc_ctx_t *c, size_t size, VkBufferUsageFlag
 
     VkMemoryRequirements req;
     c->pfnGetBufMemReqs(c->device, *buf_out, &req);
-    int mt = find_mem_type(&c->mem_props, req.memoryTypeBits,
-                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    int mt = -1;
+    if (prefer_cached) {
+        // Avoid slow uncached/WC CPU reads on bitstream and CSC readback buffers.
+        mt = find_mem_type(&c->mem_props, req.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (mt < 0) {
+        mt = find_mem_type(&c->mem_props, req.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (mt < 0) return -ENOMEM;
 
     VkMemoryAllocateInfo mai;
@@ -1262,9 +1277,10 @@ static int ensure_ring_slot(rn_vk_venc_session_t *s, uint32_t idx) {
 
     const VkBufferUsageFlags upload_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                             (s->csc_ready ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0u);
-    if (alloc_host_buffer(ctx, s->upload_size, upload_usage, NULL,
+    const bool upload_cached = (s->cfg.max_b_frames > 0u && s->csc_ready);
+    if (alloc_host_buffer(ctx, s->upload_size, upload_usage, upload_cached, NULL,
                           &slot->upload_buf, &slot->upload_mem, &slot->upload_ptr) != 0 ||
-        alloc_host_buffer(ctx, s->bs_size, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &prof_list,
+        alloc_host_buffer(ctx, s->bs_size, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, true, &prof_list,
                           &slot->bs_buf, &slot->bs_mem, &slot->bs_ptr) != 0)
         goto fail;
 
@@ -1838,6 +1854,11 @@ void rn_vk_venc_session_destroy(rn_vk_venc_session_t *s) {
         free(s->pending_q[i].yuv_data);
         s->pending_q[i].yuv_data = NULL;
     }
+    for (uint32_t i = 0; i < s->yuv_pool_count; i++) {
+        free(s->yuv_pool[i]);
+        s->yuv_pool[i] = NULL;
+    }
+    s->yuv_pool_count = 0u;
     if (c && c->device) {
         if (!s->timed_out) {
             if (s->separate_tx_queue && c->transfer_queue && c->pfnQueueWaitIdle)
@@ -1927,6 +1948,23 @@ int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *s,
     return 0;
 }
 
+static uint8_t *acquire_yuv_buf(rn_vk_venc_session_t *s) {
+    if (s->yuv_pool_count > 0u) {
+        return s->yuv_pool[--s->yuv_pool_count];
+    }
+    return (uint8_t *)malloc(s->upload_size);
+}
+
+static void release_yuv_buf(rn_vk_venc_session_t *s, uint8_t *buf) {
+    if (!buf) return;
+    const uint32_t cap = (uint32_t)(sizeof(s->yuv_pool) / sizeof(s->yuv_pool[0]));
+    if (s->yuv_pool_count < cap) {
+        s->yuv_pool[s->yuv_pool_count++] = buf;
+    } else {
+        free(buf);
+    }
+}
+
 static void pack_nv12_to_buf(const rn_vk_venc_session_t *s, const rn_vk_venc_frame_in_t *in_frame, uint8_t *dst) {
     const size_t bpp = (s->cfg.bit_depth == 10u) ? 2u : 1u;
     const size_t src_y_bytes = (size_t)s->cfg.width * bpp;
@@ -1935,20 +1973,43 @@ static void pack_nv12_to_buf(const rn_vk_venc_session_t *s, const rn_vk_venc_fra
     const size_t dst_uv_h = s->img_h / 2u;
     uint8_t *dst_y = dst;
     uint8_t *dst_uv = dst_y + dst_y_bytes * s->img_h;
-    for (uint32_t y = 0; y < s->cfg.height; y++) {
-        uint8_t *row = dst_y + (size_t)y * dst_y_bytes;
-        memcpy(row, in_frame->y_plane + (size_t)y * in_frame->y_stride, src_y_bytes);
-        for (uint32_t x = s->cfg.width; x < s->img_w; x++)
-            memcpy(row + (size_t)x * bpp, row + (size_t)(s->cfg.width - 1u) * bpp, bpp);
+    if (s->cfg.width == s->img_w && in_frame->y_stride == dst_y_bytes) {
+        memcpy(dst_y, in_frame->y_plane, dst_y_bytes * s->cfg.height);
+    } else {
+        for (uint32_t y = 0; y < s->cfg.height; y++) {
+            uint8_t *row = dst_y + (size_t)y * dst_y_bytes;
+            memcpy(row, in_frame->y_plane + (size_t)y * in_frame->y_stride, src_y_bytes);
+            if (bpp == 1u) {
+                const uint8_t edge = row[s->cfg.width - 1u];
+                if (s->img_w > s->cfg.width)
+                    memset(row + s->cfg.width, edge, s->img_w - s->cfg.width);
+            } else {
+                const uint16_t edge = ((const uint16_t *)row)[s->cfg.width - 1u];
+                uint16_t *r16 = (uint16_t *)row;
+                for (uint32_t x = s->cfg.width; x < s->img_w; x++) r16[x] = edge;
+            }
+        }
     }
     for (uint32_t y = s->cfg.height; y < s->img_h; y++)
         memcpy(dst_y + (size_t)y * dst_y_bytes, dst_y + (size_t)(s->cfg.height - 1u) * dst_y_bytes, dst_y_bytes);
-    const size_t uv_pair_bytes = 2u * bpp;
-    for (size_t y = 0; y < src_uv_h; y++) {
-        uint8_t *row = dst_uv + y * dst_y_bytes;
-        memcpy(row, in_frame->uv_plane + y * in_frame->uv_stride, src_y_bytes);
-        for (size_t x = s->cfg.width / 2u; x < s->img_w / 2u; x++)
-            memcpy(row + x * uv_pair_bytes, row + (s->cfg.width / 2u - 1u) * uv_pair_bytes, uv_pair_bytes);
+    if (s->cfg.width == s->img_w && in_frame->uv_stride == dst_y_bytes) {
+        memcpy(dst_uv, in_frame->uv_plane, dst_y_bytes * src_uv_h);
+    } else {
+        for (size_t y = 0; y < src_uv_h; y++) {
+            uint8_t *row = dst_uv + y * dst_y_bytes;
+            memcpy(row, in_frame->uv_plane + y * in_frame->uv_stride, src_y_bytes);
+            if (bpp == 1u) {
+                uint16_t edge;
+                memcpy(&edge, row + (s->cfg.width / 2u - 1u) * 2u, 2u);
+                uint16_t *r16 = (uint16_t *)row;
+                for (size_t x = s->cfg.width / 2u; x < s->img_w / 2u; x++) r16[x] = edge;
+            } else {
+                uint32_t edge;
+                memcpy(&edge, row + (s->cfg.width / 2u - 1u) * 4u, 4u);
+                uint32_t *r32 = (uint32_t *)row;
+                for (size_t x = s->cfg.width / 2u; x < s->img_w / 2u; x++) r32[x] = edge;
+            }
+        }
     }
     for (size_t y = src_uv_h; y < dst_uv_h; y++)
         memcpy(dst_uv + y * dst_y_bytes, dst_uv + (src_uv_h - 1u) * dst_y_bytes, dst_y_bytes);
@@ -2119,7 +2180,7 @@ static int prepare_rgb_csc_input(rn_vk_venc_session_t *s,
         slot->rgb_stage_mem = VK_NULL_HANDLE;
         slot->rgb_stage_ptr = NULL;
         slot->rgb_stage_size = 0;
-        if (alloc_host_buffer(c, need_stage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, NULL,
+        if (alloc_host_buffer(c, need_stage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, NULL,
                               &slot->rgb_stage_buf, &slot->rgb_stage_mem, &slot->rgb_stage_ptr) != 0)
             return -ENOMEM;
         slot->rgb_stage_size = need_stage;
@@ -2142,7 +2203,8 @@ static int prepare_rgb_csc_input(rn_vk_venc_session_t *s,
 static void record_gpu_csc_dispatch(rn_vk_venc_session_t *s,
                                     rn_vk_venc_ring_slot_t *slot,
                                     VkCommandBuffer cmd,
-                                    const rn_venc_csc_dispatch_t *disp) {
+                                    const rn_venc_csc_dispatch_t *disp,
+                                    bool host_read) {
     rn_vk_venc_ctx_t *c = s->ctx;
     VkDescriptorBufferInfo dbis[2] = {
         { disp->src_buf, 0u, disp->src_size },
@@ -2170,14 +2232,16 @@ static void record_gpu_csc_dispatch(rn_vk_venc_session_t *s,
     memset(&bbar, 0, sizeof(bbar));
     bbar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     bbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    bbar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+    bbar.dstAccessMask = host_read ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT)
+                                   : VK_ACCESS_TRANSFER_READ_BIT;
     bbar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bbar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bbar.buffer = slot->upload_buf;
     bbar.offset = 0u;
     bbar.size = s->upload_size;
     c->pfnCmdBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                     host_read ? (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT)
+                               : VK_PIPELINE_STAGE_TRANSFER_BIT,
                      0u, 0u, NULL, 1u, &bbar, 0u, NULL);
 }
 
@@ -2197,7 +2261,7 @@ static int run_gpu_csc_only(rn_vk_venc_session_t *s, const rn_vk_venc_rgb_frame_
                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     c->pfnResetCmdBuf(cmd, 0);
     if (c->pfnBeginCmdBuf(cmd, &cbi) != VK_SUCCESS) { clear_slot_tmp_import(c, slot); return -EIO; }
-    record_gpu_csc_dispatch(s, slot, cmd, &disp);
+    record_gpu_csc_dispatch(s, slot, cmd, &disp, true);
     if (c->pfnEndCmdBuf(cmd) != VK_SUCCESS) { clear_slot_tmp_import(c, slot); return -EIO; }
 
     c->pfnResetFences(c->device, 1u, &f);
@@ -2236,7 +2300,7 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
     if (c->pfnBeginCmdBuf(upload_cmd, &cbi) != VK_SUCCESS) return -EIO;
 
     if (csc_disp && csc_disp->enabled) {
-        record_gpu_csc_dispatch(s, slot, upload_cmd, csc_disp);
+        record_gpu_csc_dispatch(s, slot, upload_cmd, csc_disp, false);
     }
 
     // Transition src_image UNDEFINED -> TRANSFER_DST, copy Y + UV planes, transition -> VIDEO_ENCODE_SRC.
@@ -2889,7 +2953,7 @@ static int64_t next_reordered_dts(rn_vk_venc_session_t *s, int64_t frame_pts) {
 static int enqueue_pending_frame(rn_vk_venc_session_t *s, const rn_vk_venc_frame_plan_t *plan,
                                  uint8_t *owned_yuv, int64_t pts, int64_t dts) {
     if (s->pending_count >= RN_VENC_PENDING_CAP) {
-        free(owned_yuv);
+        release_yuv_buf(s, owned_yuv);
         return -ENOSPC;
     }
     const uint32_t tail = (s->pending_head + s->pending_count) % RN_VENC_PENDING_CAP;
@@ -2909,12 +2973,12 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
             const uint32_t b_cnt = s->reorder_count - 1u;
             rn_vk_venc_frame_plan_t plans[4];
             const uint32_t n = rn_vk_venc_gop_plan_minigop(&s->gop, b_cnt, false, plans, 4u);
-            if (n != 1u + b_cnt) { free(anchor_yuv); return -EIO; }
+            if (n != 1u + b_cnt) { release_yuv_buf(s, anchor_yuv); return -EIO; }
             rn_vk_venc_reorder_item_t last = s->reorder_buf[b_cnt];
             s->reorder_buf[b_cnt].yuv_data = NULL;
             if (enqueue_pending_frame(s, &plans[0], last.yuv_data, last.pts,
                                       next_reordered_dts(s, last.pts)) != 0) {
-                free(anchor_yuv);
+                release_yuv_buf(s, anchor_yuv);
                 return -ENOSPC;
             }
             for (uint32_t i = 0; i < b_cnt; i++) {
@@ -2923,7 +2987,7 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
                 s->reorder_buf[i].yuv_data = NULL;
                 if (enqueue_pending_frame(s, &plans[1u + i], byuv, bpts,
                                           next_reordered_dts(s, bpts)) != 0) {
-                    free(anchor_yuv);
+                    release_yuv_buf(s, anchor_yuv);
                     return -ENOSPC;
                 }
             }
@@ -2931,7 +2995,7 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
         }
         rn_vk_venc_frame_plan_t idr_plan;
         if (rn_vk_venc_gop_plan_minigop(&s->gop, 0u, true, &idr_plan, 1u) != 1u) {
-            free(anchor_yuv);
+            release_yuv_buf(s, anchor_yuv);
             return -EIO;
         }
         return enqueue_pending_frame(s, &idr_plan, anchor_yuv, anchor_pts,
@@ -2942,7 +3006,7 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
     const uint32_t b_cnt = s->reorder_count;
     rn_vk_venc_frame_plan_t plans[4];
     const uint32_t n = rn_vk_venc_gop_plan_minigop(&s->gop, b_cnt, false, plans, 4u);
-    if (n != 1u + b_cnt) { free(anchor_yuv); return -EIO; }
+    if (n != 1u + b_cnt) { release_yuv_buf(s, anchor_yuv); return -EIO; }
     if (enqueue_pending_frame(s, &plans[0], anchor_yuv, anchor_pts,
                               next_reordered_dts(s, anchor_pts)) != 0)
         return -ENOSPC;
@@ -2967,7 +3031,7 @@ static int encode_next_pending(rn_vk_venc_session_t *s, rn_vk_venc_frame_out_t *
 
     rn_vk_venc_ring_slot_t *slot = &s->slots[0];
     memcpy(slot->upload_ptr, item.yuv_data, s->upload_size);
-    free(item.yuv_data);
+    release_yuv_buf(s, item.yuv_data);
 
     int rc = submit_slot_work(s, 0u, &item.plan, NULL, item.pts, item.dts);
     if (rc != 0) return rc;
@@ -3018,7 +3082,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
         return -EINVAL;
 
     if (s->cfg.max_b_frames > 0u) {
-        uint8_t *yuv = (uint8_t *)malloc(s->upload_size);
+        uint8_t *yuv = acquire_yuv_buf(s);
         if (!yuv) return -ENOMEM;
         pack_nv12_to_buf(s, in_frame, yuv);
         return encode_reordered_yuv(s, yuv, in_frame->pts, in_frame->force_keyframe, out_frame);
@@ -3044,10 +3108,10 @@ int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s,
         return -EINVAL;
 
     if (s->cfg.max_b_frames > 0u) {
-        uint8_t *yuv = (uint8_t *)malloc(s->upload_size);
+        uint8_t *yuv = acquire_yuv_buf(s);
         if (!yuv) return -ENOMEM;
         int rc = run_gpu_csc_only(s, in_frame, yuv);
-        if (rc != 0) { free(yuv); return rc; }
+        if (rc != 0) { release_yuv_buf(s, yuv); return rc; }
         return encode_reordered_yuv(s, yuv, in_frame->pts, in_frame->force_keyframe, out_frame);
     }
 
@@ -3068,6 +3132,27 @@ int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s,
     return (got < 0) ? got : 0;
 }
 
+static int async_ring_prepare_slot(rn_vk_venc_session_t *s,
+                                   rn_vk_venc_frame_out_t *out_ready_frame,
+                                   uint32_t *slot_idx_out,
+                                   int *reaped_out) {
+    *reaped_out = 0;
+    if (out_ready_frame) out_ready_frame->bitstream_size = 0u;
+    if (s->ring_in_flight >= RN_VENC_RING_SLOTS) {
+        if (!out_ready_frame || !out_ready_frame->bitstream) return -EINVAL;
+        int reaped = reap_slot(s, s->ring_reap_idx, out_ready_frame);
+        if (reaped < 0) return reaped;
+        s->ring_reap_idx = (s->ring_reap_idx + 1u) % RN_VENC_RING_SLOTS;
+        s->ring_in_flight--;
+        *reaped_out = reaped;
+    }
+    const uint32_t slot_idx = s->ring_submit_idx;
+    int rc = ensure_ring_slot(s, slot_idx);
+    if (rc != 0) return rc;
+    *slot_idx_out = slot_idx;
+    return 0;
+}
+
 int rn_vk_venc_submit_frame_async(rn_vk_venc_session_t *s,
                                   const rn_vk_venc_frame_in_t *in_frame,
                                   rn_vk_venc_frame_out_t *out_ready_frame) {
@@ -3079,17 +3164,9 @@ int rn_vk_venc_submit_frame_async(rn_vk_venc_session_t *s,
     if (s->cfg.max_b_frames > 0u)
         return -ENOTSUP;
 
+    uint32_t slot_idx = 0u;
     int reaped = 0;
-    if (s->ring_in_flight >= RN_VENC_RING_SLOTS) {
-        if (!out_ready_frame || !out_ready_frame->bitstream) return -EINVAL;
-        reaped = reap_slot(s, s->ring_reap_idx, out_ready_frame);
-        if (reaped < 0) return reaped;
-        s->ring_reap_idx = (s->ring_reap_idx + 1u) % RN_VENC_RING_SLOTS;
-        s->ring_in_flight--;
-    }
-
-    const uint32_t slot_idx = s->ring_submit_idx;
-    int rc = ensure_ring_slot(s, slot_idx);
+    int rc = async_ring_prepare_slot(s, out_ready_frame, &slot_idx, &reaped);
     if (rc != 0) return rc;
 
     rn_vk_venc_ring_slot_t *slot = &s->slots[slot_idx];
@@ -3097,6 +3174,40 @@ int rn_vk_venc_submit_frame_async(rn_vk_venc_session_t *s,
     const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
     rc = submit_slot_work(s, slot_idx, &plan, NULL, in_frame->pts, in_frame->pts);
     if (rc != 0) return rc;
+
+    s->ring_submit_idx = (s->ring_submit_idx + 1u) % RN_VENC_RING_SLOTS;
+    s->ring_in_flight++;
+    return reaped;
+}
+
+int rn_vk_venc_submit_frame_rgb_async(rn_vk_venc_session_t *s,
+                                      const rn_vk_venc_rgb_frame_in_t *in_frame,
+                                      rn_vk_venc_frame_out_t *out_ready_frame) {
+    if (!s || !in_frame || !in_frame->rgb_plane)
+        return -EINVAL;
+    if (in_frame->width != s->cfg.width || in_frame->height != s->cfg.height ||
+        in_frame->rgb_stride < (size_t)s->cfg.width * 4u)
+        return -EINVAL;
+    if (s->cfg.max_b_frames > 0u)
+        return -ENOTSUP;
+
+    uint32_t slot_idx = 0u;
+    int reaped = 0;
+    int rc = async_ring_prepare_slot(s, out_ready_frame, &slot_idx, &reaped);
+    if (rc != 0) return rc;
+
+    rn_vk_venc_ring_slot_t *slot = &s->slots[slot_idx];
+    rn_venc_csc_dispatch_t disp;
+    memset(&disp, 0, sizeof(disp));
+    if (prepare_rgb_csc_input(s, slot, in_frame, &disp) != 0) {
+        cpu_rgb_to_yuv_into_buf(s, in_frame, (uint8_t *)slot->upload_ptr);
+    }
+    const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
+    rc = submit_slot_work(s, slot_idx, &plan, disp.enabled ? &disp : NULL, in_frame->pts, in_frame->pts);
+    if (rc != 0) {
+        clear_slot_tmp_import(s->ctx, slot);
+        return rc;
+    }
 
     s->ring_submit_idx = (s->ring_submit_idx + 1u) % RN_VENC_RING_SLOTS;
     s->ring_in_flight++;
