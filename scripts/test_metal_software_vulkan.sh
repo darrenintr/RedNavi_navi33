@@ -42,6 +42,12 @@ unset RN_VK_EAGER_SURFACE_ALLOCATION RN_MTL_GPU_WRITEBACK RN_MTL_GPU_WRITEBACK_M
 unset RN_VK_SERIAL_SURFACE_COPY
 echo "== atlas-updates"
 ./build/metal_command_lifecycle_test --atlas-updates "$tmp/vk" || { echo "atlas-updates: FAILED ($?)"; status=1; }
+echo "== lease-import"
+RN_MTL_IOSURFACE_HOST_IMPORT=0 ./build/metal_command_lifecycle_test --lease-import "$tmp/vk" || { echo "lease-import: FAILED ($?)"; status=1; }
+echo "== composite (staging fallback)"
+RN_MTL_ASYNC_FRAMES=1 RN_MTL_HANDOFF_DIAG=60 RN_MTL_DISPLAY_PIPE_HANDOFF=0 RN_MTL_SCANOUT_HANDOFF=0 ./build/metal_command_lifecycle_test --composite "$tmp/vk" || { echo "composite: FAILED ($?)"; status=1; }
+echo "== display-pipe (staging fallback)"
+RN_MTL_ASYNC_FRAMES=1 RN_MTL_DISPLAY_PIPE_HANDOFF=1 ./build/metal_command_lifecycle_test --display-pipe "$tmp/vk" || { echo "display-pipe: FAILED ($?)"; status=1; }
 echo "== surface-writeback"
 for async in 0 1; do
   RN_MTL_ASYNC_FRAMES=$async ./build/metal_command_lifecycle_test --surface-writeback "$tmp/vk" || { echo "surface-writeback (async=$async): FAILED ($?)"; status=1; }

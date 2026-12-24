@@ -976,6 +976,11 @@ build/metal_pipeline_test build/metal_pipeline_test_caret: tests/host/metal_pipe
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
+# Opt-in RX 7600 offscreen timing only. Never run hardware from make test.
+build/metal_pipe_stages: tests/host/metal_pipe_stages.c tests/host/metal_pipe_patch.inc RedNaviMTL/rn_vk.c $(wildcard RedNaviMTL/rn_vk*.inc RedNaviMTL/*.h) $(RN_VK_SHADER_HEADERS) mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -framework IOSurface -framework CoreFoundation -o $@
+
 build/metal_pipeline_test_caret: CPPFLAGS += -DRN_VK_CARET_TRACE
 
 build/caret_bench_test: tests/host/caret_bench_test.c RedNaviMTL/rn_vk_caret_bench.inc
@@ -991,7 +996,7 @@ test-metal-pipeline: build/metal_pipeline_test build/metal_pipeline_test_caret b
 
 # This harness catches validation exceptions and checks ownership after unwinding.
 build/metal_command_lifecycle_bench: MTL_OBJCFLAGS += -O3
-build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m tests/host/metal_composite.inc Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< tools/rn_mtl_atlas_bench.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@

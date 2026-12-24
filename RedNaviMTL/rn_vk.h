@@ -371,6 +371,8 @@ void rn_vk_image_set_surface_merge_pending(rn_vk_image *img, int pending);
 void rn_vk_image_set_gpu_seed(rn_vk_image *img, uint32_t seed);
 void rn_vk_image_clear_gpu_seed(rn_vk_image *img);
 int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed);
+// Process-local root image identity for diagnostics. Zero if unavailable.
+uint64_t rn_vk_surface_image_id(const rn_vk_image *img);
 int rn_vk_image_surface_seed(const rn_vk_image *img, uint32_t *seed, int *untrusted, unsigned *clean);
 void rn_vk_image_set_surface_seed(rn_vk_image *img, uint32_t seed, int valid, int untrusted, unsigned clean);
 void rn_vk_invalidate_cached_surface(rn_vk *vk, uint32_t surface_id, uint32_t plane);
@@ -875,6 +877,11 @@ rn_vk_render_batch *rn_vk_render_batch_begin_async(rn_vk *vk);
 int rn_vk_render_batch_submit(rn_vk_render_batch *batch);
 void rn_vk_render_batch_abort(rn_vk_render_batch *batch);
 int rn_vk_render_batch_retire(rn_vk_render_batch *batch);
+// Optional synchronous callback on confirmed async fence success, after image state
+// is final and outside queue locks, before recycling. Not called on empty batches,
+// recovery or errors. The caller must still retain all resources until return.
+typedef struct { void (*visible)(void *); void *context; } rn_vk_retire_observer;
+int rn_vk_render_batch_retire_observed(rn_vk_render_batch *batch, const rn_vk_retire_observer *observer);
 // Thread-local observer of successful queue acceptance, called under submitLock.
 typedef struct { void (*accepted)(void *); void *context; } rn_vk_submit_observer;
 rn_vk_submit_observer rn_vk_observe_submits(rn_vk_submit_observer observer);
@@ -886,6 +893,12 @@ int rn_vk_device_quarantined(rn_vk *vk);
 int rn_vk_try_recover(rn_vk *vk);
 uint64_t rn_vk_last_gpu_duration_ns(const rn_vk *vk);
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch);
+// Optional, caller-owned accumulators. CPU wall time, never GPU timestamps.
+typedef struct { uint64_t submit_ns, fence_ns, waits; } rn_vk_batch_timing;
+int rn_vk_render_batch_finish_timed(rn_vk_render_batch *batch, rn_vk_batch_timing *timing);
+int rn_vk_surfaces_copy_from_host_timed(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count,
+                                        rn_vk_batch_timing *timing);
+int rn_vk_render_batch_retire_timed(rn_vk_render_batch *batch, rn_vk_batch_timing *timing);
 int rn_vk_compute_uses_buffers_only(const rn_vk_compute *c);
 int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
     const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3]);

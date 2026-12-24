@@ -55,6 +55,410 @@
 extern void rn_log(const char *fmt, ...);
 extern int rn_diag;                      // diagnostics on (plugin.m): /Users/Shared/rednavi-log, or a test process
 
+// Handoff diagnostics (docs/architecture/iosurface-handoff.md, step 0): why a command buffer got no asynchronous frame or no
+// fence-armed scanout handoff, how long commitAndWaitUntilSubmitted held its caller, and how the surfaces it wrote were
+// published. These are counters only: no decision reads them. They are kept per caller of commitAndWaitUntilSubmitted, because
+// the window server reaches it from three places in one display update and the answer differs for each.
+enum { RN_DIAG_CALLER_OTHER, RN_DIAG_CALLER_COMPOSITE, RN_DIAG_CALLER_ACCESS_COMPLETE, RN_DIAG_CALLER_DISPLAY_PIPE,
+       RN_DIAG_CALLER_CA_FLUSH, RN_DIAG_CALLERS };
+static const char *const rn_diag_caller_names[RN_DIAG_CALLERS] = {"other", "composite", "access_complete", "display_pipe", "ca_flush"};
+
+// Why rn_frame_resources, rn_prepare_frame or the commit path gave no asynchronous frame.
+#define RN_DENY_REASONS(X) \
+    X(NONE, "none") X(OVERLAP_DISABLED, "overlap_disabled") X(NO_RECORDS, "no_records") X(BATCH_DISABLED, "batch_disabled") \
+    X(WORK_AFTER_SIGNAL, "work_after_signal") X(BLIT, "blit") X(FOREIGN_EVENT, "foreign_event") \
+    X(FENCE_UNSUPPORTED, "fence_unsupported") X(WAIT_AFTER_WORK, "wait_after_work") X(SIGNAL_BEFORE_WORK, "signal_before_work") \
+    X(COUNTER_OP, "counter_op") X(DISPATCH, "dispatch") X(SURFACE_SYNC, "surface_sync") X(OTHER_RECORD, "other_record") \
+    X(PASS_LIMIT, "pass_limit") X(SPLIT_DEPTH_STENCIL, "split_depth_stencil") X(PASS_TARGET, "pass_target") \
+    X(DRAW_BUFFER, "draw_buffer") X(DRAW_TEXTURE, "draw_texture") X(DRAW_STORAGE, "draw_storage") X(NO_WORK, "no_work") \
+    X(DISPATCH_NO_GPU_SYNC, "dispatch_no_gpu_sync") X(SURFACE_ALIAS, "surface_alias") \
+    X(CLIENT_MEMORY_TEXTURE, "client_memory_texture") X(CALLER_BUFFER, "caller_buffer") \
+    X(IMPORT_SCATTER, "import_scatter") X(FENCE_HOST_DEPENDENCY, "fence_host_dependency") \
+    X(NOT_ASYNC_CAPABLE, "not_async_capable") X(ENTER_REFUSED, "enter_refused")
+// What became of the scanout handoff of a command buffer that wrote a surface while holding the display connection. The
+// reasons up to ALIASES_IMPORT name the first condition of canAsyncScanoutHandoff that did not hold, in its order.
+#define RN_HANDOFF_REASONS(X) \
+    X(TAKEN, "taken") X(NO_FRAME, "no_frame") X(NOT_FENCE_CAPABLE, "not_fence_capable") X(NO_LEASE, "no_lease") \
+    X(TWO_LEASES, "two_leases") X(WRITES_NOT_ONE, "writes_not_one") X(WRITEBACK_NOT_SKIPPED, "writeback_not_skipped") \
+    X(LEASE_NOT_THE_WRITE, "lease_not_the_write") X(NO_SURFACE, "no_surface") X(HOST_EXPORT_PENDING, "host_export_pending") \
+    X(HOST_EXPORTED, "host_exported") X(SHARED_EXPORTED, "shared_exported") X(SHARED_MIRROR, "shared_mirror") \
+    X(NO_COPY_BUFFERS, "no_copy_buffers") X(PRESENTS, "presents") X(LEGACY_FRAME, "legacy_frame") \
+    X(USED_WRITE_TEXTURES, "used_write_textures") X(TRACE, "trace") X(ALIASES_IMPORT, "aliases_import") \
+    X(SUBMIT_FAILED, "submit_failed") X(SEED_ADVANCE_FAILED, "seed_advance_failed") X(FINISH_NOT_READY, "finish_not_ready") \
+    X(FINISH_BAD_ARGUMENT, "finish_bad_argument") X(FINISH_OTHER, "finish_other") \
+    X(PIPE_VISIBLE, "pipe_visible") X(PIPE_FALLBACK, "pipe_fallback")
+// How a written IOSurface was made visible at retirement.
+#define RN_EXPORT_ROUTES(X) \
+    X(HOST, "host_export") X(SEED_ONLY, "seed_only") X(SHARED, "shared") X(READBACK, "readback")
+enum {
+#define X(id, name) RN_DENY_##id,
+    RN_DENY_REASONS(X)
+#undef X
+    RN_DENY_COUNT
+};
+enum {
+#define X(id, name) RN_HANDOFF_##id,
+    RN_HANDOFF_REASONS(X)
+#undef X
+    RN_HANDOFF_COUNT
+};
+enum {
+#define X(id, name) RN_EXPORT_##id,
+    RN_EXPORT_ROUTES(X)
+#undef X
+    RN_EXPORT_COUNT
+};
+#define X(id, name) name,
+static const char *const rn_diag_deny_names[RN_DENY_COUNT] = { RN_DENY_REASONS(X) };
+static const char *const rn_diag_handoff_names[RN_HANDOFF_COUNT] = { RN_HANDOFF_REASONS(X) };
+static const char *const rn_diag_export_names[RN_EXPORT_COUNT] = { RN_EXPORT_ROUTES(X) };
+#undef X
+
+typedef struct {
+    _Atomic uint64_t calls, waitNs, maxWaitNs, completionWaits;        // commitAndWaitUntilSubmitted
+    _Atomic uint64_t frameGranted, frameDenied[RN_DENY_COUNT];
+    _Atomic uint64_t handoff[RN_HANDOFF_COUNT];
+    _Atomic uint64_t exports[RN_EXPORT_COUNT];
+    _Atomic uint64_t bodies, surfacesWritten, leases;                   // commit bodies that wrote a surface
+} RNDiagCaller;
+static RNDiagCaller rn_diag_callers[RN_DIAG_CALLERS];
+// Wrappers made over an IOSurface, [of the display's size][created, while another wrapper of the surface was alive,
+// with a cached image that knew a seed, with GPU content already current].
+enum { RN_DIAG_WRAP_CREATED, RN_DIAG_WRAP_SIBLING, RN_DIAG_WRAP_CACHED, RN_DIAG_WRAP_CURRENT, RN_DIAG_WRAP_COUNT };
+static _Atomic uint64_t rn_diag_wrappers[2][RN_DIAG_WRAP_COUNT];
+// The reason of the last denied frame on this thread; a reservation helper leaves the more specific one in the hint.
+static _Thread_local uint8_t rn_tls_deny_hint, rn_tls_deny_reason;
+
+static inline void rn_diag_add(_Atomic uint64_t *counter, uint64_t n) { atomic_fetch_add_explicit(counter, n, memory_order_relaxed); }
+static inline RNDiagCaller *rn_diag_caller(unsigned caller) { return &rn_diag_callers[caller < RN_DIAG_CALLERS ? caller : 0]; }
+
+// The caller by the function its return address lies in. The four entries are the ones a spindump of the window
+// server showed (2026-12-20); anything else, and a symbol that cannot be resolved, is "other".
+static unsigned rn_diag_classify(const char *image, const char *symbol) {
+    if (!image || !symbol) return RN_DIAG_CALLER_OTHER;
+    const char *base = strrchr(image, '/');
+    base = base ? base + 1 : image;
+    if (!strcmp(base, "SkyLight") && strstr(symbol, "MetalContext5Flush")) return RN_DIAG_CALLER_COMPOSITE;
+    if (!strcmp(base, "CoreDisplay") && strstr(symbol, "AccessComplete")) return RN_DIAG_CALLER_ACCESS_COMPLETE;
+    if (!strcmp(base, "CoreDisplay") && strstr(symbol, "RunFullDisplayPipe")) return RN_DIAG_CALLER_DISPLAY_PIPE;
+    if (!strcmp(base, "QuartzCore") && strstr(symbol, "MetalContext5flush")) return RN_DIAG_CALLER_CA_FLUSH;
+    return RN_DIAG_CALLER_OTHER;
+}
+
+static unsigned rn_diag_caller_for(void *returnAddress) {
+    enum { kSlots = 8 };
+    static _Atomic uintptr_t address[kSlots];
+    static _Atomic uint8_t kind[kSlots];
+    static _Atomic unsigned next;
+    const uintptr_t key = (uintptr_t)returnAddress;
+    if (!key) return RN_DIAG_CALLER_OTHER;
+    for (unsigned i = 0; i < kSlots; i++)
+        if (atomic_load_explicit(&address[i], memory_order_acquire) == key) return atomic_load_explicit(&kind[i], memory_order_relaxed);
+    Dl_info info = {0};
+    const unsigned found = dladdr(returnAddress, &info) ? rn_diag_classify(info.dli_fname, info.dli_sname) : RN_DIAG_CALLER_OTHER;
+    // A slot is published by its address, so the kind is written first. Two threads may fill two slots with one caller.
+    const unsigned slot = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % kSlots;
+    atomic_store_explicit(&address[slot], 0, memory_order_release);
+    atomic_store_explicit(&kind[slot], (uint8_t)found, memory_order_relaxed);
+    atomic_store_explicit(&address[slot], key, memory_order_release);
+    return found;
+}
+
+static size_t rn_diag_append(char *out, size_t cap, size_t used, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static size_t rn_diag_append(char *out, size_t cap, size_t used, const char *fmt, ...) {
+    if (used >= cap) return used;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + used, cap - used, fmt, ap);
+    va_end(ap);
+    if (n < 0) return used;
+    return used + (size_t)n < cap ? used + (size_t)n : cap - 1;
+}
+
+static size_t rn_diag_append_set(char *out, size_t cap, size_t used, const char *title, const _Atomic uint64_t *values,
+                                 const char *const *names, unsigned count) {
+    BOOL any = NO;
+    for (unsigned i = 0; i < count; i++) {
+        const uint64_t v = atomic_load_explicit(&values[i], memory_order_relaxed);
+        if (!v) continue;
+        used = rn_diag_append(out, cap, used, "%s%s=%llu", any ? "," : title, names[i], (unsigned long long)v);
+        any = YES;
+    }
+    return any ? rn_diag_append(out, cap, used, "}") : used;
+}
+
+// One line per caller: cumulative since the process started, so two lines give a rate.
+static size_t rn_diag_format_caller(unsigned caller, char *out, size_t cap) {
+    if (!cap) return 0;
+    out[0] = 0;
+    if (caller >= RN_DIAG_CALLERS) return 0;
+    RNDiagCaller *c = &rn_diag_callers[caller];
+    size_t used = rn_diag_append(out, cap, 0, "caller=%s calls=%llu wait_ms=%.1f max_ms=%.1f completion_waits=%llu frames=%llu",
+        rn_diag_caller_names[caller], (unsigned long long)atomic_load_explicit(&c->calls, memory_order_relaxed),
+        (double)atomic_load_explicit(&c->waitNs, memory_order_relaxed) / 1e6,
+        (double)atomic_load_explicit(&c->maxWaitNs, memory_order_relaxed) / 1e6,
+        (unsigned long long)atomic_load_explicit(&c->completionWaits, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&c->frameGranted, memory_order_relaxed));
+    used = rn_diag_append_set(out, cap, used, " denied{", c->frameDenied, rn_diag_deny_names, RN_DENY_COUNT);
+    used = rn_diag_append(out, cap, used, " bodies=%llu writes=%llu leases=%llu",
+        (unsigned long long)atomic_load_explicit(&c->bodies, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&c->surfacesWritten, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&c->leases, memory_order_relaxed));
+    used = rn_diag_append_set(out, cap, used, " handoff{", c->handoff, rn_diag_handoff_names, RN_HANDOFF_COUNT);
+    used = rn_diag_append_set(out, cap, used, " exports{", c->exports, rn_diag_export_names, RN_EXPORT_COUNT);
+    return used;
+}
+
+// Whether anything was counted for this caller: a caller that only ever had frames refused is still reported.
+static BOOL rn_diag_caller_active(unsigned caller) {
+    if (caller >= RN_DIAG_CALLERS) return NO;
+    RNDiagCaller *c = &rn_diag_callers[caller];
+    if (atomic_load_explicit(&c->calls, memory_order_relaxed) || atomic_load_explicit(&c->bodies, memory_order_relaxed) ||
+        atomic_load_explicit(&c->frameGranted, memory_order_relaxed)) return YES;
+    for (unsigned i = 0; i < RN_DENY_COUNT; i++)
+        if (atomic_load_explicit(&c->frameDenied[i], memory_order_relaxed)) return YES;
+    return NO;
+}
+
+static BOOL rn_scanout_handoff_enabled(void);
+static _Atomic uint64_t rn_diag_leased_writes, rn_diag_leased_host_reads;        // defined with the lease bookkeeping below
+static size_t rn_diag_format_wrappers(char *out, size_t cap) {
+    if (!cap) return 0;
+    out[0] = 0;
+    size_t used = 0;
+    for (unsigned d = 0; d < 2; d++)
+        used = rn_diag_append(out, cap, used, "%s{created=%llu,sibling_alive=%llu,cached=%llu,gpu_current=%llu}",
+            d ? " display_size" : "wrappers other", (unsigned long long)atomic_load_explicit(&rn_diag_wrappers[d][RN_DIAG_WRAP_CREATED], memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&rn_diag_wrappers[d][RN_DIAG_WRAP_SIBLING], memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&rn_diag_wrappers[d][RN_DIAG_WRAP_CACHED], memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&rn_diag_wrappers[d][RN_DIAG_WRAP_CURRENT], memory_order_relaxed));
+    return rn_diag_append(out, cap, used, " leased{writes=%llu,host_reads=%llu,skip_export=%d}",
+        (unsigned long long)atomic_load_explicit(&rn_diag_leased_writes, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&rn_diag_leased_host_reads, memory_order_relaxed), rn_scanout_handoff_enabled() ? 1 : 0);
+}
+
+// Seconds between reports; 0 is no report. A process that holds the display's scanout connection (the kernel granted
+// it the display role) reports every ten seconds; its log is readable with `log show`. RN_MTL_HANDOFF_DIAG=<seconds>
+// sets the interval for any process and also writes the lines to stderr, and RN_MTL_HANDOFF_DIAG=0 turns reports off.
+static atomic_uint g_direct_scanout_caps;       // defined with the scanout code below; only read here
+static int rn_diag_report_interval(BOOL *toStderr) {
+    static int fromEnvironment = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("RN_MTL_HANDOFF_DIAG");
+        if (value && *value) fromEnvironment = atoi(value) > 0 ? atoi(value) : 0;
+    });
+    if (toStderr) *toStderr = fromEnvironment > 0;
+    if (fromEnvironment >= 0) return fromEnvironment;
+    return (atomic_load_explicit(&g_direct_scanout_caps, memory_order_relaxed) & RN_CAP_DISPLAY_ROLE) ? 10 : 0;
+}
+
+#include "rn_mtl3_composite.inc"
+
+static void rn_diag_report_imports(BOOL echo);
+static void rn_diag_report_coverage(BOOL echo);
+static void rn_diag_report(BOOL force) {
+    static _Atomic uint64_t last;
+    BOOL echo = NO;
+    const int interval = rn_diag_report_interval(&echo);
+    if (!interval) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = atomic_load_explicit(&last, memory_order_relaxed);
+    if (!force && prev && now - prev < (uint64_t)interval * 1000000000ull) return;
+    if (!atomic_compare_exchange_strong_explicit(&last, &prev, now, memory_order_acq_rel, memory_order_relaxed)) return;
+    char line[1000];
+    for (unsigned caller = 0; caller < RN_DIAG_CALLERS; caller++) {
+        if (!rn_diag_caller_active(caller)) continue;
+        rn_diag_format_caller(caller, line, sizeof(line));
+        os_log(OS_LOG_DEFAULT, "RedNavi handoff %{public}s", line);
+        if (echo) fprintf(stderr, "RedNavi handoff %s\n", line);
+    }
+    rn_diag_report_imports(echo);
+    rn_diag_report_coverage(echo);
+    rn_diag_report_composite(echo);
+    rn_diag_format_wrappers(line, sizeof(line));
+    os_log(OS_LOG_DEFAULT, "RedNavi handoff %{public}s", line);
+    if (echo) fprintf(stderr, "RedNavi handoff %s\n", line);
+}
+
+// Live wrappers per IOSurface, to say whether a new wrapper was made while another one of the same surface existed.
+static _Atomic uint64_t g_scanoutDims;          // defined with the scanout code below
+static os_unfair_lock rn_diag_wrapper_lock = OS_UNFAIR_LOCK_INIT;
+static NSCountedSet *rn_diag_live_wrappers;     // surface IDs, under rn_diag_wrapper_lock
+
+static void rn_diag_surface_wrapper(uint32_t surfaceID, size_t width, size_t height, BOOL cached, BOOL current) {
+    const uint64_t dims = atomic_load_explicit(&g_scanoutDims, memory_order_relaxed);
+    const unsigned display = dims && (dims >> 32) == width && (uint32_t)dims == height;
+    NSNumber *key = @(surfaceID);
+    os_unfair_lock_lock(&rn_diag_wrapper_lock);
+    if (!rn_diag_live_wrappers) rn_diag_live_wrappers = [NSCountedSet new];
+    const BOOL sibling = [rn_diag_live_wrappers countForObject:key] != 0;
+    [rn_diag_live_wrappers addObject:key];
+    os_unfair_lock_unlock(&rn_diag_wrapper_lock);
+    rn_diag_add(&rn_diag_wrappers[display][RN_DIAG_WRAP_CREATED], 1);
+    if (sibling) rn_diag_add(&rn_diag_wrappers[display][RN_DIAG_WRAP_SIBLING], 1);
+    if (cached) rn_diag_add(&rn_diag_wrappers[display][RN_DIAG_WRAP_CACHED], 1);
+    if (current) rn_diag_add(&rn_diag_wrappers[display][RN_DIAG_WRAP_CURRENT], 1);
+}
+
+static void rn_diag_surface_wrapper_gone(uint32_t surfaceID) {
+    NSNumber *key = @(surfaceID);
+    os_unfair_lock_lock(&rn_diag_wrapper_lock);
+    [rn_diag_live_wrappers removeObject:key];
+    os_unfair_lock_unlock(&rn_diag_wrapper_lock);
+}
+
+// The safe experiment supersedes the old seed-only experiment, even if its
+// marker is present. No filesystem toggle or process-name grant for this path.
+static BOOL rn_pipe_handoff_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("RN_MTL_DISPLAY_PIPE_HANDOFF");
+        enabled = v && !strcmp(v, "1");
+    });
+    return enabled;
+}
+
+// Whether a surface that went to a scanout lease skips its export to host memory. Skipping is what lets its
+// command buffer be handed to the display with a pending fence instead of holding the caller until the GPU is
+// done (docs/architecture/iosurface-handoff.md). It is off unless /Users/Shared/rednavi-scanout-handoff exists,
+// which is looked for at most once a second so that it can be switched on a running window server, or
+// RN_MTL_SCANOUT_HANDOFF=1 is set; RN_MTL_SCANOUT_HANDOFF=0 keeps it off whatever the file says.
+//
+// Off is what every build up to 2026-12-20 did, by accident: the test below read lease state that a block had
+// captured before the leases were taken, so the export was never skipped. That accident also kept the host
+// memory of a leased surface current. With the switch on it is not written any more, and a second wrapper of
+// the same surface that takes its content from host memory could see old pixels. leased_host_reads counts
+// candidates before import. The import results below distinguish actual transfers.
+static BOOL rn_scanout_handoff_enabled(void) {
+    if (rn_pipe_handoff_enabled()) return NO;
+    static int fromEnvironment = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("RN_MTL_SCANOUT_HANDOFF");
+        if (value && *value) fromEnvironment = strcmp(value, "1") == 0;
+    });
+    if (fromEnvironment >= 0) return fromEnvironment != 0;
+    static atomic_ullong lastCheck;
+    static atomic_bool present;
+    const unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned long long prev = atomic_load_explicit(&lastCheck, memory_order_relaxed);
+    if (prev && now - prev < 1000000000ull) return atomic_load_explicit(&present, memory_order_relaxed);
+    if (atomic_compare_exchange_strong(&lastCheck, &prev, now)) {
+        struct stat mode;
+        atomic_store_explicit(&present, stat("/Users/Shared/rednavi-scanout-handoff", &mode) == 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&present, memory_order_relaxed);
+}
+
+// Keep one coherent writer snapshot per recent surface plane. No texture or image is retained.
+// Snapshot the match at import time: a deferred DMA may retire after the slot has been reused.
+enum { RN_DIAG_LEASED_SLOTS = 16, RN_DIAG_IMPORT_EVENTS = 16 };
+typedef struct {
+    uint32_t surface, plane, seed, serial;
+    uint64_t image;
+    unsigned writer;
+} RNDiagLease;
+enum { RN_IMAGE_UNKNOWN, RN_IMAGE_SAME, RN_IMAGE_DIFFERENT };
+typedef struct {
+    uint32_t serial, plane;
+    uint8_t writer, reader, image, fallback;
+} RNDiagRead;
+typedef enum {
+    RN_IMPORT_NO_HOST, RN_IMPORT_DMA, RN_IMPORT_STAGING, RN_IMPORT_COMPARED,
+    RN_IMPORT_CHANGED_SEED, RN_IMPORT_FAILED, RN_IMPORT_UNCONFIRMED, RN_IMPORT_RESULTS
+} RNDiagImportResult;
+static const char *const rn_diag_import_names[RN_IMPORT_RESULTS] = {
+    "no_host", "dma", "staging", "compared", "changed_seed", "failed", "unconfirmed"
+};
+typedef struct { RNDiagRead read; RNDiagImportResult result; } RNDiagImportEvent;
+static os_unfair_lock rn_diag_lease_lock = OS_UNFAIR_LOCK_INIT;
+static RNDiagLease rn_diag_leased[RN_DIAG_LEASED_SLOTS];
+static _Atomic unsigned rn_diag_leased_used;
+static unsigned rn_diag_leased_next;
+static uint32_t rn_diag_lease_serial;
+static RNDiagImportEvent rn_diag_events[RN_DIAG_IMPORT_EVENTS];
+static unsigned rn_diag_event_count;
+static uint64_t rn_diag_event_drops, rn_diag_results[RN_IMPORT_RESULTS];
+
+static void rn_diag_leased_write(uint32_t surface, uint32_t plane, uint32_t seed, unsigned writer, uint64_t image) {
+    if (!surface) return;
+    os_unfair_lock_lock(&rn_diag_lease_lock);
+    const unsigned used = atomic_load_explicit(&rn_diag_leased_used, memory_order_relaxed);
+    unsigned i = 0;
+    while (i < used && (rn_diag_leased[i].surface != surface || rn_diag_leased[i].plane != plane)) i++;
+    if (i == used) i = rn_diag_leased_next++ % RN_DIAG_LEASED_SLOTS;
+    if (++rn_diag_lease_serial == 0) ++rn_diag_lease_serial;
+    rn_diag_leased[i] = (RNDiagLease){surface, plane, seed, rn_diag_lease_serial, image, writer};
+    if (i == used) atomic_store_explicit(&rn_diag_leased_used, used + 1, memory_order_release);
+    rn_diag_add(&rn_diag_leased_writes, 1);
+    os_unfair_lock_unlock(&rn_diag_lease_lock);
+}
+
+static RNDiagRead rn_diag_leased_host_read(uint32_t surface, uint32_t plane, uint32_t seed, unsigned reader, uint64_t image) {
+    RNDiagRead read = {0};
+    if (!surface || !atomic_load_explicit(&rn_diag_leased_used, memory_order_acquire)) return read;
+    os_unfair_lock_lock(&rn_diag_lease_lock);
+    const unsigned used = atomic_load_explicit(&rn_diag_leased_used, memory_order_relaxed);
+    for (unsigned i = 0; i < used; i++) {
+        const RNDiagLease w = rn_diag_leased[i];
+        if (w.surface != surface || w.plane != plane || w.seed != seed) continue;
+        read.serial = w.serial;
+        read.plane = plane;
+        read.writer = w.writer < RN_DIAG_CALLERS ? w.writer : RN_DIAG_CALLER_OTHER;
+        read.reader = reader < RN_DIAG_CALLERS ? reader : RN_DIAG_CALLER_OTHER;
+        read.image = !image || !w.image ? RN_IMAGE_UNKNOWN : image == w.image ? RN_IMAGE_SAME : RN_IMAGE_DIFFERENT;
+        rn_diag_add(&rn_diag_leased_host_reads, 1);
+        break;
+    }
+    os_unfair_lock_unlock(&rn_diag_lease_lock);
+    return read;
+}
+
+static void rn_diag_import_done(RNDiagRead read, RNDiagImportResult result) {
+    if (!read.serial) return;
+    os_unfair_lock_lock(&rn_diag_lease_lock);
+    rn_diag_results[result]++;
+    if (rn_diag_event_count < RN_DIAG_IMPORT_EVENTS)
+        rn_diag_events[rn_diag_event_count++] = (RNDiagImportEvent){read, result};
+    else rn_diag_event_drops++;
+    os_unfair_lock_unlock(&rn_diag_lease_lock);
+}
+
+// No addresses, IOSurface IDs or seeds in public logs. Serial identifies a write in this process only.
+static size_t rn_diag_format_import(char *out, size_t cap, RNDiagImportEvent event) {
+    const RNDiagRead r = event.read;
+    return rn_diag_append(out, cap, 0, "write=%u plane=%u writer=%s reader=%s image=%s fallback=%u result=%s",
+        r.serial, r.plane, rn_diag_caller_names[r.writer], rn_diag_caller_names[r.reader],
+        r.image == RN_IMAGE_SAME ? "same" : r.image == RN_IMAGE_DIFFERENT ? "different" : "unknown",
+        (unsigned)r.fallback, rn_diag_import_names[event.result]);
+}
+
+static void rn_diag_report_imports(BOOL echo) {
+    if (!atomic_load_explicit(&rn_diag_leased_host_reads, memory_order_relaxed)) return;
+    RNDiagImportEvent events[RN_DIAG_IMPORT_EVENTS];
+    uint64_t totals[RN_IMPORT_RESULTS];
+    os_unfair_lock_lock(&rn_diag_lease_lock);
+    const unsigned count = rn_diag_event_count;
+    const uint64_t drops = rn_diag_event_drops;
+    memcpy(events, rn_diag_events, count * sizeof(*events));
+    memcpy(totals, rn_diag_results, sizeof(totals));
+    rn_diag_event_count = 0;
+    os_unfair_lock_unlock(&rn_diag_lease_lock);
+    char line[512];
+    size_t n = rn_diag_append(line, sizeof(line), 0, "dropped=%llu", (unsigned long long)drops);
+    for (unsigned i = 0; i < RN_IMPORT_RESULTS; i++)
+        n = rn_diag_append(line, sizeof(line), n, " %s=%llu", rn_diag_import_names[i], (unsigned long long)totals[i]);
+    os_log(OS_LOG_DEFAULT, "RedNavi lease totals %{public}s", line);
+    if (echo) fprintf(stderr, "RedNavi lease totals %s\n", line);
+    for (unsigned i = 0; i < count; i++) {
+        rn_diag_format_import(line, sizeof(line), events[i]);
+        os_log(OS_LOG_DEFAULT, "RedNavi lease import %{public}s", line);
+        if (echo) fprintf(stderr, "RedNavi lease import %s\n", line);
+    }
+}
+
 // Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
 // compositor. The environment variable still works (except when rednavi_mtl_gate=0 or rednavi-off forces off); the files /Users/Shared/rednavi-on and
 // /Users/Shared/rednavi-off, the bundle allowlist, and rednavi_mtl_gate (via sysctl kern.bootargs or RedNaviAccel2's RedNaviMetalGate IORegistry property) decide once per process.
@@ -1486,7 +1890,8 @@ static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane;
 - (instancetype)initTextureBufferWithDevice:(id<MTLDevice>)d buffer:(RedNaviMTLBuffer *)buf descriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset;
 - (BOOL)syncFromSurface;
-- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit;
+- (BOOL)syncFromSurfaceWithResult:(RNDiagImportResult *)result;
+- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit result:(RNDiagImportResult *)result flow:(RNCompositeFlow *)flow;
 - (BOOL)prepareHostImport:(rn_vk *)vk writable:(BOOL)writable buffer:(rn_vk_buffer **)outBuf pitch:(size_t *)outPitch offset:(size_t *)outOffset bytes:(size_t *)outBytes;
 - (BOOL)syncFromBuffer;
 - (BOOL)syncToBuffer;
@@ -1904,7 +2309,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
 #if __has_include(<Metal/MTL4CommandQueue.h>)
     if (publishedResourceID) rn_mtl4_remove_resource(dev, publishedResourceID);
 #endif
-    rn_site_leave(site_); if (srcBase) rn_range_cache_invalidate(srcBase, srcLen); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) CFRelease(surf);
+    rn_site_leave(site_); if (srcBase) rn_range_cache_invalidate(srcBase, srcLen); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { const unsigned bd = blockDim ? blockDim : 1; const unsigned long byteEst = ((unsigned long)(w + bd - 1) / bd) * ((unsigned long)(h + bd - 1) / bd) * self->d * texel; atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, byteEst); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (surf) { if (!parent) rn_diag_surface_wrapper_gone(surfId); CFRelease(surf); }
 }
 // IOSurface textures use a packed staging copy by default. The optional host
 // import below reads aligned, read-only surfaces directly through a GPU copy.
@@ -1955,6 +2360,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
             rn_vk_invalidate_cached_surface(vk, sid, (uint32_t)surfPlane);
         }
         if (rn_vk_image_scanout_source(img)) atomic_fetch_add(&g_late_rewrapped, 1);
+        rn_diag_surface_wrapper(sid, w, h, hadSeed != 0, rn_vk_image_gpu_seed_matches(img, curSeed) != 0);
     }
     return self;
 }
@@ -2033,7 +2439,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     *outBytes = importBytes;
     return YES;
 }
-- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit {
+- (BOOL)syncFromLockedSurfaceWithSeed:(uint32_t)seed start:(uint64_t)start forceAudit:(BOOL)forceAudit result:(RNDiagImportResult *)result flow:(RNCompositeFlow *)flow {
     uint64_t directGen = 0;
     rn_vk_buffer *directBuf = rn_vk_image_shared_direct_buf(img, &directGen);
     rn_vk_image_clear_shared_direct(img);
@@ -2066,7 +2472,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
             rn_vk_image_shared_vram_gen(img) != directGen) {
             rn_vk *vk = rn_vk_shared();
             const rn_vk_host_copy copy = {img, directBuf, (size_t)w * texel, 0};
-            if (rn_vk_surfaces_copy_from_host(vk, &copy, 1) != 1) {
+            if (rn_comp_immediate_copy(vk, &copy, 1, (size_t)w * h * texel, flow, RN_DMA_VRAM) != 1) {
                 rn_profile_end("import", "shared_vram_demote_failed", start, 0, -1);
                 return NO;
             }
@@ -2104,7 +2510,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
                     return NO;
                 }
                 const rn_vk_host_copy copy = {img, vramBuf, (size_t)w * texel, 0};
-                if (rn_vk_surfaces_copy_from_host(vk, &copy, 1) != 1) {
+                if (rn_comp_immediate_copy(vk, &copy, 1, (size_t)w * h * texel, flow, RN_DMA_VRAM) != 1) {
                     rn_profile_end("import", "shared_vram_copy_failed", start, 0, -1);
                     return NO;
                 }
@@ -2190,11 +2596,15 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     seedClean = clean;
     rn_vk_image_set_surface_seed(img, seed, surfSeedValid, untrusted, clean);
     rn_vk_image_set_mirror_valid(img, surfSeedValid);
+    if (result && surfSeedValid) *result = copied ? RN_IMPORT_STAGING : RN_IMPORT_COMPARED;
     rn_profile_end("import", !readable ? "invalid_layout" : !unlocked ? "unlock_failed" : path, start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
 - (BOOL)syncFromSurface {
-    if (parent) return [parent syncFromSurface];
+    return [self syncFromSurfaceWithResult:NULL];
+}
+- (BOOL)syncFromSurfaceWithResult:(RNDiagImportResult *)result {
+    if (parent) return [parent syncFromSurfaceWithResult:result];
     if (!surf) return YES;
     uint64_t start = rn_profile_start();
     BOOL forceAudit = NO;
@@ -2232,7 +2642,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
         rn_profile_end("import", "lock_failed", start, 0, -1);
         return NO;
     }
-    return [self syncFromLockedSurfaceWithSeed:seed start:start forceAudit:forceAudit];
+    return [self syncFromLockedSurfaceWithSeed:seed start:start forceAudit:forceAudit result:result flow:NULL];
 }
 - (BOOL)syncToSurface {
     if (parent) return [parent syncToSurface];
@@ -3524,6 +3934,14 @@ typedef struct {
     BOOL skipWriteback;
 } RNScanoutCopy;
 
+// Whether `target` is one of the leased surfaces whose export to host memory is skipped (rn_scanout_handoff_enabled).
+static BOOL rn_scanout_lease_skips_export(const RNScanoutCopy *copies, unsigned count, RedNaviMTLTexture *target, BOOL enabled) {
+    if (!enabled) return NO;
+    for (unsigned i = 0; i < count; i++)
+        if (copies[i].texture == target && copies[i].skipWriteback) return YES;
+    return NO;
+}
+
 static BOOL rn_shared_surface_allows_skip_writeback(const RedNaviMTLTexture *t, uint32_t flags, BOOL eagerSkip) {
     if (!t) return NO;
     if (eagerSkip) return YES;
@@ -3699,7 +4117,9 @@ static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t
     NSOrderedSet<RedNaviMTLTexture *> *written, RNScanoutCopy copies[2], NSMutableSet<RedNaviMTLTexture *> *unobserved,
     BOOL *abortFailed) {
     unsigned count = 0;
-    const BOOL skip = rn_env_flags()->skipScanoutReadback;
+    // If GPU writeback cannot be encoded, preserve the ordinary readback and
+    // syncToSurface fallback. A lease alone cannot make host memory current.
+    const BOOL skip = rn_env_flags()->skipScanoutReadback && !rn_pipe_handoff_enabled();
     for (RedNaviMTLTexture *texture in written) {
         if (!texture->surf || !rn_vk_render_batch_writes_image(batch, texture->img)) continue;
         if (texture->scanoutSkipRemaining > 0u) {
@@ -3846,13 +4266,14 @@ typedef struct {
     unsigned next;
 } RNUploadCache;
 
-static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts,
-                              uint32_t bufMask, uint32_t bytesMask, rn_tex_mask texMask, uint16_t sampMask, uint32_t accelMask,
-                              RedNaviMTLBuffer *__unsafe_unretained const *bufs, const uint64_t *offs, const void *const *bytesPtr, const uint32_t *bytesLen,
-                              RedNaviMTLTexture *__unsafe_unretained const *texs, RedNaviMTLSamplerState *__unsafe_unretained const *samps,
-                              id __unsafe_unretained const *accels,
-                              const BOOL *hasSampLod, const float *sampLodMin, const float *sampLodMax,
-                              rn_vk_arg *av, NSMutableArray *temps, rn_vk_buffer *stageConstants, RNUploadCache *uploadCache) {
+static NSString *rn_bind_args_ex(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts,
+                                 uint32_t bufMask, uint32_t bytesMask, rn_tex_mask texMask, uint16_t sampMask, uint32_t accelMask,
+                                 RedNaviMTLBuffer *__unsafe_unretained const *bufs, const uint64_t *offs, const void *const *bytesPtr, const uint32_t *bytesLen,
+                                 RedNaviMTLTexture *__unsafe_unretained const *texs, RedNaviMTLSamplerState *__unsafe_unretained const *samps,
+                                 id __unsafe_unretained const *accels,
+                                 const BOOL *hasSampLod, const float *sampLodMin, const float *sampLodMax,
+                                 rn_vk_arg *av, NSMutableArray *temps, rn_vk_buffer *stageConstants, RNUploadCache *uploadCache,
+                                 BOOL allowUnaligned) {
     unsigned ai = 0;                                    // `av` is per descriptor: a binding of `counts[i]` array elements consumes that many consecutive entries
     for (unsigned i = 0; i < n; i++) {
         const unsigned cnt = counts && counts[i] ? counts[i] : 1;
@@ -3878,7 +4299,7 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
                 const BOOL isUbo = (kind[i] & 0xff) == RN_VK_UNIFORM_BUFFER;
                 const uint64_t al = vk ? (isUbo ? rn_vk_uniform_offset_alignment(vk) : rn_vk_storage_offset_alignment(vk)) : 4;
                 const uint64_t len = rn_vk_buffer_length(vb);
-                if ((al & (al - 1)) == 0 ? (offs[m] & (al - 1)) != 0 : (offs[m] % al) != 0)
+                if (!allowUnaligned && ((al & (al - 1)) == 0 ? (offs[m] & (al - 1)) != 0 : (offs[m] % al) != 0))
                     return [NSString stringWithFormat:@"the %s buffer bound at index %u has the offset %lu, which is not a multiple of the offset alignment %lu", isUbo ? "uniform" : "storage", m, (unsigned long)offs[m], (unsigned long)al];
                 if (offs[m] >= len) return [NSString stringWithFormat:@"the buffer bound at index %u has the offset %lu, which is beyond its %lu bytes", m, (unsigned long)offs[m], (unsigned long)len];
                 av[ai].buffer = vb; av[ai].offset = offs[m]; break;
@@ -4008,6 +4429,18 @@ static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, 
         }
     }
     return nil;
+}
+
+static NSString *rn_bind_args(rn_vk *vk, rn_vk_render_batch *batch, unsigned n, const unsigned *kind, const unsigned *mi, const unsigned *counts,
+                              uint32_t bufMask, uint32_t bytesMask, rn_tex_mask texMask, uint16_t sampMask, uint32_t accelMask,
+                              RedNaviMTLBuffer *__unsafe_unretained const *bufs, const uint64_t *offs, const void *const *bytesPtr, const uint32_t *bytesLen,
+                              RedNaviMTLTexture *__unsafe_unretained const *texs, RedNaviMTLSamplerState *__unsafe_unretained const *samps,
+                              id __unsafe_unretained const *accels,
+                              const BOOL *hasSampLod, const float *sampLodMin, const float *sampLodMax,
+                              rn_vk_arg *av, NSMutableArray *temps, rn_vk_buffer *stageConstants, RNUploadCache *uploadCache) {
+    return rn_bind_args_ex(vk, batch, n, kind, mi, counts, bufMask, bytesMask, texMask, sampMask, accelMask,
+        bufs, offs, bytesPtr, bytesLen, texs, samps, accels, hasSampLod, sampLodMin, sampLodMax,
+        av, temps, stageConstants, uploadCache, NO);
 }
 
 // Chunked bump-allocator for per-pass/per-encoder inline bytes (setBytes and >1 viewports/scissors).
@@ -4148,40 +4581,226 @@ static void rn_slab_splice(RNByteSlab **dst, RNByteSlab **src) {
 @implementation RNDispatch
 @end
 
-static NSString *rn_bind_dispatch_args(rn_vk *vk, rn_vk_render_batch *batch, RNDispatch *d, rn_vk_compute *compute,
-                                      unsigned nbind, const unsigned *kind, const unsigned *metalIndex, const unsigned *counts,
-                                      rn_vk_arg av[RN_VK_MAX_BINDINGS], NSMutableArray<NSValue *> *temps, RNUploadCache *uploadCache) {
+typedef struct {
+    rn_vk_buffer *src;
+    rn_vk_buffer *tmp;
+    uint64_t off;
+    uint64_t size;
+    uint64_t align;
+    BOOL writable;
+} RNComputeBounce;
+
+static BOOL rn_offset_aligned(uint64_t off, uint64_t align) {
+    if (!align) return YES;
+    return (align & (align - 1)) == 0 ? (off & (align - 1)) == 0 : (off % align) == 0;
+}
+
+static uint64_t rn_gcd_u64(uint64_t a, uint64_t b) {
+    while (b) { uint64_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static uint64_t rn_lcm_align(uint64_t a, uint64_t b) {
+    if (!a) return b;
+    if (!b) return a;
+    const uint64_t g = rn_gcd_u64(a, b);
+    const uint64_t q = a / g;
+    return q > UINT64_MAX / b ? 0 : q * b;
+}
+
+static NSString *rn_bounce_unaligned_compute_args(rn_vk *vk, rn_vk_render_batch *batch, rn_vk_compute *compute,
+                                                  unsigned nbind, const unsigned *kind, const unsigned *metalIndex, const unsigned *counts,
+                                                  uint32_t bufMask, RedNaviMTLBuffer *__unsafe_unretained const *bufs, const uint64_t *offs,
+                                                  rn_vk_arg av[RN_VK_MAX_BINDINGS], NSMutableArray<NSValue *> *temps,
+                                                  RNComputeBounce bounces[RN_VK_MAX_BINDINGS], unsigned *outBounceCount) {
+    if (outBounceCount) *outBounceCount = 0;
+    if (!vk || !outBounceCount) return nil;
+    typedef struct {
+        unsigned ai;
+        unsigned slot;
+        rn_vk_buffer *vb;
+        uint64_t off;
+        uint64_t len;
+        uint64_t align;
+        BOOL writable;
+        BOOL unaligned;
+        int group;
+    } Entry;
+    Entry entries[RN_VK_MAX_BINDINGS];
+    unsigned nent = 0;
+    BOOL anyUnaligned = NO;
+    const uint64_t storageAlign = rn_vk_storage_offset_alignment(vk);
+    const uint64_t uniformAlign = rn_vk_uniform_offset_alignment(vk);
+    const BOOL forceWritable = rn_env_flags()->spvOverrideDir != NULL;
+    unsigned ai = 0;
+    for (unsigned i = 0; i < nbind; i++) {
+        const unsigned k = kind[i] & 0xff;
+        const unsigned cnt = counts && counts[i] ? counts[i] : 1;
+        for (unsigned j = 0; j < cnt; j++, ai++) {
+            if (ai >= RN_VK_MAX_BINDINGS) break;
+            if (k != RN_VK_BUFFER && k != RN_VK_UNIFORM_BUFFER) continue;
+            const unsigned m = metalIndex[i] + j;
+            if (m >= RN_MTL_MAX_BUFFERS || !((bufMask >> m) & 1u) || !bufs[m] || !bufs[m]->b) continue;
+            rn_vk_buffer *vb = bufs[m]->b;
+            const uint64_t len = rn_vk_buffer_length(vb);
+            const uint64_t off = offs[m];
+            const BOOL isUbo = k == RN_VK_UNIFORM_BUFFER;
+            const uint64_t al = isUbo ? uniformAlign : storageAlign;
+            const BOOL unaligned = !rn_offset_aligned(off, al);
+            if (unaligned) anyUnaligned = YES;
+            const BOOL writable = !isUbo && (!compute || rn_vk_compute_binding_writable(compute, i) || forceWritable);
+            entries[nent++] = (Entry){
+                .ai = ai, .slot = m, .vb = vb, .off = off, .len = len, .align = al,
+                .writable = writable, .unaligned = unaligned, .group = -1
+            };
+        }
+    }
+    if (!anyUnaligned) return nil;
+
+    // Group unaligned bindings that share a backing buffer and compatible offset residue so
+    // aliases stay coherent; reject incompatible overlapping writable aliases instead of racing.
+    unsigned nb = 0;
+    for (unsigned e = 0; e < nent; e++) {
+        if (!entries[e].unaligned) continue;
+        // Check against every other binding on the same buffer for incompatible writable aliasing.
+        for (unsigned o = 0; o < nent; o++) {
+            if (o == e || entries[o].vb != entries[e].vb) continue;
+            if (!entries[e].writable && !entries[o].writable) continue;
+            const uint64_t maxAl = rn_lcm_align(entries[e].align, entries[o].align);
+            if (!maxAl || !rn_offset_aligned(entries[e].off >= entries[o].off ? entries[e].off - entries[o].off : entries[o].off - entries[e].off, maxAl)) {
+                return [NSString stringWithFormat:@"the unaligned %s buffer bound at index %u aliases another writable binding at index %u with an incompatible offset alignment",
+                    entries[e].writable ? "storage" : "uniform", entries[e].slot, entries[o].slot];
+            }
+        }
+        int found = -1;
+        for (unsigned g = 0; g < nb; g++) {
+            if (bounces[g].src != entries[e].vb) continue;
+            const uint64_t maxAl = rn_lcm_align(bounces[g].align, entries[e].align);
+            if (!maxAl) continue;
+            const uint64_t diff = entries[e].off >= bounces[g].off ? entries[e].off - bounces[g].off : bounces[g].off - entries[e].off;
+            if (rn_offset_aligned(diff, maxAl)) {
+                found = (int)g;
+                if (entries[e].off < bounces[g].off) bounces[g].off = entries[e].off;
+                bounces[g].align = maxAl;
+                bounces[g].writable = bounces[g].writable || entries[e].writable;
+                break;
+            }
+        }
+        if (found < 0) {
+            found = (int)nb;
+            bounces[nb++] = (RNComputeBounce){
+                .src = entries[e].vb, .tmp = NULL, .off = entries[e].off,
+                .size = entries[e].len, .align = entries[e].align, .writable = entries[e].writable
+            };
+        }
+        entries[e].group = found;
+    }
+    // Pull any aligned bindings on the same writable residue group into the shared bounce buffer.
+    for (unsigned e = 0; e < nent; e++) {
+        if (entries[e].group >= 0) continue;
+        for (unsigned g = 0; g < nb; g++) {
+            if (bounces[g].src != entries[e].vb || !bounces[g].writable) continue;
+            const uint64_t maxAl = rn_lcm_align(bounces[g].align, entries[e].align);
+            if (!maxAl) continue;
+            const uint64_t diff = entries[e].off >= bounces[g].off ? entries[e].off - bounces[g].off : bounces[g].off - entries[e].off;
+            if (rn_offset_aligned(diff, maxAl)) {
+                entries[e].group = (int)g;
+                if (entries[e].off < bounces[g].off) bounces[g].off = entries[e].off;
+                bounces[g].align = maxAl;
+                bounces[g].writable = bounces[g].writable || entries[e].writable;
+                break;
+            }
+        }
+    }
+    for (unsigned g = 0; g < nb; g++) {
+        const uint64_t copyLen = bounces[g].size - bounces[g].off;
+        if (!copyLen) return @"the unaligned buffer has zero remaining bytes";
+        rn_vk_buffer *tmp = rn_vk_upload_acquire(vk, (size_t)copyLen);
+        if (!tmp) return @"no memory for aligned compute buffer copy";
+        const int ok = batch
+            ? rn_vk_render_batch_copy_buffer(batch, bounces[g].src, bounces[g].off, tmp, 0, copyLen)
+            : rn_vk_buffer_copy(vk, bounces[g].src, bounces[g].off, tmp, 0, copyLen);
+        if (ok <= 0) {
+            rn_vk_upload_release(vk, tmp);
+            return @"could not copy unaligned compute buffer into aligned storage";
+        }
+        [temps addObject:[NSValue valueWithPointer:tmp]];
+        bounces[g].tmp = tmp;
+        bounces[g].size = copyLen;
+    }
+    for (unsigned e = 0; e < nent; e++) {
+        const int g = entries[e].group;
+        if (g < 0) continue;
+        av[entries[e].ai].buffer = bounces[g].tmp;
+        av[entries[e].ai].offset = entries[e].off - bounces[g].off;
+    }
+    *outBounceCount = nb;
+    return nil;
+}
+
+static NSString *rn_copy_back_compute_bounces(rn_vk *vk, rn_vk_render_batch *batch,
+                                              const RNComputeBounce *bounces, unsigned bounceCount) {
+    for (unsigned g = 0; g < bounceCount; g++) {
+        if (!bounces[g].writable || !bounces[g].tmp || !bounces[g].src || !bounces[g].size) continue;
+        const int ok = batch
+            ? rn_vk_render_batch_copy_buffer(batch, bounces[g].tmp, 0, bounces[g].src, bounces[g].off, bounces[g].size)
+            : rn_vk_buffer_copy(vk, bounces[g].tmp, 0, bounces[g].src, bounces[g].off, bounces[g].size);
+        if (ok <= 0) return @"could not copy aligned compute buffer back to unaligned storage";
+    }
+    return nil;
+}
+
+static NSString *rn_bind_dispatch_args_ex(rn_vk *vk, rn_vk_render_batch *batch, RNDispatch *d, rn_vk_compute *compute,
+                                         unsigned nbind, const unsigned *kind, const unsigned *metalIndex, const unsigned *counts,
+                                         rn_vk_arg av[RN_VK_MAX_BINDINGS], NSMutableArray<NSValue *> *temps, RNUploadCache *uploadCache,
+                                         RNComputeBounce bounces[RN_VK_MAX_BINDINGS], unsigned *outBounceCount) {
+    if (outBounceCount) *outBounceCount = 0;
+    const BOOL allowBounce = bounces != NULL && outBounceCount != NULL;
+    uint32_t effBufMask = 0;
+    NSString *err = nil;
     if (d->hasMasks) {
-        return rn_bind_args(vk, batch, nbind, kind, metalIndex, counts,
+        effBufMask = d->bufMask;
+        err = rn_bind_args_ex(vk, batch, nbind, kind, metalIndex, counts,
             d->bufMask, d->bytesMask, d->texMask, d->sampMask, d->accelMask,
             d->bufs, d->offs, d->bytesPtr, d->bytesLen, d->texs, d->samps,
             (id __unsafe_unretained const *)d->accels,
-            d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute), uploadCache);
-    }
-    const void *cBytesPtr[RN_MTL_MAX_BUFFERS];
-    uint32_t cBytesLen[RN_MTL_MAX_BUFFERS];
-    uint32_t cBufMask = 0, cBytesMask = 0, cAccelMask = 0;
-    for (unsigned bi = 0; bi < RN_MTL_MAX_BUFFERS; bi++) {
-        if (d->bufs[bi]) cBufMask |= (1u << bi);
-        if (d->accels[bi]) cAccelMask |= (1u << bi);
-        if (d->bytesPtr[bi]) {
-            cBytesMask |= (1u << bi);
-            cBytesPtr[bi] = d->bytesPtr[bi];
-            cBytesLen[bi] = d->bytesLen[bi];
-        } else if (d->bytesAt[bi]) {
-            cBytesMask |= (1u << bi);
-            cBytesPtr[bi] = d->bytesAt[bi].bytes;
-            cBytesLen[bi] = (uint32_t)d->bytesAt[bi].length;
-        } else {
-            cBytesPtr[bi] = NULL;
-            cBytesLen[bi] = 0;
+            d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute), uploadCache, allowBounce);
+    } else {
+        const void *cBytesPtr[RN_MTL_MAX_BUFFERS];
+        uint32_t cBytesLen[RN_MTL_MAX_BUFFERS];
+        uint32_t cBufMask = 0, cBytesMask = 0, cAccelMask = 0;
+        for (unsigned bi = 0; bi < RN_MTL_MAX_BUFFERS; bi++) {
+            if (d->bufs[bi]) cBufMask |= (1u << bi);
+            if (d->accels[bi]) cAccelMask |= (1u << bi);
+            if (d->bytesPtr[bi]) {
+                cBytesMask |= (1u << bi);
+                cBytesPtr[bi] = d->bytesPtr[bi];
+                cBytesLen[bi] = d->bytesLen[bi];
+            } else if (d->bytesAt[bi]) {
+                cBytesMask |= (1u << bi);
+                cBytesPtr[bi] = d->bytesAt[bi].bytes;
+                cBytesLen[bi] = (uint32_t)d->bytesAt[bi].length;
+            } else {
+                cBytesPtr[bi] = NULL;
+                cBytesLen[bi] = 0;
+            }
         }
+        effBufMask = cBufMask;
+        err = rn_bind_args_ex(vk, batch, nbind, kind, metalIndex, counts,
+            cBufMask, cBytesMask, UINT64_MAX, UINT16_MAX, cAccelMask,
+            d->bufs, d->offs, cBytesPtr, cBytesLen, d->texs, d->samps,
+            (id __unsafe_unretained const *)d->accels,
+            d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute), uploadCache, allowBounce);
     }
-    return rn_bind_args(vk, batch, nbind, kind, metalIndex, counts,
-        cBufMask, cBytesMask, UINT64_MAX, UINT16_MAX, cAccelMask,
-        d->bufs, d->offs, cBytesPtr, cBytesLen, d->texs, d->samps,
-        (id __unsafe_unretained const *)d->accels,
-        d->hasSampLod, d->sampLodMin, d->sampLodMax, av, temps, rn_vk_compute_constants(compute), uploadCache);
+    if (err || !allowBounce) return err;
+    return rn_bounce_unaligned_compute_args(vk, batch, compute, nbind, kind, metalIndex, counts,
+        effBufMask, d->bufs, d->offs, av, temps, bounces, outBounceCount);
+}
+
+static NSString *rn_bind_dispatch_args(rn_vk *vk, rn_vk_render_batch *batch, RNDispatch *d, rn_vk_compute *compute,
+                                      unsigned nbind, const unsigned *kind, const unsigned *metalIndex, const unsigned *counts,
+                                      rn_vk_arg av[RN_VK_MAX_BINDINGS], NSMutableArray<NSValue *> *temps, RNUploadCache *uploadCache) {
+    return rn_bind_dispatch_args_ex(vk, batch, d, compute, nbind, kind, metalIndex, counts, av, temps, uploadCache, NULL, NULL);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- render pipelines and passes
@@ -5625,6 +6244,11 @@ static RNFenceOp *rn_fence_op(id<MTLDevice> device, id<MTLFence> fence, BOOL wai
     void (^retireThunk)(void);
     _Atomic uint32_t retireClaimed;
     _Atomic uint32_t asyncScanoutHandedOff;     // 1 when direct scanout lease was handed off with RN_DCN_FINISH_PENDING_GPU
+    RNCompositeSample compositeSample;
+    uint8_t diagCaller;                         // RN_DIAG_CALLER_*: who called commitAndWaitUntilSubmitted (counters only)
+    BOOL pipeSubmit;                            // immutable after first commit, never inferred from diagnostic counters
+    dispatch_group_t pipeVisibility;            // installed before Scheduled; success or full-completion fallback
+    atomic_bool pipeVisible;
     os_unfair_lock *inlineQueueLock;
     _Atomic uint32_t *inlineQueuePending;
     RNByteSlab *computeByteSlabs;
@@ -9449,7 +10073,7 @@ static void rn_frame_leave(RNFrameResources *frame) {
 static BOOL rn_reserve_texture(RNFrameResources *__unsafe_unretained frame, RedNaviMTLTexture *__unsafe_unretained t, BOOL write) {
     if (!t) return YES;
     while (t->parent) t = t->parent;
-    if (t->srcBuf || t->srcRaw || t->srcBase) return NO;
+    if (t->srcBuf || t->srcRaw || t->srcBase) { rn_tls_deny_hint = RN_DENY_CLIENT_MEMORY_TEXTURE; return NO; }
     frame->hasTexture = YES;
     if (t->storageMode_ != MTLStorageModePrivate) frame->hasHostTexture = YES;
     NSMutableSet *accesses = write ? frame->writes : frame->reads;
@@ -9475,7 +10099,7 @@ static BOOL rn_reserve_texture(RNFrameResources *__unsafe_unretained frame, RedN
 
 static BOOL rn_reserve_buffer_span(RNFrameResources *__unsafe_unretained frame, RedNaviMTLBuffer *__unsafe_unretained b, BOOL write, NSUInteger offset, NSUInteger size, BOOL exact) {
     if (!b) return YES;
-    if (b->userGone || (b->userPtr && !b->userZeroCopy)) return NO;
+    if (b->userGone || (b->userPtr && !b->userZeroCopy)) { rn_tls_deny_hint = RN_DENY_CALLER_BUFFER; return NO; }
     if (b->userZeroCopy) frame->hasImportedBuffer = YES;
     NSMutableSet *__unsafe_unretained accesses = write ? frame->writes : frame->reads;
     // Copies alternate source reads and destination writes. Reuse membership
@@ -9705,7 +10329,13 @@ static BOOL rn_reserve_blit(RNFrameResources * _Nonnull __unsafe_unretained fram
 
 static RNFrameResources *rn_frame_resources(NSArray *records) {
     const RNEnvFlags *env = rn_env_flags();
-    if (frameOverlapDisabled || !records.count || env->dumpPasses || env->disableRenderBatch) return nil;
+    // The reason of a refusal is left for rn_prepare_frame to count; nothing else reads it.
+#define RN_FRAME_DENY(why) do { rn_tls_deny_reason = rn_tls_deny_hint ? rn_tls_deny_hint : (why); return nil; } while (0)
+    rn_tls_deny_hint = 0;
+    rn_tls_deny_reason = RN_DENY_NONE;
+    if (frameOverlapDisabled) RN_FRAME_DENY(RN_DENY_OVERLAP_DISABLED);
+    if (!records.count) RN_FRAME_DENY(RN_DENY_NO_RECORDS);
+    if (env->dumpPasses || env->disableRenderBatch) RN_FRAME_DENY(RN_DENY_BATCH_DISABLED);
     const BOOL shaderOverrides = env->spvOverrideDir;
     RNFrameResources *frame = [[RNFrameResources alloc] initFast];
     BOOL seenWork = NO, seenTrailingSignal = NO;
@@ -9716,7 +10346,8 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     for (id record in records) {
         const NSUInteger idx = next++;
         if ([record isKindOfClass:[RNBlit class]]) {
-            if (seenTrailingSignal || !rn_reserve_blit(frame, record)) return nil;
+            if (seenTrailingSignal) RN_FRAME_DENY(RN_DENY_WORK_AFTER_SIGNAL);
+            if (!rn_reserve_blit(frame, record)) RN_FRAME_DENY(RN_DENY_BLIT);
             seenBlit = YES;
             if (!seenWork) { seenWork = YES; firstWork = idx; }
             lastWork = idx;
@@ -9727,12 +10358,12 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             BOOL wait, deviceOnly;
             if (eventOp) {
                 RNEventOp *op = record;
-                if (![op->event isKindOfClass:[RedNaviMTLSharedEvent class]]) return nil;
+                if (![op->event isKindOfClass:[RedNaviMTLSharedEvent class]]) RN_FRAME_DENY(RN_DENY_FOREIGN_EVENT);
                 wait = op->wait;
                 deviceOnly = op->event->deviceOnly;
             } else {
                 RNFenceOp *op = record;
-                if (!env->gpuSync || !op->ticket) return nil;
+                if (!env->gpuSync || !op->ticket) RN_FRAME_DENY(RN_DENY_FENCE_UNSUPPORTED);
                 frame->hasFence = YES;
                 wait = op->wait;
                 deviceOnly = YES;
@@ -9740,56 +10371,57 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
             frame->deviceDependency |= deviceOnly;
             if (wait) {
                 // Check leading waits before reserving a frame slot.
-                if (seenWork || seenTrailingSignal) return nil;
+                if (seenWork || seenTrailingSignal) RN_FRAME_DENY(RN_DENY_WAIT_AFTER_WORK);
                 if (!frame->leadingWaits) frame->leadingWaits = [NSMutableArray new];
                 [frame->leadingWaits addObject:record];
                 continue;
             }
             // Only trailing event signals (after all GPU work, e.g. Dawn/Graphite frame fence) overlap cleanly.
-            if (!seenWork) return nil;
+            if (!seenWork) RN_FRAME_DENY(RN_DENY_SIGNAL_BEFORE_WORK);
             seenTrailingSignal = YES;
             frame->deviceSignal |= deviceOnly;
             if (!frame->trailingSignals) frame->trailingSignals = [NSMutableArray new];
             [frame->trailingSignals addObject:record];
             continue;
         }
-        if (seenTrailingSignal) return nil;
-        if ([record isKindOfClass:[RNCounterOp class]]) return nil;
+        if (seenTrailingSignal) RN_FRAME_DENY(RN_DENY_WORK_AFTER_SIGNAL);
+        if ([record isKindOfClass:[RNCounterOp class]]) RN_FRAME_DENY(RN_DENY_COUNTER_OP);
         if ([record isKindOfClass:[RNComputeBarrier class]]) continue;
         if ([record isKindOfClass:[RNDispatch class]]) {
             BOOL dispatchBuffersOnly = NO;
             ++dispatchCount;
             if ((passCount && passCount + dispatchCount > RN_VK_RENDER_BATCH_LIMIT) ||
-                !rn_reserve_direct_dispatch(frame, record, &dispatchBuffersOnly)) return nil;
+                !rn_reserve_direct_dispatch(frame, record, &dispatchBuffersOnly)) RN_FRAME_DENY(RN_DENY_DISPATCH);
             allDispatchesBuffersOnly &= dispatchBuffersOnly;
             if (!seenWork) { seenWork = YES; firstWork = idx; }
             lastWork = idx;
             continue;
         }
-        if (![record isKindOfClass:[RNRenderPass class]]) return nil;
+        if (![record isKindOfClass:[RNRenderPass class]])
+            RN_FRAME_DENY([NSStringFromClass([record class]) isEqualToString:@"RNSurfaceSync"] ? RN_DENY_SURFACE_SYNC : RN_DENY_OTHER_RECORD);
         frame->hasRenderPass = YES;
-        if (++passCount > RN_VK_RENDER_BATCH_LIMIT || passCount + dispatchCount > RN_VK_RENDER_BATCH_LIMIT) return nil;
+        if (++passCount > RN_VK_RENDER_BATCH_LIMIT || passCount + dispatchCount > RN_VK_RENDER_BATCH_LIMIT) RN_FRAME_DENY(RN_DENY_PASS_LIMIT);
         RNRenderPass *pass = record;
         frame->totalDraws += pass->drawCount;
-        if (pass->splitDepthTex || pass->splitStencilTex) return nil;
+        if (pass->splitDepthTex || pass->splitStencilTex) RN_FRAME_DENY(RN_DENY_SPLIT_DEPTH_STENCIL);
         if (!rn_reserve_texture(frame, pass->depthTexture, YES) ||
             !rn_reserve_texture(frame, pass->depthResolveTexture, YES) ||
-            !rn_reserve_buffer(frame, pass->visibilityBuffer, YES)) return nil;
+            !rn_reserve_buffer(frame, pass->visibilityBuffer, YES)) RN_FRAME_DENY(RN_DENY_PASS_TARGET);
         for (RNRenderTimestamp *timestamp in pass->timestamps)
-            if (!rn_reserve_buffer_range(frame, timestamp->buffer, YES, timestamp->offset, sizeof(uint64_t))) return nil;
+            if (!rn_reserve_buffer_range(frame, timestamp->buffer, YES, timestamp->offset, sizeof(uint64_t))) RN_FRAME_DENY(RN_DENY_PASS_TARGET);
         for (unsigned i = 0; i < pass->nt; i++)
-            if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) return nil;
+            if (!rn_reserve_texture(frame, pass->tex[i], YES) || !rn_reserve_texture(frame, pass->resolve[i], YES)) RN_FRAME_DENY(RN_DENY_PASS_TARGET);
         RedNaviMTLTexture *__unsafe_unretained lastReadTex = nil;
         RedNaviMTLBuffer *__unsafe_unretained lastReadBuf = nil;
         uint32_t lastResGen = 0;
         for (uint32_t di = 0; di < pass->drawCount; di++) {
             const RNDraw *draw = &pass->draws[di];
             if (draw->indexBuf && draw->indexBuf != lastReadBuf) {
-                if (!rn_reserve_buffer(frame, draw->indexBuf, NO)) return nil;
+                if (!rn_reserve_buffer(frame, draw->indexBuf, NO)) RN_FRAME_DENY(RN_DENY_DRAW_BUFFER);
                 lastReadBuf = draw->indexBuf;
             }
             if (draw->indirect && draw->indirect != lastReadBuf) {
-                if (!rn_reserve_buffer(frame, draw->indirect, NO)) return nil;
+                if (!rn_reserve_buffer(frame, draw->indirect, NO)) RN_FRAME_DENY(RN_DENY_DRAW_BUFFER);
                 lastReadBuf = draw->indirect;
             }
             if (draw->resourceGen && draw->resourceGen == lastResGen && !draw->isTess && !draw->isMesh) continue;
@@ -9799,22 +10431,22 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                     for (rn_tex_mask m = draw->texMask[stage]; m; ) {
                         RedNaviMTLTexture *__unsafe_unretained t = draw->texs[stage][rn_tm_pop(&m)];
                         if (t && t != lastReadTex) {
-                            if (!rn_reserve_texture(frame, t, NO)) return nil;
+                            if (!rn_reserve_texture(frame, t, NO)) RN_FRAME_DENY(RN_DENY_DRAW_TEXTURE);
                             lastReadTex = t;
                         }
                     }
                     for (uint32_t m = draw->bufMask[stage]; m; m &= m - 1) {
                         RedNaviMTLBuffer *__unsafe_unretained b = draw->bufs[stage][__builtin_ctz(m)];
                         if (b && b != lastReadBuf) {
-                            if (!rn_reserve_buffer(frame, b, NO)) return nil;
+                            if (!rn_reserve_buffer(frame, b, NO)) RN_FRAME_DENY(RN_DENY_DRAW_BUFFER);
                             lastReadBuf = b;
                         }
                     }
                 } else {
                     for (unsigned i = 0; i < RN_MTL_MAX_TEXTURES; i++)
-                        if (!rn_reserve_texture(frame, draw->texs[stage][i], NO)) return nil;
+                        if (!rn_reserve_texture(frame, draw->texs[stage][i], NO)) RN_FRAME_DENY(RN_DENY_DRAW_TEXTURE);
                     for (unsigned i = 0; i < RN_MTL_MAX_BUFFERS; i++)
-                        if (!rn_reserve_buffer(frame, draw->bufs[stage][i], NO)) return nil;
+                        if (!rn_reserve_buffer(frame, draw->bufs[stage][i], NO)) RN_FRAME_DENY(RN_DENY_DRAW_BUFFER);
                 }
                 if (!pipeline) continue;
                 for (unsigned i = 0; i < pipeline->n[stage]; i++) {
@@ -9825,10 +10457,10 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
                         const unsigned slot = index + e;
                         if ((kind == RN_VK_STORAGE_IMAGE || kind == RN_VK_STORAGE_MIP_CHAIN) &&
                             slot < RN_MTL_MAX_TEXTURES && (!draw->hasMasks || ((draw->texMask[stage] >> slot) & 1ull)) &&
-                            !rn_reserve_texture(frame, draw->texs[stage][slot], YES)) return nil;
+                            !rn_reserve_texture(frame, draw->texs[stage][slot], YES)) RN_FRAME_DENY(RN_DENY_DRAW_STORAGE);
                         if (kind == RN_VK_BUFFER && slot < RN_MTL_MAX_BUFFERS && (pipeline->binds[stage][i].writable || shaderOverrides) &&
                             (!draw->hasMasks || ((draw->bufMask[stage] >> slot) & 1u)) &&
-                            !rn_reserve_buffer(frame, draw->bufs[stage][slot], YES)) return nil;
+                            !rn_reserve_buffer(frame, draw->bufs[stage][slot], YES)) RN_FRAME_DENY(RN_DENY_DRAW_STORAGE);
                     }
                 }
             }
@@ -9837,10 +10469,10 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
         if (!seenWork) { seenWork = YES; firstWork = idx; }
         lastWork = idx;
     }
-    if (!seenWork) return nil;
+    if (!seenWork) RN_FRAME_DENY(RN_DENY_NO_WORK);
     frame->hasBlit = seenBlit;
     frame->allBlitsDeviceSafe = !seenBlit;
-    if (dispatchCount && !env->gpuSync) return nil;
+    if (dispatchCount && !env->gpuSync) RN_FRAME_DENY(RN_DENY_DISPATCH_NO_GPU_SYNC);
     frame->hasCompute = dispatchCount != 0;
     frame->buffersOnlyCompute = dispatchCount != 0 && !passCount && !seenBlit && allDispatchesBuffersOnly;
     frame->firstWorkIndex = firstWork;
@@ -9849,11 +10481,19 @@ static RNFrameResources *rn_frame_resources(NSArray *records) {
     if (frame->surfaceWrites.count) {
         RNSurfaceWriters writers = {0};
         for (RedNaviMTLTexture *written in frame->surfaceWrites)
-            if (rn_surface_writer_access(&writers, written, YES)) return nil;
+            if (rn_surface_writer_access(&writers, written, YES)) RN_FRAME_DENY(RN_DENY_SURFACE_ALIAS);
         for (RedNaviMTLTexture *other in frame->surfaceReads)
-            if (rn_surface_writer_access(&writers, other, NO)) return nil;
+            if (rn_surface_writer_access(&writers, other, NO)) RN_FRAME_DENY(RN_DENY_SURFACE_ALIAS);
     }
     return frame;
+#undef RN_FRAME_DENY
+}
+
+// Called synchronously, only after the fence and image bookkeeping. The
+// observer does not own the block, frame, command buffer or Vulkan resources.
+static void rn_pipe_notify(void * _Nonnull context) {
+    void (^publish)(void) = (__bridge void (^)(void))context;
+    publish();
 }
 
 static void rn_command_accepted(void *context) {
@@ -9880,6 +10520,16 @@ static void rn_call_command_handlers(NSArray *handlers, id<MTLCommandBuffer> com
     inCommandHandler++;
     for (MTLCommandBufferHandler handler in handlers) handler(command);
     inCommandHandler--;
+}
+
+// The reason for ending a waited batch; charged only if a later batch waits.
+static unsigned rn_comp_cut_reason(id following, BOOL endOfSegment) {
+    if (!endOfSegment) return following ? RN_CUT_LIMIT : RN_CUT_FALLBACK;
+    if ([following isKindOfClass:[RNSurfaceSync class]]) return RN_CUT_ALIAS;
+    if ([following isKindOfClass:[RNEventOp class]]) return RN_CUT_EVENT;
+    if ([following isKindOfClass:[RNFenceOp class]]) return RN_CUT_FENCE;
+    if ([following isKindOfClass:[RNICBBlit class]] || [following isKindOfClass:[RNICBRangeRead class]]) return RN_CUT_ICB;
+    return RN_CUT_OTHER;
 }
 
 static BOOL rn_sync_record(id record) {
@@ -10472,14 +11122,21 @@ static BOOL rn_gpu_dependency_frame(RNFrameResources *frame, RedNaviMTLCommandBu
 static RNFrameResources * _Nullable rn_prepare_frame(RedNaviMTLCommandBuffer * _Nonnull cb) {
     // Keep a dense scatter off the inline submitter. The queue worker still
     // enters the synchronous drain and rechecks every mapping before copying.
+    RNDiagCaller *diag = rn_diag_caller(cb->diagCaller);
     RNImportScatter plan;
-    if (rn_import_scatter_candidate(cb, &plan)) return nil;
+    if (rn_import_scatter_candidate(cb, &plan)) { rn_diag_add(&diag->frameDenied[RN_DENY_IMPORT_SCATTER], 1); return nil; }
     RNFrameResources *frame = rn_frame_resources(cb->records);
-    if (!frame) return nil;
+    if (!frame) {
+        if (cb->compositeSample.start && rn_tls_deny_reason == RN_DENY_CLIENT_MEMORY_TEXTURE)
+            cb->compositeSample.path = RN_COMP_CLIENT;
+        rn_diag_add(&diag->frameDenied[rn_tls_deny_reason < RN_DENY_COUNT ? rn_tls_deny_reason : RN_DENY_NONE], 1);
+        return nil;
+    }
     frame->dependencyDevice = cb->dev;
     frame->commandQueue = cb->queue;
     frame->gpuDependencySafe = rn_gpu_dependency_frame(frame, cb);
-    if (frame->hasFence && !frame->gpuDependencySafe) return nil;
+    if (frame->hasFence && !frame->gpuDependencySafe) { rn_diag_add(&diag->frameDenied[RN_DENY_FENCE_HOST_DEPENDENCY], 1); return nil; }
+    rn_diag_add(&diag->frameGranted, 1);
 
     // Only a same-queue texture conflict needs this proof. A frame with no
     // blits has vacuously device-safe blits; otherwise validate every blit.
@@ -10564,6 +11221,7 @@ typedef struct {
     rn_surface_digest digest;
     uint32_t seed;
     BOOL digestValid;
+    RNDiagRead diagRead;
 } RNDmaEntry;
 
 enum { RN_DMA_INLINE = 32 };
@@ -10645,6 +11303,7 @@ static BOOL rn_finish_dma_import(RNDmaImport *dma, BOOL succeeded) {
         const uint64_t sgen = entry->sharedGen;
         const BOOL unlocked = sgen ? YES : (IOSurfaceUnlock(t->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
         unlockOk &= unlocked;
+        rn_diag_import_done(entry->diagRead, succeeded && unlocked ? RN_IMPORT_DMA : RN_IMPORT_FAILED);
         if (succeeded && unlocked) {
             int untrusted = 0;
             unsigned clean = 0;
@@ -10685,9 +11344,19 @@ static BOOL rn_fallback_dma_import(RNDmaImport *dma) {
     for (unsigned i = 0; i < dma->count; i++)
         ok &= rn_unlock_surface_read(dma->entries[i].texture);
     rn_profile_end("import", "gpu_host_copy", dma->started, dma->bytes, -1);
-    for (unsigned i = 0; ok && i < dma->count; i++) {
-        if (![dma->entries[i].texture syncFromSurface]) { ok = NO; break; }
-        [dma->entries[i].texture syncFromBuffer];
+    for (unsigned i = 0; i < dma->count; i++) {
+        const RNDmaEntry *entry = &dma->entries[i];
+        RNDiagImportResult result = RN_IMPORT_NO_HOST;
+        if (ok) ok = [entry->texture syncFromSurfaceWithResult:&result];
+        RNDiagRead read = entry->diagRead;
+        if (read.serial) {
+            read.fallback = YES;
+            // The fallback dropped the original read lock. Never credit newer pixels to the old lease.
+            if (!ok) result = RN_IMPORT_FAILED;
+            else if (!entry->texture->surfSeedValid || entry->texture->surfSeed != entry->seed) result = RN_IMPORT_CHANGED_SEED;
+            rn_diag_import_done(read, result);
+        }
+        if (ok) [entry->texture syncFromBuffer];
     }
     rn_free_dma_import(dma);
     return ok;
@@ -10842,7 +11511,8 @@ static void rn_report_surface_import(RedNaviMTLTexture *t, const char *step, int
 static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten,
                                         RNDmaImport *deferred, NSMutableSet<RedNaviMTLTexture *> *outDisallowSharedExport,
                                         NSMutableSet<RedNaviMTLTexture *> *outSurfaceReads, RedNaviMTLCommandBuffer *splitter,
-                                        RNFrameResources *activeFrame) {
+                                        RNFrameResources *activeFrame, unsigned diagReader, RNCompositeFlow *flow) {
+    const uint64_t scanBegin = flow ? rn_comp_now() : 0;
     static BOOL hostImportEnabled;
     static dispatch_once_t hostImportOnce;
     dispatch_once(&hostImportOnce, ^{
@@ -11042,6 +11712,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
         }
     }
     [outSurfaceReads removeAllObjects];
+    if (flow) rn_comp_end(&flow->scan, scanBegin);
     if (!surfAll) return YES;
     if (outSurfaceReads) {
         for (RedNaviMTLTexture *texture in surfRead)
@@ -11089,7 +11760,15 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                     }
                     continue;
                 }
-                if (![texture syncFromSurface] || ![texture syncFromBuffer]) { ok = NO; break; }
+                if (![texture syncFromSurface]) { ok = NO; break; }
+                // Only synchronous segments pass a splitter. This is a subset of import time.
+                const uint64_t syncBegin = splitter ? rn_comp_begin(&splitter->compositeSample) : 0;
+                BOOL synced = [texture syncFromBuffer];
+                if (syncBegin) {
+                    rn_comp_end(&splitter->compositeSample.clientSync, syncBegin);
+                    ++splitter->compositeSample.clientReads;
+                }
+                if (!synced) { ok = NO; break; }
                 continue;
             }
             const BOOL writtenInSeg = [surfWritten containsObject:texture];
@@ -11126,7 +11805,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                         }
                         if (cpuRead || writtenInSeg) {
                             const rn_vk_host_copy copy = {texture->img, directBuf, (size_t)texture->w * texture->texel, 0};
-                            if (rn_vk_surfaces_copy_from_host(vk, &copy, 1) != 1) {
+                            if (rn_comp_immediate_copy(vk, &copy, 1, surfaceBytes, flow, RN_DMA_VRAM) != 1) {
                                 rn_profile_end("import", "shared_vram_demote_failed", importStart, 0, -1);
                                 ok = NO;
                                 break;
@@ -11241,7 +11920,9 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
             // Acquire one read lock per surface across shared-VRAM, host-DMA, and staging import.
             uint64_t importStart = rn_profile_start();
             uint32_t seed = 0;
+            const uint64_t lockBegin = flow ? rn_comp_now() : 0;
             const IOReturn lockStatus = IOSurfaceLock(texture->surf, kIOSurfaceLockReadOnly, &seed);
+            if (flow) rn_comp_end(&flow->lock, lockBegin);
             if (lockStatus != kIOReturnSuccess) {
                 const BOOL blank = texture->surfPlanar && rn_blank_unreadable_video(texture, vk,
                     rn_video_read_only_in_segment(texture, surfWritten, cpuRead), lockStatus);
@@ -11314,12 +11995,23 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                 }
             }
             rn_vk_image_clear_shared_direct(texture->img);
+            RNDiagRead diagRead = {0};
+            if (atomic_load_explicit(&rn_diag_leased_used, memory_order_relaxed) &&        // counters only
+                !rn_vk_image_gpu_seed_matches(texture->img, seed)) {
+                uint32_t known = 0;
+                // An import candidate. Carry the match to the actual copy or fallback result.
+                if (!rn_vk_image_surface_seed(texture->img, &known, NULL, NULL) || known != seed)
+                    diagRead = rn_diag_leased_host_read(texture->surfId, (uint32_t)texture->surfPlane, seed,
+                                                       diagReader, rn_vk_surface_image_id(texture->img));
+            }
             // 2. Host-memory DMA import with content-digest verification on same-seed reads.
             // Actively advancing seeds skip hashing completely; static surfaces verify pixel
             // digests during warmup and periodic audits before taking the lock-free skip.
             if (useDMA) {
                 if (rn_vk_image_gpu_seed_matches(texture->img, seed)) {
-                    if (![texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:NO]) { ok = NO; break; }
+                    const BOOL synced = [texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:NO result:NULL flow:flow];
+                    rn_diag_import_done(diagRead, synced ? RN_IMPORT_NO_HOST : RN_IMPORT_FAILED);
+                    if (!synced) { ok = NO; break; }
                     [texture syncFromBuffer];
                     continue;
                 }
@@ -11405,8 +12097,9 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                         hasDigest = YES;
                     }
                     if (!rn_append_dma_import(dma, maxDma,
-                        (RNDmaEntry){.texture = texture, .seed = seed, .digest = curDigest, .digestValid = hasDigest},
+                        (RNDmaEntry){.texture = texture, .seed = seed, .digest = curDigest, .digestValid = hasDigest, .diagRead = diagRead},
                         (rn_vk_host_copy){texture->img, buf, pitch, offset}, surfaceBytes)) {
+                        rn_diag_import_done(diagRead, RN_IMPORT_FAILED);
                         // This read lock has not been transferred to the batch.
                         IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL);
                         ok = NO;
@@ -11425,12 +12118,23 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                 rn_video_read_only_in_segment(texture, surfWritten, cpuRead)) {
                 const IOReturn unlock = IOSurfaceUnlock(texture->surf, kIOSurfaceLockReadOnly, NULL);
                 const BOOL blank = unlock == kIOReturnSuccess && rn_blank_unreadable_video(texture, vk, YES, kIOReturnNotReadable);
+                rn_diag_import_done(diagRead, blank ? RN_IMPORT_NO_HOST : RN_IMPORT_FAILED);
                 rn_report_surface_import(texture, blank ? "unmapped-video-plane-blanked" : "unmapped-plane", unlock);
                 if (blank) continue;
                 ok = NO;
                 break;
             }
-            if (![texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:forceAudit]) {
+            RNDiagImportResult result = RN_IMPORT_NO_HOST;
+            const uint64_t dmaBefore = flow ? flow->immediateTime : 0;
+            const uint64_t copyBegin = flow ? rn_comp_now() : 0;
+            const BOOL synced = [texture syncFromLockedSurfaceWithSeed:seed start:importStart forceAudit:forceAudit result:&result flow:flow];
+            if (flow) {
+                // Shared-VRAM materialization has its own immediate DMA interval.
+                const uint64_t elapsed = rn_comp_now() - copyBegin;
+                flow->lockedCopy += elapsed - (flow->immediateTime - dmaBefore);
+            }
+            rn_diag_import_done(diagRead, synced ? result : RN_IMPORT_FAILED);
+            if (!synced) {
                 rn_report_surface_import(texture, "locked-copy", -1);
                 ok = NO; break;
             }
@@ -11479,9 +12183,11 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
         }
     }
     if (!ok) {
-        for (unsigned i = 0; i < dma->count; i++)
+        for (unsigned i = 0; i < dma->count; i++) {
+            rn_diag_import_done(dma->entries[i].diagRead, RN_IMPORT_FAILED);
             if (!dma->entries[i].sharedGen)
                 IOSurfaceUnlock(dma->entries[i].texture->surf, kIOSurfaceLockReadOnly, NULL);
+        }
         rn_free_dma_import(dma);
         return NO;
     }
@@ -11489,7 +12195,8 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
         dma->started = rn_profile_start();
         // Do not defer read locks across a batch that will also take a write lock on the same IOSurface.
         if (canDefer && !dmaHasWritten) return YES;
-        const int copied = rn_vk_surfaces_copy_from_host(vk, dma->copies, dma->count);
+        const int copied = rn_comp_immediate_copy(vk, dma->copies, dma->count, dma->bytes, flow,
+                                                  canDefer ? RN_DMA_RW : RN_DMA_NO_DEFER);
         if (copied == 0) return rn_fallback_dma_import(dma);
         const BOOL unlocked = rn_finish_dma_import(dma, copied == 1);
         return unlocked && copied == 1;
@@ -11501,11 +12208,11 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
 static BOOL rn_import_segment_dma(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten,
                                   RNDmaImport *deferred, NSMutableSet<RedNaviMTLTexture *> *outDisallowSharedExport,
                                   NSMutableSet<RedNaviMTLTexture *> *outSurfaceReads, RedNaviMTLCommandBuffer *splitter) {
-    return rn_import_segment_dma_frame(records, first, surfWritten, deferred, outDisallowSharedExport, outSurfaceReads, splitter, nil);
+    return rn_import_segment_dma_frame(records, first, surfWritten, deferred, outDisallowSharedExport, outSurfaceReads, splitter, nil, splitter ? splitter->diagCaller : RN_DIAG_CALLER_OTHER, NULL);
 }
 
 static BOOL rn_import_segment(NSArray *records, NSUInteger first, NSMutableOrderedSet<RedNaviMTLTexture *> *surfWritten) {
-    return rn_import_segment_dma_frame(records, first, surfWritten, NULL, nil, nil, nil, nil);
+    return rn_import_segment_dma_frame(records, first, surfWritten, NULL, nil, nil, nil, nil, RN_DIAG_CALLER_OTHER, NULL);
 }
 
 static BOOL rn_publish_shared_surface(RedNaviMTLTexture * _Nonnull texture, BOOL available) {
@@ -11559,8 +12266,22 @@ static void rn_publish_shared_surface_at_seed(RedNaviMTLTexture * _Nonnull textu
     }
 }
 
-static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, NSSet<RedNaviMTLTexture *> *sharedExported,
-                                  BOOL sharedSurface) {
+static BOOL rn_comp_readback(RedNaviMTLTexture * _Nonnull texture, RNCompositeSample * _Nonnull sample) {
+    if (!sample->start) return [texture syncToSurface];
+    const uint64_t begin = rn_comp_now();
+    BOOL ok = [texture syncToSurface];
+    rn_comp_end(&sample->publish, begin);
+    if (ok) {
+        ++sample->readback;
+        while (texture->parent) texture = texture->parent;
+        sample->detail.readbackBytes += (uint64_t)texture->w * texture->h * texture->texel;
+    }
+    return ok;
+}
+
+static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> * _Nullable textures,
+                                  NSSet<RedNaviMTLTexture *> * _Nullable sharedExported,
+                                  BOOL sharedSurface, RNCompositeSample * _Nonnull sample) {
     for (RedNaviMTLTexture *texture in textures) {
         if (!texture->surf) {
             if (texture->linearGpuWritten && ![texture syncToBuffer]) return NO;
@@ -11570,7 +12291,7 @@ static BOOL rn_writeback_surfaces(NSOrderedSet<RedNaviMTLTexture *> *textures, N
             if (!rn_publish_shared_surface(texture, sharedSurface)) return NO;
             continue;
         }
-        if (![texture syncToSurface]) return NO;
+        if (!rn_comp_readback(texture, sample)) return NO;
     }
     return YES;
 }
@@ -11806,6 +12527,8 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
     return YES;
 }
 
+#include "rn_mtl3_pipe_coverage.inc"
+
 @implementation RedNaviMTLCommandBuffer
 + (void)load { class_addProtocol(self, @protocol(MTLCommandBuffer)); }
 - (NSMutableDictionary *)userDictionary { @synchronized (self) { if (!userDict_) userDict_ = [NSMutableDictionary new]; return userDict_; } }
@@ -11905,7 +12628,7 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
     }
     os_unfair_lock_unlock(&stateLock);
 }
-- (void)waitUntilScheduled {
+- (void)waitForSchedulingAndHandlers {
     if (!(atomic_load_explicit(&stateBits, memory_order_acquire) & 2u)) {
         dispatch_group_t g = nil;
         os_unfair_lock_lock(&stateLock);
@@ -11920,6 +12643,9 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
         if (g) dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
     }
     if (!inCommandHandler && scheduledHandlersDone) dispatch_group_wait(scheduledHandlersDone, DISPATCH_TIME_FOREVER);
+}
+- (void)waitUntilScheduled {
+    [self waitForSchedulingAndHandlers];
     // ADA-007: QuartzCore CA::CG::AccelQueue::flush_renderer (Terminal, Finder,
     // etc.) calls waitUntilScheduled before CABackingStore swaps and hands the
     // front IOSurface to WindowServer. Because shared-VRAM publication, host
@@ -11931,6 +12657,24 @@ static BOOL rn_copy_split_plane(rn_vk *vk, rn_vk_render_batch *batch, NSMutableA
         [self waitUntilCompleted];
     }
 }
+// The *same* single root must be written, copied into an authorized DCN
+// slot, and locked for GPU export. No inferred ownership from size or name.
+static BOOL rn_pipe_lease_covered(uint32_t caps, const RNScanoutCopy * _Nonnull copies, unsigned count,
+                                  NSOrderedSet * _Nullable writes, NSArray * _Nullable exports,
+                                  const RNDmaImport * _Nullable imports) {
+    const uint32_t required = RN_CAP_DISPLAY_ROLE_ENFORCED | RN_CAP_DISPLAY_ROLE | RN_CAP_DCN_ASYNC_FENCE;
+    if ((caps & required) != required || count != 1 || writes.count != 1 || exports.count != 1) return NO;
+    RedNaviMTLTexture *t = copies[0].texture;
+    if (!t || !t->surf || !t->surfId || !t->img || t->parent || t->surfPlane != 0 ||
+        !copies[0].lease.token || !copies[0].lease.surface || copies[0].skipWriteback ||
+        t != writes.firstObject || t != exports.firstObject) return NO;
+    for (unsigned i = 0; imports && i < imports->count; i++) {
+        RedNaviMTLTexture *read = imports->entries[i].texture;
+        if (!read || read == t || read->surfId == t->surfId) return NO;
+    }
+    return YES;
+}
+
 static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
     while (t && t->parent) t = t->parent;
     return t && (t->surf != NULL || t->displayScan);
@@ -11971,14 +12715,27 @@ static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
 // SkyLight calls these before handing a composed surface to CoreDisplay.
 - (void)commitAndWaitUntilSubmitted {
     const BOOL externalHandoff = [self hasExternalHandoff];
-    // Allow surface recording/submission inline on the calling thread to avoid a GCD thread hop.
-    [self commitAllowSurfaceInline:externalHandoff];
-    // Any command buffer producing an external IOSurface, scanout frame or
-    // drawable handoff must complete before the external consumer reads it (ADA-007),
-    // except when the sole output is a fence-aware DCN direct-scanout lease
-    // (RN_DCN_FINISH_PENDING_GPU) whose flip the kernel arms on GPU EOP IRQ.
+    // The diagnostic cache is lossy under concurrent replacement. Bypass it
+    // when selecting the experiment; authority comes from the kernel lease/caps.
+    const BOOL checkPipe = externalHandoff && executionQueue && rn_pipe_handoff_enabled();
+    Dl_info site = {0};
+    void *address = __builtin_return_address(0);
+    const unsigned diagWho = !checkPipe ? rn_diag_caller_for(address) :
+        dladdr(address, &site) ? rn_diag_classify(site.dli_fname, site.dli_sname) : RN_DIAG_CALLER_OTHER;
+    const BOOL pipe = checkPipe && diagWho == RN_DIAG_CALLER_DISPLAY_PIPE;
+    const uint64_t diagStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const BOOL measure = diagWho == RN_DIAG_CALLER_COMPOSITE && rn_diag_report_interval(NULL);
+    const BOOL first = [self commitAllowSurfaceInline:externalHandoff caller:diagWho displayPipe:pipe
+                                      compositeStart:measure ? diagStart : 0];
+    // ADA-007: only this SPI can wait for post-fence visibility instead of full
+    // completion. Scheduled alone is insufficient. The legacy pending-GPU
+    // exception is separate and disabled throughout the safe experiment.
     if (!executionQueue) {
         [self waitUntilCompleted];
+    } else if (pipe) {
+        [self waitForSchedulingAndHandlers];
+        if (pipeVisibility) dispatch_group_wait(pipeVisibility, DISPATCH_TIME_FOREVER);
+        if (!atomic_load_explicit(&pipeVisible, memory_order_acquire)) [self waitUntilCompleted];
     } else if (externalHandoff) {
         [self waitUntilScheduled];
         if (!atomic_load_explicit(&asyncScanoutHandedOff, memory_order_acquire))
@@ -11986,6 +12743,21 @@ static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
     } else {
         [self waitUntilScheduled];
     }
+    const uint64_t diagWaited = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - diagStart;
+    if (measure) {
+        const BOOL done = (atomic_load_explicit(&stateBits, memory_order_acquire) & 4u) != 0;
+        rn_comp_note(&compositeSample, first, done, first && done && st == MTLCommandBufferStatusError, diagWaited);
+    }
+    RNDiagCaller *diag = rn_diag_caller(diagWho);
+    rn_diag_add(&diag->calls, 1);
+    rn_diag_add(&diag->waitNs, diagWaited);
+    uint64_t longest = atomic_load_explicit(&diag->maxWaitNs, memory_order_relaxed);
+    while (diagWaited > longest &&
+           !atomic_compare_exchange_weak_explicit(&diag->maxWaitNs, &longest, diagWaited, memory_order_relaxed, memory_order_relaxed)) {}
+    if (!executionQueue || (externalHandoff && !atomic_load_explicit(&asyncScanoutHandedOff, memory_order_acquire) &&
+                            !(pipe && atomic_load_explicit(&pipeVisible, memory_order_acquire))))
+        rn_diag_add(&diag->completionWaits, 1);
+    rn_diag_report(NO);
 }
 - (void)commitAndWaitUntilScheduled {
     [self commitAllowSurfaceInline:[self hasExternalHandoff]];
@@ -12916,7 +13688,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     }
     if (rp->samplePositionCount)
         memcpy(extra.sample_positions, rp->samplePositions, sizeof(extra.sample_positions));
+    const uint64_t vkPassBegin = rn_comp_begin(&compositeSample);
     int rc = bad ? -1 : rn_vk_render_pass_ex(batch, tg, rp->nt, rp->depthTexture ? &rp->depth : NULL, &extra, dr, (unsigned)ndr);
+    rn_comp_end(&compositeSample.detail.vkPass, vkPassBegin);
     free(timestamps);
     // Split depth/stencil post-copy: write the combined D32S8 planes back to the separate depth and stencil textures, every layer.
     if (!rc && !bad && rp->depthTexture && (rp->splitDepthTex || rp->splitStencilTex)) {
@@ -12936,9 +13710,11 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
     else if (rc) [self fail:[NSString stringWithFormat:@"render pass failed (%d)", rc]];
 }
 - (void)finishRenderBatch:(rn_vk_render_batch *)batch uploads:(NSMutableArray<NSValue *> *)uploads {
-    const int rc = rn_vk_render_batch_finish(batch);
+    const RNCompositeBatchSpan span = rn_comp_batch_begin(&compositeSample);
+    const int rc = rn_vk_render_batch_finish_timed(batch, compositeSample.start ? &compositeSample.batch : NULL);
     rn_finish_uploads(rn_vk_shared(), uploads, rc == 0);
     [uploads removeAllObjects];
+    rn_comp_batch_end(&compositeSample, span);
     if (rc && st != MTLCommandBufferStatusError) [self fail:[NSString stringWithFormat:@"render submission failed (%d)", rc]];
 }
 - (void)dumpRenderTarget:(RNRenderPass *)rp directory:(const char *)dir {
@@ -13133,12 +13909,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     }
 }
 - (void)publishCompletion {
+    rn_comp_boundary(&compositeSample, &compositeSample.detail.handoff);
     if (st != MTLCommandBufferStatusError) {
         if (usedWriteTextures.count) {
             rn_vk *wvk = rn_vk_shared();
             for (RedNaviMTLTexture *wt in usedWriteTextures) {
                 if (wt->img) rn_vk_image_mark_gpu_wrote(wvk, wt->img);
-                if (wt->surf) [wt syncToSurface];
+                if (wt->surf) rn_comp_readback(wt, &compositeSample);
                 else if (wt->srcBuf && !wt->isTexBuffer) {
                     wt->linearGpuWritten = YES;
                     [wt syncToBuffer];
@@ -13160,6 +13937,8 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     const BOOL needSchedLeave = !scheduledPublished;
     if (needSchedLeave) scheduled = nil;
     os_unfair_lock_lock(&stateLock);
+    // Last write to the sample before the release observed by the SPI caller.
+    rn_comp_boundary(&compositeSample, &compositeSample.detail.complete);
     atomic_fetch_or_explicit(&stateBits, needSchedLeave ? 6u : 4u, memory_order_release);
     if (needSchedLeave) { sg = scheduling; scheduling = nil; }
     cg = completion;
@@ -13171,6 +13950,12 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     NSArray *handlers = completed;
     completed = nil;
     if (cg) dispatch_group_leave(cg);
+    // Failed submission, missing observer (including recovery), failed unlock,
+    // rejected lease or quarantine: the SPI must still take the full wait.
+    if (pipeVisibility && !atomic_load_explicit(&pipeVisible, memory_order_acquire)) {
+        rn_diag_add(&rn_diag_caller(diagCaller)->handoff[RN_HANDOFF_PIPE_FALLBACK], 1);
+        dispatch_group_leave(pipeVisibility);
+    }
     if (!completedHandlersDone) return;
     if (!handlers.count) {
         if (!scheduledHandlersDone || !dispatch_group_wait(scheduledHandlersDone, DISPATCH_TIME_NOW))
@@ -13200,11 +13985,19 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     [self commitAllowSurfaceInline:NO];
 }
 - (void)commitAllowSurfaceInline:(BOOL)allowSurfaceInline {
+    [self commitAllowSurfaceInline:allowSurfaceInline caller:diagCaller displayPipe:NO compositeStart:0];
+}
+- (BOOL)commitAllowSurfaceInline:(BOOL)allowSurfaceInline caller:(unsigned)caller displayPipe:(BOOL)pipe
+                  compositeStart:(uint64_t)start {
+    rn_diag_report(NO);     // counters only: at most one report per interval, none where reporting is off
     os_unfair_lock_lock(&stateLock);
     if (submitted) {
         os_unfair_lock_unlock(&stateLock);
-        return;
+        return NO;
     }
+    compositeSample.start = start;
+    diagCaller = (uint8_t)caller;
+    pipeSubmit = pipe;
     if (scheduled.count) {
         scheduledHandlersDone = dispatch_group_create();
         dispatch_group_enter(scheduledHandlersDone);
@@ -13249,7 +14042,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 rn_frame_leave(nil);
                 os_unfair_lock_unlock(inlineQueueLock);
                 rn_commit_stats(mach_absolute_time() - t0);
-                return;
+                return YES;
             }
             preFrameComputed = YES;
             RNFrameResources *frame = rn_prepare_frame(self);
@@ -13266,7 +14059,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                     [frameRecording unlock];
                     os_unfair_lock_unlock(inlineQueueLock);
                     rn_commit_stats(mach_absolute_time() - t0);
-                    return;
+                    return YES;
                 }
                 [frameRecording unlock];
             }
@@ -13298,6 +14091,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 }
                 RNFrameResources *resolvedFrame = frame;
                 frame = rn_frame_enter(frame);
+                if (resolvedFrame && !frame) rn_diag_add(&rn_diag_caller(self->diagCaller)->frameDenied[RN_DENY_ENTER_REFUSED], 1);
                 const BOOL recording = frame != nil;
                 if (recording) [frameRecording lock];
                 if (rn_frame_dependency_failed(resolvedFrame)) [self fail:@"a GPU dependency's producer failed"];
@@ -13313,7 +14107,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 os_unfair_lock_unlock(self->inlineQueueLock);
             }
         });
-        return;
+        return YES;
     }
     const BOOL trackPending = executionQueue && inlineQueueLock && inlineQueuePending;
     if (trackPending) atomic_fetch_add_explicit(inlineQueuePending, 1, memory_order_release);
@@ -13342,6 +14136,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                     canAsync = NO;
                 }
             }
+            if (!canAsync) rn_diag_add(&rn_diag_caller(self->diagCaller)->frameDenied[RN_DENY_NOT_ASYNC_CAPABLE], 1);
             RNFrameResources *frame = canAsync && self->st != MTLCommandBufferStatusError ? rn_prepare_frame(self) : nil;
             if (frame && frame->leadingWaits.count && self->st != MTLCommandBufferStatusError) {
                 for (id record in frame->leadingWaits) {
@@ -13364,6 +14159,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             }
             RNFrameResources *resolvedFrame = frame;
             if (self->executionQueue) frame = rn_frame_enter(frame);
+            if (resolvedFrame && !frame) rn_diag_add(&rn_diag_caller(self->diagCaller)->frameDenied[RN_DENY_ENTER_REFUSED], 1);
             const BOOL recording = frame != nil;
             if (recording) [frameRecording lock];
             if (rn_frame_dependency_failed(resolvedFrame)) [self fail:@"a GPU dependency's producer failed"];
@@ -13386,8 +14182,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         execute();
         [self waitUntilCompleted];
     }
+    return YES;
 }
 - (BOOL)commitBodyWithFrame:(RNFrameResources *)frame {
+    if (compositeSample.start) {
+        compositeSample.preBody = rn_comp_now() - compositeSample.start;
+        if (frame) compositeSample.path = RN_COMP_FRAME;
+    }
     kernelStartTime_ = rn_now_sec();
     gpuStartTime_ = kernelStartTime_;
     // The recorder holds the records of the command buffer that is in flight: they are alive while the commit waits for the GPU, so the
@@ -13437,7 +14238,11 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     const NSUInteger startIndex = frame ? frame->firstWorkIndex : 0;
     RNDmaImport deferredDma = {0};
     if (!rn_icb_prepare_segment(self, startIndex)) return NO;
-    if (!skipSurfaceScan && !rn_import_segment_dma_frame(records, startIndex, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self, frame)) {
+    RNCompositeFlow *flow = compositeSample.start ? &compositeSample.flow : NULL;
+    uint64_t importBegin = rn_comp_begin(&compositeSample);
+    BOOL importOK = skipSurfaceScan || rn_import_segment_dma_frame(records, startIndex, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self, frame, self->diagCaller, flow);
+    rn_comp_import_end(&compositeSample, importBegin, NO, skipSurfaceScan);
+    if (!importOK) {
         [self fail:@"a host-backed texture could not be prepared for GPU use"];
         return NO;
     }
@@ -13506,9 +14311,11 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     NSMutableArray<NSValue *> *renderUploads = nil;
     unsigned passCount = 0, batchOps = 0;
     io_connect_t direct = surfWritten.count ? rn_direct_scanout_connection() : 0;
-    struct { RNScanoutCopy copies[2]; } scanout = {0};
+    // __block: encodeHostExports below is created before the leases are taken and has to see them. As plain locals
+    // these were copied into it while still zero, so it never recognised a leased surface.
+    __block struct { RNScanoutCopy copies[2]; } scanout = {0};
     NSMutableSet<RedNaviMTLTexture *> *unobserved = direct ? [NSMutableSet new] : nil;
-    unsigned scanoutCount = 0;
+    __block unsigned scanoutCount = 0;
     id lastRecord = frame ? records[frame->lastWorkIndex] : records.lastObject;
     const char *dumpPasses = env->dumpPasses;
     const unsigned batchLimit = dumpPasses || env->disableRenderBatch ? 1 : RN_VK_RENDER_BATCH_LIMIT;
@@ -13517,6 +14324,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     NSMutableArray<RedNaviMTLTexture *> *(^encodeHostExports)(rn_vk_render_batch *, uint64_t *) =
         ^NSMutableArray<RedNaviMTLTexture *> *(rn_vk_render_batch *batch, uint64_t *outStart) {
         if (!env->gpuWriteback || dumpPasses || !batch || !surfWritten.count || !rn_vk_supports_host_buffer_import(vk)) return nil;
+        const uint64_t encodeBegin = rn_comp_begin(&self->compositeSample);
         NSMutableArray<RedNaviMTLTexture *> *lockedList = nil;
         uint64_t started = 0;
         for (RedNaviMTLTexture *target in surfWritten) {
@@ -13524,10 +14332,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 [sharedExported containsObject:target] ||
                 [disallowSharedExport containsObject:target] ||
                 !rn_vk_render_batch_writes_image(batch, target->img)) continue;
-            BOOL skip = NO;
-            for (unsigned i = 0; i < scanoutCount; i++)
-                if (scanout.copies[i].texture == target && scanout.copies[i].skipWriteback) { skip = YES; break; }
-            if (skip) continue;
+            if (rn_scanout_lease_skips_export(scanout.copies, scanoutCount, target, rn_scanout_handoff_enabled())) continue;
             BOOL alias = NO;
             for (RedNaviMTLTexture *read in surfaceReads)
                 if (read != target && read->surfId == target->surfId) { alias = YES; break; }
@@ -13556,6 +14361,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 break;
             }
         }
+        rn_comp_end(&self->compositeSample.encode, encodeBegin);
         if (outStart) *outStart = started;
         return lockedList;
     };
@@ -13567,6 +14373,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 rn_quarantine_retain_object(target, YES, (size_t)target->w * target->h * target->texel);
             return;
         }
+        const uint64_t publishBegin = rn_comp_begin(&self->compositeSample);
         for (RedNaviMTLTexture *target in lockedList) {
             int untrusted = 0;
             unsigned clean = 0;
@@ -13589,8 +14396,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             if (target->surfSeedValid) {
                 if (!hostExported) hostExported = [NSMutableSet new];
                 [hostExported addObject:target];
+                if (publishBegin) {
+                    ++self->compositeSample.host;
+                    self->compositeSample.detail.hostBytes += (uint64_t)target->w * target->h * target->texel;
+                }
             }
         }
+        rn_comp_end(&self->compositeSample.publish, publishBegin);
     };
     __block RNFenceOp *foldedFenceUpdate = nil;
     id pairedSignal = nil;
@@ -13613,7 +14425,10 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         }
         uint64_t exportStart = 0;
         NSMutableArray<RedNaviMTLTexture *> *lockedList = exportHost ? encodeHostExports(batch, &exportStart) : nil;
+        const uint64_t priorWaits = self->compositeSample.batch.waits;
         [self finishRenderBatch:batch uploads:uploads];
+        if (flow && self->compositeSample.batch.waits > priorWaits)
+            self->compositeSample.lastCut = rn_comp_cut_reason(following, exportHost);
         finishHostExports(lockedList, exportStart, self->st != MTLCommandBufferStatusError);
         if (self->st != MTLCommandBufferStatusError) {
             for (RedNaviMTLTexture *t in linearWritten) {
@@ -13636,6 +14451,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             if (handled) firstRecord = records.count;
         }
     }
+    rn_comp_boundary(&compositeSample, &compositeSample.detail.setup);
     for (NSUInteger index = firstRecord; index < records.count; index++) {
         id rec = records[index];
         // for the encoder states of a failure: the record being run, and the first record of a render submission left open by the records before it
@@ -13663,7 +14479,10 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 index--;
                 continue;
             }
-            if (!rn_import_segment_dma_frame(records, index, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self, frame)) {
+            importBegin = rn_comp_begin(&compositeSample);
+            importOK = rn_import_segment_dma_frame(records, index, surfWritten, &deferredDma, disallowSharedExport, surfaceReads, frame ? nil : self, frame, self->diagCaller, flow);
+            rn_comp_import_end(&compositeSample, importBegin, YES, NO);
+            if (!importOK) {
                 [self fail:@"a host-backed texture could not be prepared after the dependency"];
                 break;
             }
@@ -13721,9 +14540,14 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 [surfWritten removeObject:published];
             }
             [hostExported removeAllObjects];
-            if (!rn_writeback_surfaces(surfWritten, sharedExported, sharedSurface)) {
+            const uint32_t beforeReadback = compositeSample.readback;
+            if (!rn_writeback_surfaces(surfWritten, sharedExported, sharedSurface, &compositeSample)) {
                 [self fail:@"IOSurface writeback failed before the dependency"];
                 break;
+            }
+            if (flow) {
+                flow->midHost = compositeSample.host;
+                flow->midReadback += compositeSample.readback - beforeReadback;
             }
             for (RedNaviMTLTexture *mirrored in surfWritten) {
                 if ([sharedMirrorExported containsObject:mirrored] && ![sharedExported containsObject:mirrored])
@@ -13742,6 +14566,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         if (render || gpuBlit || counterOp || barrierOnlyOp || batchDirect) {
             if (!renderBatch) {
                 // Pre-warm render pipelines, compute threadgroup variants, and storage stand-ins outside submitLock.
+                const uint64_t warmBegin = rn_comp_begin(&compositeSample);
                 unsigned lookaheadSlots = 0, lookaheadRecords = 0;
                 const NSUInteger limit = frame && !frame->hasCompute && !frame->hasRenderPass ? 0 : records.count;
                 for (NSUInteger j = index; j < limit && lookaheadSlots < batchLimit && lookaheadRecords < 4096; j++, lookaheadRecords++) {
@@ -13802,7 +14627,10 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         break;
                     }
                 }
+                rn_comp_end(&compositeSample.detail.prewarm, warmBegin);
+                uint64_t batchBegin = rn_comp_begin(&compositeSample);
                 renderBatch = frame ? rn_vk_render_batch_begin_async(vk) : rn_vk_render_batch_begin(vk);
+                rn_comp_end(&compositeSample.detail.begin, batchBegin);
                 if (!renderBatch) {
                     if (frame) frameOverlapDisabled = true;
                     [self fail:@"could not begin the render submission"];
@@ -13826,7 +14654,15 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         rn_profile_end("dependency_wait", "gpu_fence", trace, frame->gpuFenceWaits, 0);
                 }
                 if (deferredDma.count) {
+                    const uint64_t dmaBegin = flow ? rn_comp_now() : 0;
                     const int enc = rn_vk_render_batch_import_host(renderBatch, deferredDma.copies, deferredDma.count);
+                    if (flow) {
+                        rn_comp_end(&flow->deferredEncode, dmaBegin);
+                        ++flow->deferred;
+                        flow->deferredCopies += deferredDma.count;
+                        flow->deferredBytes += deferredDma.bytes;
+                        if (!enc) ++flow->deferredFallback;
+                    }
                     if (enc == 0) {
                         rn_vk_render_batch_abort(renderBatch);
                         renderBatch = NULL;
@@ -13835,7 +14671,9 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                             break;
                         }
                         if (frame) rn_frame_collect_staging_uploads(frame);
+                        batchBegin = rn_comp_begin(&compositeSample);
                         renderBatch = frame ? rn_vk_render_batch_begin_async(vk) : rn_vk_render_batch_begin(vk);
+                        rn_comp_end(&compositeSample.detail.begin, batchBegin);
                         if (!renderBatch) {
                             if (frame) frameOverlapDisabled = true;
                             [self fail:@"could not begin the render submission"];
@@ -13873,11 +14711,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 const unsigned *kind = NULL, *metalIndex = NULL, *counts = NULL;
                 NSString *error = nil;
                 rn_vk_arg args[RN_VK_MAX_BINDINGS];
+                RNComputeBounce bounces[RN_VK_MAX_BINDINGS];
+                unsigned bounceCount = 0;
                 if (!rn_resolve_dispatch_pipeline(vk, dispatch, &compute, &nbind, &kind, &metalIndex, &counts, &error)) {
                     if (!error) error = @"compute pipeline variant for threadgroup memory failed";
                 } else {
-                    error = rn_bind_dispatch_args(vk, renderBatch, dispatch, compute,
-                        nbind, kind, metalIndex, counts, args, renderUploads, &computeUploadCache);
+                    error = rn_bind_dispatch_args_ex(vk, renderBatch, dispatch, compute,
+                        nbind, kind, metalIndex, counts, args, renderUploads, &computeUploadCache, bounces, &bounceCount);
                 }
                 int rc = 0;
                 if (!error) {
@@ -13892,6 +14732,8 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         else if (rc == 4) error = @"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer";
                         else if (rc == 6) error = @"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)";
                         else error = [NSString stringWithFormat:@"dispatch failed (%d)", rc];
+                    } else if (bounceCount) {
+                        error = rn_copy_back_compute_bounces(vk, renderBatch, bounces, bounceCount);
                     }
                 }
                 if (error) {
@@ -13990,8 +14832,11 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         rn_vk_submit_observer previous = {0};
                         if (pairedSignal) previous = rn_vk_observe_submits((rn_vk_submit_observer){
                             rn_command_accepted, (__bridge void *)self});
+                        const uint64_t pairWaits = compositeSample.batch.waits;
                         finishSegmentBatch(renderBatch, renderUploads, st != MTLCommandBufferStatusError, next);
                         if (pairedSignal) rn_vk_observe_submits(previous);
+                        if (flow && pairedSignal && compositeSample.batch.waits > pairWaits)
+                            compositeSample.lastCut = rn_comp_cut_reason(pairedSignal, YES);
                         renderBatch = NULL;
                         if (deferredDma.count && !rn_finish_dma_import(&deferredDma, st != MTLCommandBufferStatusError))
                             [self fail:@"the IOSurface read lock could not be released"];
@@ -14037,7 +14882,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             }
             if (!renderUploads && (((RNRenderPass *)rec)->splitDepthTex || ((RNRenderPass *)rec)->splitStencilTex))
                 renderUploads = [NSMutableArray new];
+            const uint64_t renderBegin = rn_comp_begin(&compositeSample);
             [self runRenderPass:rec batch:renderBatch uploads:renderUploads legacyScanout:!direct];
+            if (renderBegin) {
+                rn_comp_end(&compositeSample.detail.render, renderBegin);
+                ++compositeSample.detail.passes;
+                compositeSample.detail.draws += ((RNRenderPass *)rec)->drawCount;
+            }
             if (st == MTLCommandBufferStatusError && !frame) {      // a failed pass: nothing partly recorded is submitted
                 rn_vk_render_batch_abort(renderBatch);
                 renderBatch = NULL;
@@ -14048,7 +14899,9 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             if (++passCount == batchLimit || rec == lastRecord || st == MTLCommandBufferStatusError) {
                 if (direct && rec == lastRecord && st != MTLCommandBufferStatusError) {
                     BOOL abortFailed = NO;
+                    const uint64_t scanBegin = rn_comp_begin(&compositeSample);
                     scanoutCount = rn_encode_scanout_copies(renderBatch, direct, surfWritten, scanout.copies, unobserved, &abortFailed);
+                    rn_comp_end(&compositeSample.detail.scanout, scanBegin);
                     if (abortFailed) {
                         [self fail:@"the display rejected a scanout lease abort"];
                         rn_vk_render_batch_abort(renderBatch);
@@ -14271,8 +15124,10 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             }
         }
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
+        RNComputeBounce bounces[RN_VK_MAX_BINDINGS];
+        unsigned bounceCount = 0;
         NSMutableArray<NSValue *> *temps = [NSMutableArray new];
-        NSString *bad = rn_bind_dispatch_args(vk, NULL, d, compute, nbind, kind, metalIndex, counts, av, temps, NULL);
+        NSString *bad = rn_bind_dispatch_args_ex(vk, NULL, d, compute, nbind, kind, metalIndex, counts, av, temps, NULL, bounces, &bounceCount);
         if (bad) { rn_finish_uploads(vk, temps, YES); [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
@@ -14297,7 +15152,9 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         } else {
             rc = p->dyn ? rn_vk_dispatch_threads(vk, compute, av, grid, local) : rn_vk_dispatch(vk, compute, av, push, groups, local);
         }
-        rn_finish_uploads(vk, temps, rc == 0);
+        NSString *copyBackErr = (!rc && bounceCount) ? rn_copy_back_compute_bounces(vk, NULL, bounces, bounceCount) : nil;
+        rn_finish_uploads(vk, temps, rc == 0 && !copyBackErr);
+        if (copyBackErr) { [self fail:copyBackErr]; break; }
         if (!rc && surfWritten.count) {
             for (unsigned i = 0; i < nbind; i++) {
                 const unsigned k = kind[i] & 0xff;
@@ -14341,6 +15198,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
     }
+    rn_comp_boundary(&compositeSample, &compositeSample.detail.loop);
     if (failPhase < 0) {                        // every record ran: what a later failure leaves unconfirmed is the render submission still open, if any
         execPhase = 3; execIndex = NSNotFound;
         tailFirst = renderBatch ? (batchFirst != NSNotFound ? batchFirst : records.count ? records.count - 1 : 0) : NSNotFound;
@@ -14365,6 +15223,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                     continue;
                 }
                 if ([hostExported containsObject:texture]) {
+                    rn_diag_add(&rn_diag_caller(self->diagCaller)->exports[RN_EXPORT_HOST], 1);
                     if ([sharedMirrorExported containsObject:texture])
                         rn_publish_shared_surface_at_seed(texture, sharedSurface);
                     continue;
@@ -14381,13 +15240,15 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                     // gpuSeedValid after rn_vk_render_batch_retire cleared it.
                     if (texture->surfSeedValid && texture->surfSeed == scanoutHandedOffSeed && texture->img)
                         rn_vk_image_set_gpu_seed(texture->img, scanoutHandedOffSeed);
+                    rn_diag_add(&rn_diag_caller(self->diagCaller)->exports[RN_EXPORT_SEED_ONLY], 1);
                     continue;
                 }
                 const BOOL exportedShared = [sharedExported containsObject:texture];
+                rn_diag_add(&rn_diag_caller(self->diagCaller)->exports[exportedShared ? RN_EXPORT_SHARED : skip ? RN_EXPORT_SEED_ONLY : RN_EXPORT_READBACK], 1);
                 BOOL ok;
                 if (exportedShared) ok = rn_publish_shared_surface(texture, sharedSurface);
                 else if (skip) ok = [texture advanceSurfaceSeedOnly];
-                else ok = [texture syncToSurface];
+                else ok = rn_comp_readback(texture, &self->compositeSample);
                 if (ok && !exportedShared && [sharedMirrorExported containsObject:texture])
                     rn_publish_shared_surface_at_seed(texture, sharedSurface);
                 if (rn_diag && !skip && !exportedShared && rn_vk_image_scanout_source(texture->img)) {
@@ -14429,6 +15290,15 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 }
             }
         }
+        for (unsigned i = 0; i < scanoutCount; i++) {       // counters only
+            RedNaviMTLTexture *leased = scanout.copies[i].texture;
+            if (ready && self->st != MTLCommandBufferStatusError && !scanoutSeedAlreadyAdvanced && leased && leased->surfSeedValid) {
+                rn_diag_leased_write(leased->surfId, (uint32_t)leased->surfPlane, leased->surfSeed,
+                                     self->diagCaller, rn_vk_surface_image_id(leased->img));
+                if (self->diagCaller == RN_DIAG_CALLER_DISPLAY_PIPE && rn_diag_report_interval(NULL))
+                    rn_diag_note_coverage(self, leased, [hostExported containsObject:leased]);
+            }
+        }
         if (profile && surfWritten.count)
             rn_log("compositor stages: input %.3f ms, execution %.3f ms, IOSurface output %.3f ms",
                 (imported - start) / 1e6, (rendered - imported) / 1e6, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - rendered) / 1e6);
@@ -14440,6 +15310,13 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             [self presentQueuedDrawables];
     };
 
+    if (surfWritten.count) {        // counters only
+        RNDiagCaller *diag = rn_diag_caller(diagCaller);
+        rn_diag_add(&diag->bodies, 1);
+        rn_diag_add(&diag->surfacesWritten, surfWritten.count);
+        rn_diag_add(&diag->leases, scanoutCount);
+        if (direct && !frame) rn_diag_add(&diag->handoff[RN_HANDOFF_NO_FRAME], 1);
+    }
     if (rn_frame_dependency_failed(frame)) [self fail:@"a GPU dependency's producer failed"];
     if (frame && renderBatch && st == MTLCommandBufferStatusError) {
         rn_vk_render_batch_abort(renderBatch);
@@ -14478,6 +15355,38 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 }
                 canAsyncScanoutHandoff = !aliasesDma;
             }
+            const BOOL pipeCandidate = self->pipeSubmit && direct && !self->scheduledPublished &&
+                rn_direct_scanout_async_fence_capable() && !hostExported.count && !sharedExported.count &&
+                !sharedMirrorExported.count && !noCopy && !presents.count && !self->legacyFrame &&
+                !self->usedWriteTextures.count && !frame->trailingSignals.count && !frame->gpuPredecessors.count &&
+                !(allowTrace && rn_trace_file_present()) &&
+                rn_pipe_lease_covered(atomic_load_explicit(&g_direct_scanout_caps, memory_order_acquire),
+                                      scanout.copies, scanoutCount, surfWritten, asyncExportTex, asyncDma);
+            if (pipeCandidate) {
+                self->pipeVisibility = dispatch_group_create();
+                dispatch_group_enter(self->pipeVisibility);
+            }
+            if (direct && !canAsyncScanoutHandoff && !pipeCandidate) {
+                // Counters only: the first condition above that did not hold, in the order it tests them.
+                unsigned why = RN_HANDOFF_ALIASES_IMPORT;
+                if (!rn_direct_scanout_async_fence_capable()) why = RN_HANDOFF_NOT_FENCE_CAPABLE;
+                else if (scanoutCount == 0u) why = RN_HANDOFF_NO_LEASE;
+                else if (scanoutCount != 1u) why = RN_HANDOFF_TWO_LEASES;
+                else if (surfWritten.count != 1u) why = RN_HANDOFF_WRITES_NOT_ONE;
+                else if (!scanout.copies[0].skipWriteback) why = RN_HANDOFF_WRITEBACK_NOT_SKIPPED;
+                else if (scanout.copies[0].texture != [surfWritten firstObject]) why = RN_HANDOFF_LEASE_NOT_THE_WRITE;
+                else if (scanout.copies[0].texture->surf == NULL) why = RN_HANDOFF_NO_SURFACE;
+                else if (asyncExportTex.count) why = RN_HANDOFF_HOST_EXPORT_PENDING;
+                else if (hostExported.count) why = RN_HANDOFF_HOST_EXPORTED;
+                else if (sharedExported.count) why = RN_HANDOFF_SHARED_EXPORTED;
+                else if (sharedMirrorExported.count) why = RN_HANDOFF_SHARED_MIRROR;
+                else if (noCopy) why = RN_HANDOFF_NO_COPY_BUFFERS;
+                else if (presents.count) why = RN_HANDOFF_PRESENTS;
+                else if (self->legacyFrame) why = RN_HANDOFF_LEGACY_FRAME;
+                else if (self->usedWriteTextures.count) why = RN_HANDOFF_USED_WRITE_TEXTURES;
+                else if (allowTrace && rn_trace_file_present()) why = RN_HANDOFF_TRACE;
+                rn_diag_add(&rn_diag_caller(self->diagCaller)->handoff[why], 1);
+            }
             if (surfWritten.count) {
                 for (RedNaviMTLTexture *t in surfWritten) {
                     if (t->srcBuf && !t->isTexBuffer && t->img && rn_vk_render_batch_writes_image(renderBatch, t->img))
@@ -14487,19 +15396,30 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             RNFrameSubmission submitContext = {(__bridge void *)self, (__bridge void *)frame, canAsyncScanoutHandoff};
             rn_vk_submit_observer previous = rn_vk_observe_submits((rn_vk_submit_observer){
                 rn_frame_accepted, &submitContext});
+            const uint64_t submitBegin = rn_comp_begin(&compositeSample);
             int rc = rn_vk_render_batch_submit(renderBatch);
+            rn_comp_end(&compositeSample.batch.submit_ns, submitBegin);
+            compositeSample.deferredAt = rn_comp_begin(&compositeSample);
             rn_vk_observe_submits(previous);
             if (!rc) {
                 if (canAsyncScanoutHandoff) {
                     RedNaviMTLTexture *scanTex = scanout.copies[0].texture;
+                    unsigned outcome = RN_HANDOFF_SEED_ADVANCE_FAILED;      // counters only
                     if ([scanTex advanceSurfaceSeedOnly]) {
                         scanoutSeedAlreadyAdvanced = YES;
                         scanoutHandedOffSeed = scanTex->surfSeed;
-                        if (rn_scanout_finish_pending(direct, scanout.copies[0].lease, scanTex->surfSeed) == kIOReturnSuccess) {
+                        rn_diag_leased_write(scanTex->surfId, (uint32_t)scanTex->surfPlane, scanTex->surfSeed,
+                                             self->diagCaller, rn_vk_surface_image_id(scanTex->img));
+                        const kern_return_t pending = rn_scanout_finish_pending(direct, scanout.copies[0].lease, scanTex->surfSeed);
+                        if (pending == kIOReturnSuccess) {
                             scanoutHandedOffAsync = YES;
                             atomic_store_explicit(&self->asyncScanoutHandedOff, 1u, memory_order_release);
                         }
+                        outcome = pending == kIOReturnSuccess ? RN_HANDOFF_TAKEN :
+                            pending == kIOReturnNotReady ? RN_HANDOFF_FINISH_NOT_READY :
+                            pending == kIOReturnBadArgument ? RN_HANDOFF_FINISH_BAD_ARGUMENT : RN_HANDOFF_FINISH_OTHER;
                     }
+                    rn_diag_add(&rn_diag_caller(self->diagCaller)->handoff[outcome], 1);
                     [self publishScheduled];
                 }
                 [frameCondition lock];
@@ -14519,7 +15439,11 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                             const char *delay = getenv("RN_MTL_TEST_RETIRE_DELAY_MS");
                             if (delay) usleep((useconds_t)MIN(strtoul(delay, NULL, 10), 1000ul) * 1000u);
 #endif
-                            const int result = rn_vk_render_batch_retire(renderBatch);
+                            rn_comp_retiring(&self->compositeSample);
+                            const RNCompositeBatchSpan span = rn_comp_batch_begin(&self->compositeSample);
+                            const int result = rn_vk_render_batch_retire_timed(renderBatch,
+                                self->compositeSample.start ? &self->compositeSample.batch : NULL);
+                            rn_comp_batch_end(&self->compositeSample, span);
                             if (result) {
                                 frameOverlapDisabled = true;
                                 [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
@@ -14545,6 +15469,17 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                     return YES;
                 }
                 __block RNDmaImport *retiredDma = asyncDma;
+                void (^finishTransfers)(int) = ^(int result) {
+                    if (retiredDma) {
+                        if (!rn_finish_dma_import(retiredDma, result == 0))
+                            [self fail:@"the IOSurface read lock could not be released"];
+                        free(retiredDma);
+                        retiredDma = NULL;
+                    }
+                    finishHostExports(asyncExportTex, asyncExportStart, result == 0);
+                    rn_finish_uploads(vk, renderUploads, result == 0);
+                    finishHandoff();
+                };
                 void (^runRetire)(void) = ^{
                     @autoreleasepool {
 #ifdef RN_MTL_OFFSCREEN_TEST
@@ -14552,7 +15487,30 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         const char *delay = getenv("RN_MTL_TEST_RETIRE_DELAY_MS");
                         if (delay) usleep((useconds_t)MIN(strtoul(delay, NULL, 10), 1000ul) * 1000u);
 #endif
-                        const int result = rn_vk_render_batch_retire(renderBatch);
+                        // One retirement owner. Only the confirmed success path may
+                        // publish before Vulkan recycles descriptors, arenas and fences.
+                        __block BOOL transfersFinished = NO;
+                        int result;
+                        if (pipeCandidate) {
+                            __attribute__((objc_precise_lifetime)) void (^publish)(void) = ^{
+                                transfersFinished = YES;
+                                finishTransfers(0);
+                                RedNaviMTLTexture *t = asyncExportTex.firstObject;
+                                if (self->st == MTLCommandBufferStatusError || !t->surfSeedValid ||
+                                    ![hostExported containsObject:t] || rn_vk_device_quarantined(vk)) return;
+                                rn_diag_add(&rn_diag_caller(self->diagCaller)->handoff[RN_HANDOFF_PIPE_VISIBLE], 1);
+                                atomic_store_explicit(&self->pipeVisible, true, memory_order_release);
+                                dispatch_group_leave(self->pipeVisibility);
+                            };
+                            const rn_vk_retire_observer observer = {rn_pipe_notify, (__bridge void *)publish};
+                            result = rn_vk_render_batch_retire_observed(renderBatch, &observer);
+                        } else {
+                            rn_comp_retiring(&self->compositeSample);
+                            const RNCompositeBatchSpan span = rn_comp_batch_begin(&self->compositeSample);
+                            result = rn_vk_render_batch_retire_timed(renderBatch,
+                                self->compositeSample.start ? &self->compositeSample.batch : NULL);
+                            rn_comp_batch_end(&self->compositeSample, span);
+                        }
                         if (result) {
                             frameOverlapDisabled = true;
                             [self fail:[NSString stringWithFormat:@"render submission failed (%d)", result]];
@@ -14565,6 +15523,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                                 rn_quarantine_retain_object(target, YES, (size_t)target->w * target->h * target->texel);
                             if (retiredDma) {
                                 for (unsigned i = 0; i < retiredDma->count; i++) {
+                                    rn_diag_import_done(retiredDma->entries[i].diagRead, RN_IMPORT_UNCONFIRMED);
                                     RedNaviMTLTexture *t = retiredDma->entries[i].texture;
                                     rn_quarantine_retain_object(t, YES, (size_t)t->w * t->h * t->texel);
                                 }
@@ -14573,16 +15532,8 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                                 retiredDma = NULL;
                             }
                             rn_quarantine_retain_object(self, NO, 0);
-                        } else {
-                            if (retiredDma) {
-                                if (!rn_finish_dma_import(retiredDma, result == 0))
-                                    [self fail:@"the IOSurface read lock could not be released"];
-                                free(retiredDma);
-                                retiredDma = NULL;
-                            }
-                            finishHostExports(asyncExportTex, asyncExportStart, result == 0);
-                            rn_finish_uploads(vk, renderUploads, result == 0);
-                            finishHandoff();
+                        } else if (!transfersFinished) {
+                            finishTransfers(result);
                         }
                         atomic_store(&frame->gpuFailed, self->st == MTLCommandBufferStatusError);
                         if (!atomic_load(&frame->gpuFailed))
@@ -14598,6 +15549,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 return YES;
             }
             frameOverlapDisabled = true;
+            if (canAsyncScanoutHandoff) rn_diag_add(&rn_diag_caller(self->diagCaller)->handoff[RN_HANDOFF_SUBMIT_FAILED], 1);
             if (asyncDma) {
                 rn_finish_dma_import(asyncDma, NO);
                 free(asyncDma);
@@ -14619,7 +15571,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
         self->presents.count != 0 || self->scheduledHandlersDone != nil ||
         self->completedHandlersDone != nil || frame->trailingSignals.count != 0;
     os_unfair_lock_unlock(&self->stateLock);
-    BOOL allowInlineRetire = !hasCallbacksOrPresents &&
+    BOOL allowInlineRetire = !hasCallbacksOrPresents && !self->pipeVisibility &&
         !atomic_load_explicit(&self->asyncScanoutHandedOff, memory_order_relaxed) &&
         atomic_load_explicit(&g_pendingFrameCount, memory_order_acquire) == 1u;
 #ifdef RN_MTL_OFFSCREEN_TEST

@@ -1705,6 +1705,9 @@
       "RN_MTL_CLIENT_TEXTURE_SAMPLE": [
         "RedNaviMTL/compute.m"
       ],
+      "RN_MTL_DISPLAY_PIPE_HANDOFF": [
+        "RedNaviMTL/compute.m"
+      ],
       "RN_MTL_EVENT_ADDRESS_WAIT": [
         "RedNaviMTL/compute.m"
       ],
@@ -1730,6 +1733,9 @@
       "RN_MTL_GPU_WRITEBACK_MIN_BYTES": [
         "RedNaviMTL/compute.m"
       ],
+      "RN_MTL_HANDOFF_DIAG": [
+        "RedNaviMTL/compute.m"
+      ],
       "RN_MTL_IOSURFACE_HOST_IMPORT": [
         "RedNaviMTL/compute.m"
       ],
@@ -1752,6 +1758,9 @@
         "RedNaviMTL/compute.m"
       ],
       "RN_MTL_PSO_CACHE": [
+        "RedNaviMTL/compute.m"
+      ],
+      "RN_MTL_SCANOUT_HANDOFF": [
         "RedNaviMTL/compute.m"
       ],
       "RN_MTL_SIMD_GROUP": [
@@ -2350,6 +2359,9 @@
         "RedNaviMTL/compute.m"
       ],
       "/Users/Shared/rednavi-scandump": [
+        "RedNaviMTL/compute.m"
+      ],
+      "/Users/Shared/rednavi-scanout-handoff": [
         "RedNaviMTL/compute.m"
       ],
       "/Users/Shared/rednavi-sim-env": [

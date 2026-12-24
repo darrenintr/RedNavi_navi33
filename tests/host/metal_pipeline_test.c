@@ -362,8 +362,16 @@ static void test_frame_ring(rn_vk *vk) {
     assert(recycled->pool == first_pool);
     rn_vk_render_batch_abort(recycled);
     signal_all();
-    for (unsigned s = 0; s < RN_VK_FRAME_SLOTS - 1; s++)
-        assert(!rn_vk_render_batch_retire(extra[s]));
+    unsigned visible = 0;
+    const rn_vk_retire_observer observer = {accepted, &visible};
+    for (unsigned s = 0; s < RN_VK_FRAME_SLOTS - 1; s++) {
+        assert(!rn_vk_render_batch_retire_observed(extra[s], &observer));
+        assert(visible == s + 1);
+    }
+    visible = 0;
+    rn_vk_render_batch *empty = rn_vk_render_batch_begin_async(vk);
+    assert(empty && !rn_vk_render_batch_submit(empty));
+    assert(!rn_vk_render_batch_retire_observed(empty, &observer) && !visible);
 
     const unsigned base_submissions = submissions;
     gpu.reject = 1;
@@ -375,13 +383,14 @@ static void test_frame_ring(rn_vk *vk) {
     assert(!rn_vk_render_batch_submit(late) && submissions == base_submissions + 1);
     signal_all();
     gpu.timeout = 1;
-    assert(rn_vk_render_batch_retire(late) == 3 && !vk->frameSlots && !rn_vk_device_failed(vk));
+    assert(rn_vk_render_batch_retire_observed(late, &observer) == 3 && !visible);
+    assert(!vk->frameSlots && !rn_vk_device_failed(vk));
 
     rn_vk_render_batch *stuck = record_frame(vk);
     assert(!rn_vk_render_batch_submit(stuck) && submissions == base_submissions + 2);
     freed = gpu.freed;
     gpu.recovery_result = VK_ERROR_OUT_OF_HOST_MEMORY;
-    assert(rn_vk_render_batch_retire(stuck) == RN_VK_UNCONFIRMED);
+    assert(rn_vk_render_batch_retire_observed(stuck, &observer) == RN_VK_UNCONFIRMED && !visible);
     assert(rn_vk_device_failed(vk) && rn_vk_device_quarantined(vk));
     assert(gpu.freed == freed && vk->frameSlots && !rn_vk_render_batch_begin(vk));
     // End the fake device lifetime. The production quarantine intentionally
@@ -1205,7 +1214,11 @@ static void test_batched_host_copy(void) {
     // Full submission with both BGRA and offset NV12-style RG8 plane.
     slabMock.barriers = 0;
     slabMock.copies = 0;
-    assert(rn_vk_surfaces_copy_from_host(&svk, copies, 2) == 1);
+    rn_vk_batch_timing dmaTiming = {.waits = 3};
+    assert(rn_vk_surfaces_copy_from_host_timed(&svk, &badOffset, 1, &dmaTiming) == -1);
+    assert(dmaTiming.waits == 3 && !dmaTiming.fence_ns && !dmaTiming.submit_ns);
+    assert(rn_vk_surfaces_copy_from_host_timed(&svk, copies, 2, &dmaTiming) == 1);
+    assert(dmaTiming.waits == 4);
     assert(slabMock.submits == 1 && slabMock.barriers == 2 && slabMock.copies == 2);
     assert(slabMock.lastCopyOffset == 4096 && slabMock.lastCopyRowLength == 960);
     assert(rn_vk_image_is_initialized(&im0) && rn_vk_image_is_initialized(&im1));
@@ -3066,6 +3079,8 @@ static struct {
     unsigned cullCalls, faceCalls, topoCalls, restartCalls, dtestCalls, dwriteCalls, dcmpCalls, stestCalls, sopCalls;
     VkImageView updatedSampleViews[8];
     unsigned updateSampleCount;
+    VkImageView updatedInputViews[8];
+    unsigned updateInputCount;
     VkImageView lastDepthFbView;
     unsigned pipeSeq;
 } dsDedupMock;
@@ -3093,6 +3108,8 @@ static void ds_update_sets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *
     for (uint32_t i = 0; i < nw; i++) {
         if ((w[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) && w[i].pImageInfo && dsDedupMock.updateSampleCount < 8)
             dsDedupMock.updatedSampleViews[dsDedupMock.updateSampleCount++] = w[i].pImageInfo->imageView;
+        if ((w[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && w[i].pImageInfo && dsDedupMock.updateInputCount < 8)
+            dsDedupMock.updatedInputViews[dsDedupMock.updateInputCount++] = w[i].pImageInfo->imageView;
     }
 }
 static VkResult ds_create_fb(VkDevice d, const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *a, VkFramebuffer *o) {
@@ -3215,6 +3232,64 @@ static void test_depth_swizzle_and_sampled_views(void) {
     rn_vk_render_destroy(&svk, rp);
     rn_vk_image_destroy(&svk, d32Swz);
     rn_vk_image_destroy(&svk, dsSwz);
+    pthread_mutex_destroy(&svk.slabLock);
+    pthread_mutex_destroy(&svk.retireLock);
+    pthread_mutex_destroy(&svk.renderPoolLock);
+    pthread_mutex_destroy(&svk.submitLock);
+    pthread_mutex_destroy(&svk.recordLock);
+}
+
+static void test_color_swizzle_render_target(void) {
+    memset(&dsDedupMock, 0, sizeof(dsDedupMock));
+    rn_vk svk;
+    init_dedup_render_vk(&svk);
+
+    const unsigned alphaSwz[4] = {
+        VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R
+    };
+    rn_vk_image r8Root = {.img = (VkImage)(uintptr_t)20, .view = (VkImageView)(uintptr_t)120, .format = RN_VK_R8,
+        .fmt = VK_FORMAT_R8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .w = 32, .h = 32, .d = 1, .levels = 1, .layers = 1, .texel = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .color = 1, .storage = 1, .initialized = 1};
+
+    rn_vk_image *r8Swz = rn_vk_image_view_range(&svk, &r8Root, RN_VK_R8, alphaSwz, 0, 1, 0, 1, RN_IMAGE_2D);
+    assert(r8Swz && r8Swz->hasSwizzle && r8Swz->color && !r8Swz->storage);
+    assert(dsDedupMock.comps[0].r == VK_COMPONENT_SWIZZLE_ZERO && dsDedupMock.comps[0].a == VK_COMPONENT_SWIZZLE_R);
+
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    svk.fetchInputLimit = 4;
+    rn_vk_binding fbinds[1] = {{.binding = 0, .kind = RN_VK_INPUT_ATTACHMENT, .count = 1, .input_attachment_index = 0}};
+    rn_vk_render_desc rdesc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .fbinds = fbinds, .nfbind = 1,
+        .ntargets = 1, .target_formats = {RN_VK_R8}, .topology = 3, .samples = 1,
+        .blend = {[0] = {.enabled = 0, .src_rgb = 1, .src_a = 1, .write_mask = 15}},
+    };
+    rn_vk_render *rp = rn_vk_render_create(&svk, &rdesc);
+    assert(rp);
+    rn_vk_arg farg = {.image = r8Swz};
+    const rn_vk_target tg = {.image = r8Swz};
+    const rn_vk_draw dr = {.pipe = rp, .fargs = &farg, .vertex_count = 3, .instance_count = 1};
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&svk);
+    assert(batch && rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, &dr, 1) == 0);
+    assert(r8Swz->attachView != VK_NULL_HANDLE && dsDedupMock.lastDepthFbView == r8Swz->attachView);
+    assert(dsDedupMock.updateInputCount == 1 && dsDedupMock.updatedInputViews[0] == r8Swz->attachView);
+    const unsigned attIdx = (unsigned)((uintptr_t)r8Swz->attachView - 500u);
+    assert(dsDedupMock.comps[attIdx].r == VK_COMPONENT_SWIZZLE_IDENTITY &&
+           dsDedupMock.comps[attIdx].g == VK_COMPONENT_SWIZZLE_IDENTITY &&
+           dsDedupMock.comps[attIdx].b == VK_COMPONENT_SWIZZLE_IDENTITY &&
+           dsDedupMock.comps[attIdx].a == VK_COMPONENT_SWIZZLE_IDENTITY);
+
+    rn_vk_image notColor = r8Root;
+    notColor.color = 0;
+    const rn_vk_target badTg = {.image = &notColor};
+    svk.err[0] = '\0';
+    assert(rn_vk_render_pass_ex(batch, &badTg, 1, NULL, NULL, &dr, 1) == 6);
+    assert(strstr(rn_vk_last_error(&svk), "color target 0 rejected") != NULL);
+
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, rp);
+    rn_vk_image_destroy(&svk, r8Swz);
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.retireLock);
     pthread_mutex_destroy(&svk.renderPoolLock);
@@ -7786,6 +7861,7 @@ int main(void) {
     test_async_reclaim_drain();
 #endif
     test_depth_swizzle_and_sampled_views();
+    test_color_swizzle_render_target();
     test_render_batch_upload_arena();
     test_addressable_buffers();
     test_render_pass_state_dedup();

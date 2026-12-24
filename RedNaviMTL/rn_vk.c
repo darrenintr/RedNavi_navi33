@@ -879,6 +879,7 @@ struct rn_vk_image {
     int hostmem;                              // rn_vk_image_from_host: the image lives on the caller's host memory, no staging buffer
     void *hostptr;                            // that memory (page aligned)
     size_t hostpitch;                         // its row pitch
+    uint64_t surfaceImageId;                  // diagnostic identity, stable across wrapper/cache reuse
     uint32_t surfId;                          // the IOSurface this image mirrors (0: not a surface image)
     uint32_t surfPlane, dirtyFirst, dirtyEnd; // dirtyEnd == 0 denotes a full upload
     VkBufferImageCopy *dirtyRects;            // optional refinement of [dirtyFirst, dirtyEnd)
@@ -6690,7 +6691,8 @@ static rn_vk_image *image_create(rn_vk *vk, int format, uint32_t w, uint32_t h, 
     const int wantPixelFormatView = (mtl_usage & RN_VK_IMG_USAGE_PIXEL_FORMAT_VIEW) != 0;
     const int wantMutable = color && (mtl_usage == RN_VK_IMG_USAGE_UNKNOWN || wantPixelFormatView || lazy_staging == 1);
     im->storage = color && wantStorage && format != RN_VK_A8 && samples == VK_SAMPLE_COUNT_1_BIT && !im->hasSwizzle && (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-    im->color = color && wantRenderTarget && format != RN_VK_A8 && !im->hasSwizzle && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    // Swizzled color images still attach through image_attachment_view()'s identity-swizzle view.
+    im->color = color && wantRenderTarget && format != RN_VK_A8 && (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     im->linearBlit = (f & blit) == blit;
@@ -7077,6 +7079,10 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         }
     }
     if (im) {
+        if (surfId && !im->surfaceImageId) {
+            static _Atomic uint64_t nextSurfaceImageId;
+            im->surfaceImageId = atomic_fetch_add_explicit(&nextSurfaceImageId, 1, memory_order_relaxed) + 1;
+        }
         im->surfId = surfId;
         im->surfPlane = plane;
         im->surfPitch = pitch;
@@ -7198,7 +7204,8 @@ rn_vk_image *rn_vk_image_view_range(rn_vk *vk, rn_vk_image *image, int format, c
     const VkExtent3D e = mip_extent(root, v->level);
     v->w = e.width; v->h = e.height; v->d = e.depth;
     v->storage = root->storage && format != RN_VK_A8 && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-    v->color = root->color && format != RN_VK_A8 && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    // Swizzled color views attach through image_attachment_view()'s identity-swizzle view (matching depth views).
+    v->color = root->color && format != RN_VK_A8 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = root->img, .viewType = v->viewType,
                                  .format = vf, .subresourceRange = image_range(v),
                                  .components = image_view_components(format, canonical, hasSwizzle)};
@@ -7232,7 +7239,7 @@ rn_vk_image *rn_vk_image_view_3d_slice(rn_vk *vk, rn_vk_image *image, int format
     v->viewType = z_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     v->w = e.width; v->h = e.height; v->d = 1;
     v->storage = root->storage && fmt != RN_VK_A8 && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
-    v->color = root->color && fmt != RN_VK_A8 && !hasSwizzle && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    v->color = root->color && fmt != RN_VK_A8 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = root->img, .viewType = v->viewType,
         .format = vf, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, rlevel, 1, z_slice, z_count},
         .components = image_view_components(fmt, canonical, hasSwizzle)};
@@ -7683,6 +7690,11 @@ void rn_vk_image_clear_gpu_seed(rn_vk_image *img) {
     rn_vk_image *root = img->base ? img->base : img;
     root->gpuSeedValid = 0;
 }
+uint64_t rn_vk_surface_image_id(const rn_vk_image *img) {
+    if (!img) return 0;
+    return (img->base ? img->base : img)->surfaceImageId;
+}
+
 int rn_vk_image_gpu_seed_matches(const rn_vk_image *img, uint32_t seed) {
     if (!img) return 0;
     const rn_vk_image *root = img->base ? img->base : img;
@@ -9390,7 +9402,10 @@ static int fill_writes_ex(rn_vk *vk, const char *stage, unsigned n, const unsign
             switch (kinds[i]) {
             case RN_VK_BUFFER:
             case RN_VK_UNIFORM_BUFFER:
-                if (!a->buffer) return 6;
+                if (!a->buffer) {
+                    vk_err(vk, "the %s buffer at the binding %u is missing", stage, binds[i]);
+                    return 6;
+                }
                 {
                     const int isUbo = kinds[i] == RN_VK_UNIFORM_BUFFER;
                     const VkDeviceSize align = isUbo ? vk->uniformAlign : vk->storageAlign;
@@ -9480,13 +9495,26 @@ static int fill_writes_ex(rn_vk *vk, const char *stage, unsigned n, const unsign
                 w[i].pTexelBufferView = views + ai;
                 break;
             case RN_VK_INPUT_ATTACHMENT:                              // framebuffer fetch: the render target itself (already part of the pass), in the input attachment set
-                if (!a->image || !inset) return 6;
-                w[i].dstSet = inset;
-                ii[ai + j] = (VkDescriptorImageInfo){.imageView = a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                if (!a->image || !inset) {
+                    vk_err(vk, "the %s input attachment at the binding %u is missing", stage, binds[i]);
+                    return 6;
+                }
+                {
+                    VkImageView iv = image_attachment_view(vk, a->image);
+                    if (!iv) {
+                        vk_err(vk, "the %s input attachment at the binding %u could not create its image view", stage, binds[i]);
+                        return 6;
+                    }
+                    w[i].dstSet = inset;
+                    ii[ai + j] = (VkDescriptorImageInfo){.imageView = iv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                }
                 w[i].pImageInfo = &ii[ai];
                 break;
             case RN_VK_SAMPLER:
-                if (!a->sampler) return 6;
+                if (!a->sampler) {
+                    vk_err(vk, "the %s sampler at the binding %u is missing", stage, binds[i]);
+                    return 6;
+                }
                 ii[ai + j] = (VkDescriptorImageInfo){.sampler = a->sampler->s};
                 w[i].pImageInfo = &ii[ai];
                 break;
@@ -10084,14 +10112,28 @@ static void profile_gpu_time(rn_vk *vk, const char *stage, const char *path, uin
         rn_profile_emit(stage, path, ns, bytes, result, -1);
 }
 
-static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
-    uint64_t start = rn_profile_start();
+static VkResult wait_batch_fence(rn_vk *vk, VkFence fence, rn_vk_batch_timing *timing) {
+    const uint64_t begin = timing ? rn_profile_now() : 0;
     VkResult wait = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, submit_timeout_ns);
+    if (timing) {
+        timing->fence_ns += rn_profile_now() - begin;
+        ++timing->waits;
+    }
+    return wait;
+}
+
+static int wait_command_timed(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed, rn_vk_batch_timing *timing) {
+    uint64_t start = rn_profile_start();
+    VkResult wait = wait_batch_fence(vk, fence, timing);
     const int rc = resolve_fence_wait(vk, path, fence, serial, wait, start,
         start ? rn_profile_now() - start : 0, executed);
     if (*executed && vk->sampledBytes)
         profile_gpu_time(vk, "readback_gpu_sample", path, 0, vk->sampledBytes);
     return rc;
+}
+
+static int wait_command(rn_vk *vk, const char *path, VkFence fence, uint64_t serial, int *executed) {
+    return wait_command_timed(vk, path, fence, serial, executed, NULL);
 }
 
 #include "rn_vk_bindless.inc"
@@ -12126,7 +12168,8 @@ static int submit_render_batch(rn_vk_render_batch *batch) {
     return submit_command(vk, path, batch->cb, batch->fence, &batch->serial) == VK_SUCCESS ? 0 : 2;
 }
 
-static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc, int unlockRecord, int holdSubmit) {
+static int retire_render_batch_observed(rn_vk_render_batch *batch, int executed, int rc, int unlockRecord, int holdSubmit,
+                                        const rn_vk_retire_observer *observer) {
     rn_vk *vk = batch->vk;
     uint64_t retire = rn_profile_start();
     if (!executed) undo_buffer_inits(vk, &batch->inits, 0);
@@ -12197,6 +12240,8 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc, 
     }
     if (holdSubmit) unlock_submit(vk);
     if (unlockRecord) unlock_record(vk);
+    if (observer && observer->visible && executed && keep && !holdSubmit && !unlockRecord)
+        observer->visible(observer->context);
     if (!holdSubmit && !unlockRecord) drain_retired(vk);
     // Vulkan object teardown and pool recycling run outside recordLock and submitLock so queue submissions
     // on the recording thread never stall waiting on ResetFences / ResetDescriptorPool.
@@ -12256,12 +12301,22 @@ static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc, 
     return rc;
 }
 
+static int retire_render_batch(rn_vk_render_batch *batch, int executed, int rc, int unlockRecord, int holdSubmit) {
+    return retire_render_batch_observed(batch, executed, rc, unlockRecord, holdSubmit, NULL);
+}
+
 int rn_vk_render_batch_finish(rn_vk_render_batch *batch) {
+    return rn_vk_render_batch_finish_timed(batch, NULL);
+}
+
+int rn_vk_render_batch_finish_timed(rn_vk_render_batch *batch, rn_vk_batch_timing *timing) {
     rn_vk *vk = batch->vk;
+    const uint64_t begin = timing ? rn_profile_now() : 0;
     int rc = submit_render_batch(batch), executed = 0;
+    if (timing) timing->submit_ns += rn_profile_now() - begin;
     vk->asyncRecording = 0;
     if (!rc && batch->serial)
-        rc = wait_command(vk, "render", batch->fence, batch->serial, &executed);
+        rc = wait_command_timed(vk, "render", batch->fence, batch->serial, &executed, timing);
     if (executed && batch->gpuSample)
         profile_gpu_time(vk, "render_gpu_sample", "render", 2, 0);
     if (rc == RN_VK_UNCONFIRMED) {
@@ -12294,10 +12349,14 @@ int rn_vk_render_batch_submit(rn_vk_render_batch *batch) {
 }
 
 int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
+    return rn_vk_render_batch_retire_observed(batch, NULL);
+}
+
+static int retire_batch_timed(rn_vk_render_batch *batch, const rn_vk_retire_observer *observer, rn_vk_batch_timing *timing) {
     rn_vk *vk = batch->vk;
     uint64_t start = rn_profile_start();
     VkResult waited = batch->serial ?
-        vk->WaitForFences(vk->dev, 1, &batch->fence, VK_TRUE, submit_timeout_ns) : VK_SUCCESS;
+        wait_batch_fence(vk, batch->fence, timing) : VK_SUCCESS;
     uint64_t elapsed = start ? rn_profile_now() - start : 0;
     if (!batch->serial) return retire_render_batch(batch, 0, 0, 0, 0);
     if (waited == VK_SUCCESS) {
@@ -12309,7 +12368,7 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
             rn_profile_emit("fence_wait", "render_async", elapsed, 0, waited, sub >= comp ? sub - comp : 0);
         }
         if (elapsed) __atomic_fetch_add(&rn_vk_fence_ticks, elapsed, __ATOMIC_RELAXED);
-        return retire_render_batch(batch, 1, 0, 0, 0);
+        return retire_render_batch_observed(batch, 1, 0, 0, 0, observer);
     }
     lock_submit(vk);
     int executed;
@@ -12319,6 +12378,14 @@ int rn_vk_render_batch_retire(rn_vk_render_batch *batch) {
         return rc;
     }
     return retire_render_batch(batch, executed, rc, 0, 1);
+}
+
+int rn_vk_render_batch_retire_observed(rn_vk_render_batch *batch, const rn_vk_retire_observer *observer) {
+    return retire_batch_timed(batch, observer, NULL);
+}
+
+int rn_vk_render_batch_retire_timed(rn_vk_render_batch *batch, rn_vk_batch_timing *timing) {
+    return retire_batch_timed(batch, NULL, timing);
 }
 
 static int batch_record_image_state(rn_vk_render_batch *batch, rn_vk_image *image) {
@@ -12613,6 +12680,11 @@ int rn_vk_render_batch_upload(rn_vk_render_batch *batch, const void *data, size_
 }
 
 int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count) {
+    return rn_vk_surfaces_copy_from_host_timed(vk, copies, count, NULL);
+}
+
+int rn_vk_surfaces_copy_from_host_timed(rn_vk *vk, const rn_vk_host_copy *copies, unsigned count,
+                                        rn_vk_batch_timing *timing) {
     if (!vk || !host_copies_valid(copies, count)) return -1;
     rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
     if (!batch) return -1;
@@ -12621,7 +12693,7 @@ int rn_vk_surfaces_copy_from_host(rn_vk *vk, const rn_vk_host_copy *copies, unsi
         rn_vk_render_batch_abort(batch);
         return encoded;
     }
-    return rn_vk_render_batch_finish(batch) ? -1 : 1;
+    return rn_vk_render_batch_finish_timed(batch, timing) ? -1 : 1;
 }
 
 int rn_vk_surface_copy_from_host(rn_vk *vk, rn_vk_image *root, rn_vk_buffer *source, size_t pitch) {
@@ -15460,20 +15532,45 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
     }
     for (unsigned i = 0; i < nt; i++) {
         const rn_vk_image *im = targets[i].image, *resolve = targets[i].resolve;
-        if (!im) { if (resolve) return 6; continue; }
-        if (!im->color || im->w != W || im->h != H || im->samples != passSamples || im->layers != layers || im->levels != 1) return 6;
+        if (!im) {
+            if (resolve) { vk_err(vk, "color target %u has a resolve image without a color image", i); return 6; }
+            continue;
+        }
+        if (!im->color || im->w != W || im->h != H || im->samples != passSamples || im->layers != layers || im->levels != 1) {
+            vk_err(vk, "color target %u rejected: color=%d format=%d vkfmt=%u swz=%d size=%ux%u/%ux%u samples=%u/%u layers=%u/%u levels=%u usage=0x%x",
+                i, im->color, im->format, (unsigned)im->fmt, im->hasSwizzle,
+                im->w, im->h, W, H, (unsigned)im->samples, (unsigned)passSamples,
+                im->layers, layers, im->levels, im->mtlUsage);
+            return 6;
+        }
         if (resolve && (!resolve->color || resolve->w != W || resolve->h != H || resolve->fmt != im->fmt ||
-            im->samples == VK_SAMPLE_COUNT_1_BIT || resolve->samples != VK_SAMPLE_COUNT_1_BIT || resolve->layers != layers || resolve->levels != 1)) return 6;
+            im->samples == VK_SAMPLE_COUNT_1_BIT || resolve->samples != VK_SAMPLE_COUNT_1_BIT || resolve->layers != layers || resolve->levels != 1)) {
+            vk_err(vk, "color resolve %u rejected: color=%d vkfmt=%u/%u size=%ux%u/%ux%u samples=%u/%u layers=%u/%u levels=%u",
+                i, resolve->color, (unsigned)resolve->fmt, (unsigned)im->fmt,
+                resolve->w, resolve->h, W, H, (unsigned)resolve->samples, (unsigned)im->samples,
+                resolve->layers, layers, resolve->levels);
+            return 6;
+        }
     }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     if (depth) {
         const rn_vk_image *im = depth->image, *dres = depth->resolve;
         if (!im || im->aspect == VK_IMAGE_ASPECT_COLOR_BIT || im->w != W || im->h != H || im->samples != passSamples || im->layers != layers || im->levels != 1 ||
             (depth->clear_depth && !(im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) ||
-            (depth->clear_stencil && !(im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))) return 6;
+            (depth->clear_stencil && !(im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))) {
+            vk_err(vk, "depth target rejected: present=%d aspect=0x%x size=%ux%u/%ux%u samples=%u/%u layers=%u/%u levels=%u",
+                im != NULL, im ? (unsigned)im->aspect : 0u, im ? im->w : 0u, im ? im->h : 0u, W, H,
+                im ? (unsigned)im->samples : 0u, (unsigned)passSamples, im ? im->layers : 0u, layers, im ? im->levels : 0u);
+            return 6;
+        }
         VkResolveModeFlagBits dMode, sMode;
         if (dres && (!vk->depthStencilResolve || !depth_resolve_modes(vk, depth, &dMode, &sMode) || dres->aspect != im->aspect || dres->w != W || dres->h != H || dres->fmt != im->fmt ||
-            im->samples == VK_SAMPLE_COUNT_1_BIT || dres->samples != VK_SAMPLE_COUNT_1_BIT || dres->layers != layers || dres->levels != 1)) return 6;
+            im->samples == VK_SAMPLE_COUNT_1_BIT || dres->samples != VK_SAMPLE_COUNT_1_BIT || dres->layers != layers || dres->levels != 1)) {
+            vk_err(vk, "depth resolve rejected: aspect=0x%x/0x%x vkfmt=%u/%u size=%ux%u/%ux%u samples=%u/%u layers=%u/%u levels=%u",
+                (unsigned)dres->aspect, (unsigned)im->aspect, (unsigned)dres->fmt, (unsigned)im->fmt,
+                dres->w, dres->h, W, H, (unsigned)dres->samples, (unsigned)im->samples, dres->layers, layers, dres->levels);
+            return 6;
+        }
         depthFormat = im->fmt;
     }
     const rn_vk_render_timestamp *timestamps = extra ? extra->timestamps : NULL;
@@ -15945,7 +16042,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     continue;
                 }
                 const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
-                if (!args) { rc = 6; goto done; }
+                if (!args) { vk_err(vk, "draw %u is missing %s descriptor buffer arguments", d, s ? "fragment" : "vertex"); rc = 6; goto done; }
                 VkDeviceAddress dbAddr = 0;
                 VkDeviceSize dbOff = 0;
                 uint8_t *slicePtr = rn_vk_descbuf_alloc(vk, &batch->dbCursor, &batch->dbOverflow, batch->slot,
@@ -15960,7 +16057,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             }
             if (!p->n[s] || p->pushDescStage == s || (stageReused[2 * d + s] & 1u)) continue;
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
-            if (!args) { rc = 6; goto done; }
+            if (!args) { vk_err(vk, "draw %u is missing %s descriptor arguments", d, s ? "fragment" : "vertex"); rc = 6; goto done; }
             const int fr = fill_writes_ex(vk, s ? "fragment" : "vertex", p->n[s], p->kinds[s], p->binds[s], p->counts[s], p->statics[s], p->isDyn[s], args, sets[3 * d + s], sets[3 * d + 2], bi + ne, ii + ne, vk->passTexelViews + ne, w + nw, in, &nin, out, &nout, &colorFeedback);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
@@ -15980,7 +16077,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 continue;
             }
             const rn_vk_arg *args = ps ? draws[d].fargs : draws[d].vargs;
-            if (!args) { rc = 6; goto done; }
+            if (!args) { vk_err(vk, "draw %u is missing %s push descriptor arguments", d, ps ? "fragment" : "vertex"); rc = 6; goto done; }
             pushWriteOff[d] = pushCursor;
             const int fr = fill_writes_ex(vk, ps ? "fragment" : "vertex", p->n[ps], p->kinds[ps], p->binds[ps], p->counts[ps], p->statics[ps], p->isDyn[ps], args, VK_NULL_HANDLE, VK_NULL_HANDLE, bi + ne, ii + ne, vk->passTexelViews + ne, w + pushCursor, in, &nin, out, &nout, &colorFeedback);
             if (fr) { rc = fr; goto done; }

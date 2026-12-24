@@ -5,9 +5,27 @@ static kern_return_t rn_test_surface_lock(IOSurfaceRef, IOSurfaceLockOptions, ui
 static kern_return_t rn_test_surface_unlock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
 #define RN_TEST_SCANOUT_BACKOFF 1
 static _Atomic int rn_test_scanout_backoff;
+#import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include "../../RedNaviMTL/rn_vk.h"
+static _Thread_local const char *pipeTestSite;
+static int pipe_test_dladdr(const void *addr, Dl_info *info) {
+    if (!pipeTestSite) return dladdr(addr, info);
+    info->dli_fname = !strcmp(pipeTestSite, "MetalContext5Flush") ? "SkyLight" : "CoreDisplay";
+    info->dli_sname = pipeTestSite;
+    return 1;
+}
+static kern_return_t pipe_test_io(io_connect_t, uint32_t, const void *, size_t, void *, size_t *);
+static int pipe_test_copy(rn_vk_render_batch *, rn_vk_image *, uint32_t, int);
+#define dladdr pipe_test_dladdr
+#define IOConnectCallStructMethod pipe_test_io
+#define rn_vk_render_batch_scanout_ex pipe_test_copy
 #define IOSurfaceLock rn_test_surface_lock
 #define IOSurfaceUnlock rn_test_surface_unlock
 #import "../../RedNaviMTL/compute.m"
+#undef dladdr
+#undef IOConnectCallStructMethod
+#undef rn_vk_render_batch_scanout_ex
 #undef IOSurfaceLock
 #undef IOSurfaceUnlock
 #import <CoreVideo/CoreVideo.h>
@@ -30,12 +48,13 @@ int rn_mtl_atlas_bench(id<MTLDevice> device);
 // Only the importing test thread and its chosen surface see an error. Always
 // release a real lock, including when simulating a failed publication.
 static _Thread_local IOSurfaceRef failSurfaceLock, failSurfaceUnlock;
+static IOSurfaceRef pipeFailWriteUnlock;
 static kern_return_t rn_test_surface_lock(IOSurfaceRef s, IOSurfaceLockOptions options, uint32_t *seed) {
     return s == failSurfaceLock ? KERN_FAILURE : IOSurfaceLock(s, options, seed);
 }
 static kern_return_t rn_test_surface_unlock(IOSurfaceRef s, IOSurfaceLockOptions options, uint32_t *seed) {
     const kern_return_t rc = IOSurfaceUnlock(s, options, seed);
-    return s == failSurfaceUnlock ? KERN_FAILURE : rc;
+    return s == failSurfaceUnlock || (s == pipeFailWriteUnlock && options == 0) ? KERN_FAILURE : rc;
 }
 
 @interface RNHostCommand : RedNaviMTLCommandBuffer {
@@ -872,6 +891,331 @@ static void test_submitted(void) {
     surfTex->surf = NULL;
 }
 
+static void test_pipe_coverage(void) {
+    // Independent raster oracle: arbitrary overlaps, ordering, nesting and gaps.
+    uint32_t seed = 41;
+    for (unsigned trial = 0; trial < 128; trial++) {
+        unsigned char map[32][32] = {0};
+        RNCovSet set = {0};
+        for (unsigned j = 0; j < RN_COV_RECTS; j++) {
+            unsigned a[4];
+            for (unsigned k = 0; k < 4; k++) { seed = seed * 1664525u + 1013904223u; a[k] = seed >> 27; }
+            RNCovRect r = {MIN(a[0],a[1]), MIN(a[2],a[3]), MAX(a[0],a[1])+1, MAX(a[2],a[3])+1};
+            assert(rn_cov_add(&set, r));
+            for (unsigned y = r.y; y < r.bottom; y++) for (unsigned x = r.x; x < r.right; x++) map[y][x] = 1;
+        }
+        unsigned n = 0;
+        for (unsigned y = 0; y < 32; y++) for (unsigned x = 0; x < 32; x++) n += map[y][x];
+        assert(rn_cov_area(&set) == n);
+    }
+    RNCovSet set = {0};
+    for (unsigned i = 0; i < RN_COV_RECTS; i++) assert(rn_cov_add(&set, (RNCovRect){i,0,i+1,1}));
+    assert(rn_cov_add(&set, (RNCovRect){0,0,1,1}) && !rn_cov_add(&set, (RNCovRect){22,0,23,1}));
+    RedNaviMTLCommandBuffer *cb = [[RedNaviMTLCommandBuffer alloc] initWithQueue:nil device:nil executionQueue:nil handlers:nil];
+    RedNaviMTLTexture *t = [RedNaviMTLTexture new];
+    t->w = t->h = 100;
+    RNRenderPass *p = [RNRenderPass new];
+    p->nt = 1; p->tex[0] = t; p->store[0] = YES;
+    [cb->records addObject:p];
+    RedNaviMTLRenderPipelineState *pipeline = [RedNaviMTLRenderPipelineState new];
+    rn_pass_retain(p, pipeline);
+    RNDraw *d = rn_pass_append_draw(p);
+    assert(d);
+    *d = (RNDraw){.pso=pipeline, .hasScissor=YES, .scissor={0,0,100,5}};
+    RNCovSample s;
+    const unsigned heights[] = {0,5,6,10,11,25,26,50,51,75,76,99,100};
+    const RNCovBucket expected[] = {RN_COV_EMPTY,RN_COV_5,RN_COV_10,RN_COV_10,RN_COV_25,RN_COV_25,
+        RN_COV_50,RN_COV_50,RN_COV_75,RN_COV_75,RN_COV_OVER75,RN_COV_OVER75,RN_COV_FULL};
+    for (unsigned i = 0; i < sizeof(heights)/sizeof(*heights); i++) {
+        d->scissor[3] = heights[i];
+        assert(rn_cov_measure(cb,t,&s) == expected[i] && s.bound == 100*heights[i]);
+    }
+    d->scissor[0] = d->scissor[1] = 95;
+    d->scissor[2] = d->scissor[3] = UINT32_MAX;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_5 && s.bound == 25);
+    d->scissor[1] = UINT32_MAX;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_EMPTY);
+    d->hasScissor = NO;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_FULL && s.flag[RN_COV_UNSCISSORED]);
+    p->areaW = 10;
+    RNRenderPass *q = [RNRenderPass new];
+    q->nt = 1; q->tex[0] = t; q->store[0] = q->clear[0] = YES; q->areaH = 10;
+    [cb->records addObject:q];
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_25 && s.bound == 1900 && s.flag[RN_COV_MULTI_PASS] && s.flag[RN_COV_PART_CLEAR]);
+    q->areaH = 0;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_FULL && s.flag[RN_COV_CLEAR]);
+    [cb->records removeLastObject];
+    p->dontCare[0] = YES;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.bound == 10000 && s.flag[RN_COV_DONT_CARE]);
+    p->dontCare[0] = NO;
+    [cb->records addObjectsFromArray:@[[RNBlit new], [RNDispatch new]]];
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_BLIT] && s.flag[RN_COV_COMPUTE]);
+    [cb->records removeLastObject]; [cb->records removeLastObject];
+    pipeline->n[1] = 1; pipeline->kind[1][0] = RN_VK_STORAGE_IMAGE;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_STORAGE]);
+    pipeline->n[1] = 0;
+    p->resolve[0] = t;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_RESOLVE]);
+    p->resolve[0] = nil;
+    RedNaviMTLTexture *view = [RedNaviMTLTexture new]; view->parent = t;
+    p->tex[0] = view;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_ALIAS]);
+    p->tex[0] = t;
+    d->nscissors = 2;
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_UNSUPPORTED]);
+    d->nscissors = 0;
+    RNCovTotals before = rn_cov_snapshot();
+    rn_diag_note_coverage(cb,t,YES);
+    for (unsigned i = 0; i < RN_COV_RECORDS; i++) [cb->records addObject:q];
+    assert(rn_cov_measure(cb,t,&s) == RN_COV_UNKNOWN && s.flag[RN_COV_LIMIT]);
+    rn_diag_note_coverage(cb,t,YES);
+    rn_diag_note_coverage(cb,t,NO);
+    RNCovTotals after = rn_cov_snapshot();
+    assert(after.total == before.total+3 && after.host == before.host+2 && after.hostPartial == before.hostPartial+1);
+    assert(after.hostBound == before.hostBound+11000 && after.hostPixels == before.hostPixels+20000);
+    assert(after.buckets[RN_COV_10] == before.buckets[RN_COV_10]+1 && after.buckets[RN_COV_UNKNOWN] == before.buckets[RN_COV_UNKNOWN]+2);
+    char line[1000], tiny[6];
+    memset(&after, 0xff, sizeof(after));
+    assert(rn_cov_format(&after,line,sizeof(line)) < sizeof(line)-1 && strstr(line,"limit=18446744073709551615"));
+    assert(rn_cov_format(&after,tiny,sizeof(tiny)) == sizeof(tiny)-1 && !tiny[sizeof(tiny)-1]);
+    puts("display-pipe coverage: PASS (union, bins, aliases, mixed writers, limits, host counters)");
+}
+
+// Handoff diagnostics (docs/architecture/iosurface-handoff.md, step 0): the counters name the caller and the first
+// reason, and none of them changes what a command buffer waits for.
+static void test_handoff_diagnostics(void) {
+    assert(rn_diag_classify("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+                            "_ZN12MetalContext5FlushEbjjb") == RN_DIAG_CALLER_COMPOSITE);
+    assert(rn_diag_classify("/System/Library/Frameworks/CoreDisplay.framework/Versions/A/CoreDisplay",
+                            "_ZN11CoreDisplay14DisplaySurface14AccessCompleteEv") == RN_DIAG_CALLER_ACCESS_COMPLETE);
+    assert(rn_diag_classify("/System/Library/Frameworks/CoreDisplay.framework/Versions/A/CoreDisplay",
+                            "_ZN11CoreDisplay11DisplayPipe18RunFullDisplayPipeE13UseCountProxyIPNS_14DisplaySurfaceEE") == RN_DIAG_CALLER_DISPLAY_PIPE);
+    assert(rn_diag_classify("/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+                            "_ZN2CA3OGL12MetalContext5flushEb") == RN_DIAG_CALLER_CA_FLUSH);
+    // The same method name in another image, another method of the right image, and nothing at all are "other".
+    assert(rn_diag_classify("/usr/lib/libfoo.dylib", "_ZN12MetalContext5FlushEbjjb") == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_classify("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+                            "_ZN12MetalContext9EndUpdateEbb") == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_classify("/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+                            "_ZN12MetalContext5FlushEbjjb") == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_classify(NULL, "x") == RN_DIAG_CALLER_OTHER && rn_diag_classify("SkyLight", NULL) == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_caller_for(NULL) == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_caller_for((void *)test_handoff_diagnostics) == RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_caller_for((void *)test_handoff_diagnostics) == RN_DIAG_CALLER_OTHER);       // from the cache
+    for (unsigned i = 0; i < 64; i++) assert(rn_diag_caller_for((void *)(uintptr_t)(0x1000 + i)) == RN_DIAG_CALLER_OTHER);
+
+    // The first reason a frame was refused, and the more specific one a reservation helper leaves.
+    assert(!rn_frame_resources(@[]) && rn_tls_deny_reason == RN_DENY_NO_RECORDS);
+    assert(!rn_frame_resources(@[[RNEventOp new]]) && rn_tls_deny_reason == RN_DENY_FOREIGN_EVENT);
+    RedNaviMTLTexture *client = [RedNaviMTLTexture new], *plain = [RedNaviMTLTexture new];
+    static uint8_t backing;
+    client->srcRaw = &backing;
+    RNRenderPass *overClient = [RNRenderPass new], *overPlain = [RNRenderPass new];
+    overClient->nt = overPlain->nt = 1;
+    overClient->tex[0] = client;
+    overPlain->tex[0] = plain;
+    overClient->store[0] = overPlain->store[0] = YES;
+    assert(!rn_frame_resources(@[overClient]) && rn_tls_deny_reason == RN_DENY_CLIENT_MEMORY_TEXTURE);
+    assert(rn_frame_resources(@[overPlain]) && rn_tls_deny_reason == RN_DENY_NONE);
+    // A hint left by a refusal does not leak into the next one.
+    assert(!rn_frame_resources(@[overClient]) && !rn_frame_resources(@[]) && rn_tls_deny_reason == RN_DENY_NO_RECORDS);
+
+    // rn_prepare_frame counts for the caller the command buffer carries.
+    RNDiagCaller *composite = rn_diag_caller(RN_DIAG_CALLER_COMPOSITE), *other = rn_diag_caller(RN_DIAG_CALLER_OTHER);
+    assert(rn_diag_caller(RN_DIAG_CALLERS + 7) == other);
+    const uint64_t deniedBefore = atomic_load(&composite->frameDenied[RN_DENY_CLIENT_MEMORY_TEXTURE]);
+    const uint64_t grantedBefore = atomic_load(&composite->frameGranted);
+    dispatch_queue_t worker = dispatch_queue_create("test.handoff-diag", DISPATCH_QUEUE_SERIAL);
+    RNHostCommand *denied = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    denied->diagCaller = RN_DIAG_CALLER_COMPOSITE;
+    [denied->records addObject:overClient];
+    assert(!rn_prepare_frame(denied));
+    RNHostCommand *granted = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    granted->diagCaller = RN_DIAG_CALLER_COMPOSITE;
+    [granted->records addObject:overPlain];
+    assert(rn_prepare_frame(granted));
+    assert(atomic_load(&composite->frameDenied[RN_DENY_CLIENT_MEMORY_TEXTURE]) == deniedBefore + 1);
+    assert(atomic_load(&composite->frameGranted) == grantedBefore + 1);
+
+    // commitAndWaitUntilSubmitted counts the call, the time and whether it waited for completion; it is called
+    // from this test, which is no known caller.
+    const uint64_t callsBefore = atomic_load(&other->calls), completionBefore = atomic_load(&other->completionWaits);
+    const uint64_t waitBefore = atomic_load(&other->waitNs);
+    RNHostCommand *command = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    command->finish = dispatch_semaphore_create(0);
+    [command commitAndWaitUntilSubmitted];
+    assert(command->diagCaller == RN_DIAG_CALLER_OTHER && command.status == MTLCommandBufferStatusScheduled);
+    assert(atomic_load(&other->calls) == callsBefore + 1 && atomic_load(&other->completionWaits) == completionBefore);
+    dispatch_semaphore_signal(command->finish);
+    [command waitUntilCompleted];
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @4, (id)kIOSurfaceHeight: @4,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(0x42475241)
+    });
+    assert(surf != NULL);
+    RedNaviMTLTexture *surfTex = [RedNaviMTLTexture new];
+    surfTex->surf = surf;
+    RNRenderPass *toSurface = [RNRenderPass new];
+    toSurface->nt = 1;
+    toSurface->tex[0] = surfTex;
+    toSurface->store[0] = YES;
+    RNHostCommand *handoff = [[RNHostCommand alloc] initWithQueue:nil device:nil executionQueue:worker handlers:worker];
+    handoff->allowFrame = YES;
+    [handoff->records addObject:toSurface];
+    handoff->finish = dispatch_semaphore_create(0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        dispatch_semaphore_signal(handoff->finish);
+    });
+    [handoff commitAndWaitUntilSubmitted];
+    assert(handoff.status == MTLCommandBufferStatusCompleted);
+    assert(atomic_load(&other->calls) == callsBefore + 2 && atomic_load(&other->completionWaits) == completionBefore + 1);
+    assert(atomic_load(&other->waitNs) - waitBefore >= 20 * NSEC_PER_MSEC);
+    assert(atomic_load(&other->maxWaitNs) >= 20 * NSEC_PER_MSEC);
+    CFRelease(surf);
+    surfTex->surf = NULL;
+    client->srcRaw = NULL;
+
+    // Wrappers of one surface: the second is made while the first is alive, the third after both are gone.
+    const uint32_t sid = 0x7fff0001u;
+    const uint64_t created = atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CREATED]);
+    const uint64_t sibling = atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_SIBLING]);
+    const uint64_t cached = atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CACHED]);
+    const uint64_t current = atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CURRENT]);
+    rn_diag_surface_wrapper(sid, 640, 480, NO, NO);
+    rn_diag_surface_wrapper(sid, 640, 480, YES, YES);
+    rn_diag_surface_wrapper_gone(sid);
+    rn_diag_surface_wrapper_gone(sid);
+    rn_diag_surface_wrapper_gone(sid);      // one too many must not go negative or throw
+    rn_diag_surface_wrapper(sid, 640, 480, YES, NO);
+    rn_diag_surface_wrapper_gone(sid);
+    assert(atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CREATED]) == created + 3);
+    assert(atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_SIBLING]) == sibling + 1);
+    assert(atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CACHED]) == cached + 2);
+    assert(atomic_load(&rn_diag_wrappers[0][RN_DIAG_WRAP_CURRENT]) == current + 1);
+    // A wrapper of the display's size goes to the other bucket.
+    const uint64_t displayCreated = atomic_load(&rn_diag_wrappers[1][RN_DIAG_WRAP_CREATED]);
+    const uint64_t dimsBefore = atomic_load(&g_scanoutDims);
+    atomic_store(&g_scanoutDims, ((uint64_t)1920 << 32) | 1080u);
+    rn_diag_surface_wrapper(sid, 1920, 1080, NO, NO);
+    rn_diag_surface_wrapper_gone(sid);
+    atomic_store(&g_scanoutDims, dimsBefore);
+    assert(atomic_load(&rn_diag_wrappers[1][RN_DIAG_WRAP_CREATED]) == displayCreated + 1);
+
+    // The report line names only what happened, ends inside its buffer, and a short buffer is not overrun.
+    RNDiagCaller *pipe = rn_diag_caller(RN_DIAG_CALLER_DISPLAY_PIPE);
+    rn_diag_add(&pipe->calls, 3);
+    rn_diag_add(&pipe->waitNs, 4500000);
+    rn_diag_add(&pipe->handoff[RN_HANDOFF_ALIASES_IMPORT], 2);
+    rn_diag_add(&pipe->handoff[RN_HANDOFF_TAKEN], 1);
+    rn_diag_add(&pipe->exports[RN_EXPORT_SEED_ONLY], 3);
+    char line[1000];
+    const size_t used = rn_diag_format_caller(RN_DIAG_CALLER_DISPLAY_PIPE, line, sizeof(line));
+    assert(used == strlen(line) && used < sizeof(line));
+    assert(strstr(line, "caller=display_pipe calls=3 wait_ms=4.5 ") && strstr(line, "handoff{taken=1,aliases_import=2}"));
+    assert(strstr(line, "exports{seed_only=3}") && !strstr(line, "denied{") && !strstr(line, "=0,") && !strstr(line, "=0}"));
+    char tiny[24];
+    memset(tiny, 0x7f, sizeof(tiny));
+    const size_t clipped = rn_diag_format_caller(RN_DIAG_CALLER_DISPLAY_PIPE, tiny, 16);
+    assert(clipped == 15 && strlen(tiny) == 15 && tiny[16] == 0x7f && !strncmp(tiny, line, 15));
+    assert(rn_diag_format_caller(RN_DIAG_CALLERS, line, sizeof(line)) == 0 && !line[0]);
+    assert(rn_diag_format_wrappers(line, sizeof(line)) == strlen(line) && strstr(line, "wrappers other{created=") && strstr(line, " display_size{created="));
+    // A caller that only had frames refused is reported; one with nothing counted is not.
+    assert(!rn_diag_caller_active(RN_DIAG_CALLER_CA_FLUSH) && !rn_diag_caller_active(RN_DIAG_CALLERS));
+    rn_diag_add(&rn_diag_caller(RN_DIAG_CALLER_CA_FLUSH)->frameDenied[RN_DENY_SURFACE_SYNC], 1);
+    assert(rn_diag_caller_active(RN_DIAG_CALLER_CA_FLUSH));
+    rn_diag_format_caller(RN_DIAG_CALLER_CA_FLUSH, line, sizeof(line));
+    assert(strstr(line, "caller=ca_flush calls=0 ") && strstr(line, " denied{surface_sync=1}"));
+    // The export of a leased surface to host memory is skipped only with the switch on, and only for the surface
+    // that holds a lease which skips the writeback.
+    RedNaviMTLTexture *leasedTex = [RedNaviMTLTexture new], *otherTex = [RedNaviMTLTexture new];
+    const RNScanoutCopy leases[2] = {{leasedTex, {.token = 1}, YES}, {otherTex, {.token = 2}, NO}};
+    assert(!rn_scanout_lease_skips_export(leases, 2, leasedTex, NO));
+    assert(rn_scanout_lease_skips_export(leases, 2, leasedTex, YES));
+    assert(!rn_scanout_lease_skips_export(leases, 2, otherTex, YES));          // a lease that keeps its writeback
+    assert(!rn_scanout_lease_skips_export(leases, 1, otherTex, YES));          // beyond the count
+    assert(!rn_scanout_lease_skips_export(leases, 0, leasedTex, YES));         // no lease taken yet
+    assert(!rn_scanout_lease_skips_export(leases, 2, [RedNaviMTLTexture new], YES));
+    // A block created before the leases are taken sees them through __block storage; a plain local is copied as it was.
+    {
+        __block struct { RNScanoutCopy copies[2]; } shared = {0};
+        __block unsigned sharedCount = 0;
+        struct { RNScanoutCopy copies[2]; } copied = {0};
+        unsigned copiedCount = 0;
+        BOOL (^seesShared)(void) = ^{ return rn_scanout_lease_skips_export(shared.copies, sharedCount, leasedTex, YES); };
+        BOOL (^seesCopied)(void) = ^{ return rn_scanout_lease_skips_export(copied.copies, copiedCount, leasedTex, YES); };
+        shared.copies[0] = copied.copies[0] = leases[0];
+        sharedCount = copiedCount = 1;
+        assert(seesShared() && !seesCopied());
+    }
+    // The switch follows the environment when it is set; without it the file decides, and no file means off.
+    {
+        const char *value = getenv("RN_MTL_SCANOUT_HANDOFF");
+        struct stat marker;
+        const BOOL expected = !rn_pipe_handoff_enabled() && (value && *value ? strcmp(value, "1") == 0 :
+            stat("/Users/Shared/rednavi-scanout-handoff", &marker) == 0);
+        assert(rn_scanout_handoff_enabled() == expected && rn_scanout_handoff_enabled() == expected);
+    }
+    // A deferred read keeps the original writer, even if the same slot is reused before retirement.
+    {
+        const uint64_t writes = atomic_load(&rn_diag_leased_writes), reads = atomic_load(&rn_diag_leased_host_reads);
+        const uint32_t sid = 0x7ffe0001u;
+        const unsigned pipe = RN_DIAG_CALLER_DISPLAY_PIPE, composite = RN_DIAG_CALLER_COMPOSITE;
+        rn_diag_leased_write(0, 0, 5, pipe, 11);
+        assert(!rn_diag_leased_host_read(0, 0, 5, composite, 11).serial);
+        rn_diag_leased_write(sid, 0, 5, pipe, 11);
+        assert(!rn_diag_leased_host_read(sid, 1, 5, composite, 11).serial);
+        assert(!rn_diag_leased_host_read(sid, 0, 4, composite, 11).serial);
+        assert(!rn_diag_leased_host_read(sid + 1, 0, 5, composite, 11).serial);
+        RNDiagRead hit = rn_diag_leased_host_read(sid, 0, 5, composite, 12);
+        assert(hit.serial && hit.writer == pipe && hit.reader == composite && hit.image == RN_IMAGE_DIFFERENT);
+        rn_diag_leased_write(sid, 1, 5, composite, 12);
+        RNDiagRead same = rn_diag_leased_host_read(sid, 1, 5, pipe, 12);
+        assert(same.serial != hit.serial && same.image == RN_IMAGE_SAME && same.plane == 1);
+        rn_diag_leased_write(sid, 0, 6, composite, 13);
+        assert(!rn_diag_leased_host_read(sid, 0, 5, composite, 11).serial);
+        for (uint32_t i = 0; i < 3 * RN_DIAG_LEASED_SLOTS; i++) rn_diag_leased_write(0x7ffd0000u + i, 0, i, pipe, 11);
+        assert(atomic_load(&rn_diag_leased_used) == RN_DIAG_LEASED_SLOTS);
+        assert(!rn_diag_leased_host_read(sid, 0, 6, pipe, 11).serial);
+        const uint32_t last = 3 * RN_DIAG_LEASED_SLOTS - 1;
+        RNDiagRead unknown = rn_diag_leased_host_read(0x7ffd0000u + last, 0, last, pipe, 0);
+        assert(unknown.serial && unknown.image == RN_IMAGE_UNKNOWN);
+        assert(atomic_load(&rn_diag_leased_writes) == writes + 3 + 3 * RN_DIAG_LEASED_SLOTS);
+        assert(atomic_load(&rn_diag_leased_host_reads) == reads + 3);
+        rn_diag_import_done(hit, RN_IMPORT_DMA);
+        rn_diag_import_done(same, RN_IMPORT_COMPARED);
+        rn_diag_import_done(unknown, RN_IMPORT_FAILED);
+        assert(rn_diag_event_count == 3 && rn_diag_results[RN_IMPORT_DMA] == 1);
+        assert(rn_diag_format_import(line, sizeof(line), rn_diag_events[0]) == strlen(line));
+        assert(strstr(line, "plane=0 writer=display_pipe reader=composite image=different fallback=0 result=dma"));
+        assert(rn_diag_format_import(line, 4, rn_diag_events[1]) == 3 && line[3] == 0);
+        rn_diag_report_imports(NO);
+        assert(!rn_diag_event_count);
+        for (unsigned i = 0; i <= RN_DIAG_IMPORT_EVENTS; i++) {
+            RNDiagRead r = rn_diag_leased_host_read(0x7ffd0000u + last, 0, last, pipe, 11);
+            rn_diag_import_done(r, RN_IMPORT_UNCONFIRMED);
+        }
+        assert(rn_diag_event_count == RN_DIAG_IMPORT_EVENTS && rn_diag_event_drops == 1);
+        assert(rn_diag_results[RN_IMPORT_UNCONFIRMED] == RN_DIAG_IMPORT_EVENTS + 1);
+        rn_diag_format_wrappers(line, sizeof(line));
+        assert(strstr(line, " leased{writes=") && strstr(line, ",host_reads=") && strstr(line, rn_scanout_handoff_enabled() ? ",skip_export=1}" : ",skip_export=0}"));
+    }
+    // Every reason has a name: a new one added without its string would print "(null)".
+    for (unsigned i = 0; i < RN_DENY_COUNT; i++) assert(rn_diag_deny_names[i] && rn_diag_deny_names[i][0]);
+    for (unsigned i = 0; i < RN_HANDOFF_COUNT; i++) assert(rn_diag_handoff_names[i] && rn_diag_handoff_names[i][0]);
+    for (unsigned i = 0; i < RN_EXPORT_COUNT; i++) assert(rn_diag_export_names[i] && rn_diag_export_names[i][0]);
+    // No report without the switch in a process the kernel gave no display role; with the role, every ten seconds.
+    BOOL echo = YES;
+    if (!getenv("RN_MTL_HANDOFF_DIAG")) assert(rn_diag_report_interval(&echo) == 0 && !echo);
+    if (!getenv("RN_MTL_HANDOFF_DIAG")) {
+        const unsigned capsBefore = atomic_load(&g_direct_scanout_caps);
+        atomic_store(&g_direct_scanout_caps, RN_CAP_DISPLAY_ROLE | RN_CAP_DISPLAY_ROLE_ENFORCED);
+        assert(rn_diag_report_interval(&echo) == 10 && !echo);
+        atomic_store(&g_direct_scanout_caps, capsBefore);
+    }
+    rn_diag_report(YES);
+    puts("Metal handoff diagnostics: callers, frame refusal reasons, wait accounting, wrappers and report lines: PASS");
+}
+
 static void test_reservation(void) {
     RNFrameResources *first = [RNFrameResources new];
     [first->reads addObject:@100];
@@ -931,7 +1275,7 @@ static void test_reservation(void) {
 }
 @end
 @implementation RNMockSurfaceTexture
-- (BOOL)syncFromSurface { imports++; return YES; }
+- (BOOL)syncFromSurfaceWithResult:(RNDiagImportResult *)result { imports++; return YES; }
 - (BOOL)syncFromBuffer { return !rejectBuffer; }
 - (BOOL)syncToSurface { exports++; return YES; }
 @end
@@ -1035,6 +1379,22 @@ static void test_surface_dma_fallback(void) {
     assert(!rn_fallback_dma_import(&dma));
     assert(!dma.count && !dma.entries && !dma.copies);
     assert(cpu->imports == 1 && gpu->imports == 0);
+
+    // Re-locking can see a different generation. A failed batch cannot credit a successful DMA either.
+    const uint32_t sid = IOSurfaceGetID(cpu->surf);
+    rn_diag_leased_write(sid, 0, 17, RN_DIAG_CALLER_ACCESS_COMPLETE, 7);
+    cpu->surfSeedValid = YES;
+    cpu->surfSeed = 18;
+    const uint64_t changed = rn_diag_results[RN_IMPORT_CHANGED_SEED], failed = rn_diag_results[RN_IMPORT_FAILED];
+    for (unsigned i = 0; i < 2; i++) {
+        RNDiagRead read = rn_diag_leased_host_read(sid, 0, 17, RN_DIAG_CALLER_COMPOSITE, 8);
+        assert(read.serial);
+        assert(rn_append_dma_import(&dma, 1, (RNDmaEntry){.texture = cpu, .seed = 17, .diagRead = read}, (rn_vk_host_copy){0}, 0));
+        assert(!IOSurfaceLock(cpu->surf, kIOSurfaceLockReadOnly, NULL));
+        if (!i) assert(rn_fallback_dma_import(&dma));
+        else assert(rn_finish_dma_import(&dma, NO));
+    }
+    assert(rn_diag_results[RN_IMPORT_CHANGED_SEED] == changed + 1 && rn_diag_results[RN_IMPORT_FAILED] == failed + 1);
 
     // Hardened v2 publish guards: concurrent CPU mutation advancing the seed
     // between GPU completion and RN_SHARED_SURF_PUBLISH must be rejected without
@@ -7487,6 +7847,24 @@ static void test_surface_full_replacement(RedNaviMTLTexture *t) {
     puts("IOSurface dense replacement: disjoint, overlapping and remapped input, partial last block and row padding: PASS");
 }
 
+static RedNaviMTLRenderPipelineState *test_color_pipeline(id<MTLDevice> device) {
+    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
+    pso->dev = device;
+    pso->spv[0] = [NSData dataWithBytes:draw_vert_spv length:sizeof(draw_vert_spv)];
+    pso->spv[1] = [NSData dataWithBytes:rn_mtl_color_frag_spv length:sizeof(rn_mtl_color_frag_spv)];
+    pso->nt = pso->samples = 1;
+    pso->tfmt[0] = RN_VK_BGRA8;
+    pso->blend[0].write_mask = 15;
+    pso->n[1] = 3;
+    for (unsigned i = 0; i < 3; i++) {
+        pso->kind[1][i] = i == 2 ? RN_VK_BUFFER : RN_VK_SAMPLED_IMAGE;
+        pso->mi[1][i] = i;
+        pso->count[1][i] = 1;
+        pso->binds[1][i] = (rn_vk_binding){.binding = i, .metal_index = i, .kind = pso->kind[1][i], .count = 1};
+    }
+    return pso;
+}
+
 // Feed the same overlapping-read shader as --caret-damage through the Metal
 // encoder, including its indexed draw, pass splitting and IOSurface handoff.
 // Seed the PSO with fixture SPIR-V so this test needs no AIR translator.
@@ -7509,20 +7887,7 @@ static void test_caret_surface(id<MTLDevice> device) {
     const uint16_t indices[] = {0, 1, 2};
     id<MTLBuffer> ib = [device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
     assert(tex && reader && tex != reader && ib && queue);
-    RedNaviMTLRenderPipelineState *pso = [RedNaviMTLRenderPipelineState new];
-    pso->dev = device;
-    pso->spv[0] = [NSData dataWithBytes:draw_vert_spv length:sizeof(draw_vert_spv)];
-    pso->spv[1] = [NSData dataWithBytes:rn_mtl_color_frag_spv length:sizeof(rn_mtl_color_frag_spv)];
-    pso->nt = pso->samples = 1;
-    pso->tfmt[0] = RN_VK_BGRA8;
-    pso->blend[0].write_mask = 15;
-    pso->n[1] = 3;
-    for (unsigned i = 0; i < 3; i++) {
-        pso->kind[1][i] = i == 2 ? RN_VK_BUFFER : RN_VK_SAMPLED_IMAGE;
-        pso->mi[1][i] = i;
-        pso->count[1][i] = 1;
-        pso->binds[1][i] = (rn_vk_binding){.binding = i, .metal_index = i, .kind = pso->kind[1][i], .count = 1};
-    }
+    RedNaviMTLRenderPipelineState *pso = test_color_pipeline(device);
     const float params[12] = {0, edge, 0, 1.f / 255.f, 1, 1, 0, 1};
     for (int mode = 0; mode < 3; mode++) @autoreleasepool {
         const int count = mode ? 3 : 1, background = 179;
@@ -7868,6 +8233,342 @@ static int video_plane_import_main(const char *dir, BOOL hardware) {
     return 0;
 }
 
+// Real GPU image, offscreen slot and host export. Only the caller identity and
+// DCN lease transport are simulated; no IOConnect call is made on a live slot.
+enum { pipeWidth = 1920, pipeHeight = 1080, pipeRow = pipeWidth * 4, pipePitch = pipeRow + 64 };
+static rn_vk_buffer *pipeSlot;
+static uint32_t pipeID, pipeSeed;
+static unsigned pipeAcquires, pipeFinishes, pipeRecycles;
+static BOOL pipeReject, pipeAbort;
+static dispatch_semaphore_t atFinish, allowFinish, atRecycle, allowRecycle;
+static void pipe_wait(dispatch_semaphore_t sem) {
+    assert(!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+}
+static kern_return_t pipe_test_io(io_connect_t port, uint32_t selector, const void *in, size_t size,
+                                  void *out, size_t *outSize) {
+    if (!pipeSlot) return IOConnectCallStructMethod(port, selector, in, size, out, outSize);
+    assert(port == MACH_PORT_DEAD);
+    if (selector == RN_UC_DCN_ACQUIRE) {
+        const struct rn_uc_dcn_acquire *req = in;
+        assert(size == sizeof(*req) && req->iosurface_id == pipeID && *outSize == sizeof(struct rn_uc_dcn_lease));
+        *(struct rn_uc_dcn_lease *)out = (struct rn_uc_dcn_lease){.token = ++pipeAcquires, .surface = 1};
+        return KERN_SUCCESS;
+    }
+    const struct rn_uc_dcn_finish *f = in;
+    assert(selector == RN_UC_DCN_FINISH && size == sizeof(*f) && f->surface == 1);
+    assert(f->token == pipeAcquires && ++pipeFinishes == pipeAcquires);
+    assert(f->ready == (pipeAbort ? RN_DCN_FINISH_ABORT : RN_DCN_FINISH_READY));
+    pipeSeed = f->seed;
+    if (atFinish) {
+        dispatch_semaphore_signal(atFinish);
+        pipe_wait(allowFinish);
+    }
+    return pipeReject ? kIOReturnNotReady : KERN_SUCCESS;
+}
+static void pipe_restore(void *ctx) { (void)ctx; assert(0 && "unexpected abort"); }
+static void pipe_recycle(void *ctx) {
+    assert(ctx == pipeSlot);
+    pipeRecycles++;
+    dispatch_semaphore_signal(atRecycle);
+    pipe_wait(allowRecycle);
+}
+static int pipe_test_copy(rn_vk_render_batch *batch, rn_vk_image *image, uint32_t slot, int tenBit) {
+    if (!pipeSlot) return rn_vk_render_batch_scanout_ex(batch, image, slot, tenBit);
+    assert(slot == 1);
+    if (atRecycle) assert(rn_vk_render_batch_track_managed(batch, pipeSlot, pipe_restore, pipe_recycle));
+    return rn_vk_render_batch_copy_image_to_buffer(batch, image, 0, 0, 0, 0, 0, pipeWidth, pipeHeight, 1,
+                                                  pipeSlot, 0, pipeRow, pipeRow * pipeHeight) == 1;
+}
+
+static void pipe_pixels(IOSurfaceRef io, uint32_t pixel, uint32_t prior) {
+    assert(pipeSeed != prior && IOSurfaceGetSeed(io) == pipeSeed);
+    assert(!IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL));
+    const uint8_t *host = IOSurfaceGetBaseAddress(io);
+    const uint32_t *slot = rn_vk_buffer_contents(pipeSlot);
+    assert(host && slot);
+    for (unsigned y = 0; y < pipeHeight; y++) {
+        const uint32_t *line = (const uint32_t *)(host + y * pipePitch);
+        for (unsigned x = 0; x < pipeWidth; x++) {
+            assert(line[x] == pixel && slot[y * pipeWidth + x] == pixel);
+        }
+        for (unsigned x = pipeRow; x < pipePitch; x++) assert(host[y * pipePitch + x] == 0xa5);
+    }
+    assert(!IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL));
+}
+
+static id<MTLDevice> rn_test_metal3_device(void);
+static int pipe_handoff_main(const char *dir, BOOL hardware, BOOL timing) {
+    @autoreleasepool {
+        alarm(60);
+        setenv("RN_METAL_COMPUTE", "1", 1);
+        setenv("RN_MTL_DCN_DIRECT", "0", 1);
+        setenv("RN_MTL_GPU_SURFACE_SHARE", "0", 1);
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
+        id<MTLDevice> device = rn_test_metal3_device();
+        rn_vk *vk = rn_vk_shared();
+        assert(device && vk && rn_async_frames_enabled() && !rn_scanout_handoff_enabled());
+        const BOOL enabled = rn_pipe_handoff_enabled();
+        assert(hardware || enabled);
+        const BOOL gpuExport = hardware && rn_env_flags()->gpuWriteback;
+        IOSurfaceRef io = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth: @(pipeWidth), (id)kIOSurfaceHeight: @(pipeHeight),
+            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(pipePitch),
+            (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+        assert(io && IOSurfaceGetBytesPerRow(io) == pipePitch && !IOSurfaceLock(io, 0, NULL));
+        memset(IOSurfaceGetBaseAddress(io), 0xa5, pipePitch * pipeHeight);
+        assert(!IOSurfaceUnlock(io, 0, NULL));
+        pipeID = IOSurfaceGetID(io);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:pipeWidth height:pipeHeight mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> writer = [device newTextureWithDescriptor:desc iosurface:io plane:0];
+        id<MTLTexture> reader = [device newTextureWithDescriptor:desc iosurface:io plane:0];
+        assert(writer && reader && writer != reader);
+        RedNaviMTLTexture *t = (RedNaviMTLTexture *)writer;
+        const uint32_t caps = RN_CAP_DISPLAY_ROLE_ENFORCED | RN_CAP_DISPLAY_ROLE | RN_CAP_DCN_ASYNC_FENCE;
+        RNScanoutCopy lease = {t, {.token = 1, .surface = 1}, NO};
+        NSOrderedSet *writes = [NSOrderedSet orderedSetWithObject:t];
+        assert(rn_pipe_lease_covered(caps, &lease, 1, writes, @[writer], NULL));
+        assert(!rn_pipe_lease_covered(caps, &lease, 2, writes, @[writer], NULL));
+        assert(!rn_pipe_lease_covered(caps, &lease, 1, writes, @[reader], NULL));
+        assert(!rn_pipe_lease_covered(caps, &lease, 1, writes, @[], NULL));
+        assert(!rn_pipe_lease_covered(caps, &lease, 1, [NSOrderedSet orderedSetWithArray:@[writer, reader]], @[writer], NULL));
+        RNDmaEntry alias = {.texture = (RedNaviMTLTexture *)reader};
+        RNDmaImport imports = {.entries = &alias, .count = 1};
+        assert(!rn_pipe_lease_covered(caps, &lease, 1, writes, @[writer], &imports));
+        pipeSlot = rn_vk_buffer_create(vk, pipeRow * pipeHeight);
+        assert(pipeSlot);
+        atomic_store(&rn_test_scanout_backoff, 1);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        // No forced stalls, handlers or managed-upload hook in timing mode.
+        // Report SPI and completion separately; this is not a desktop FPS test.
+        if (timing) {
+            assert(gpuExport);
+            atomic_store(&g_direct_scanout_caps, caps);
+            pipeTestSite = "RunFullDisplayPipe";
+            const uint64_t serial = rn_vk_submitted_serial(vk);
+            for (unsigned i = 0; i < 220; i++) @autoreleasepool {
+                RedNaviMTLCommandBuffer *cb = (id)clearFrame(queue, writer, MTLClearColorMake(!(i % 2), i % 2, 0, 1));
+                const uint32_t prior = IOSurfaceGetSeed(io);
+                const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                [cb commitAndWaitUntilSubmitted];
+                const uint64_t visible = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                [cb waitUntilCompleted];
+                const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                assert(atomic_load(&cb->pipeVisible) == enabled && cb.status == MTLCommandBufferStatusCompleted);
+                assert(pipeFinishes == i + 1 && pipeSeed != prior && IOSurfaceGetSeed(io) == pipeSeed);
+                if (i == 0 || i == 219) pipe_pixels(io, i % 2 ? 0xff00ff00u : 0xffff0000u, prior);
+                if (i >= 20) printf("pipe_ns %llu %llu\n", (unsigned long long)(visible - start), (unsigned long long)(end - start));
+            }
+            assert(rn_vk_submitted_serial(vk) == serial + 220);
+            pipeTestSite = NULL;
+        }
+        const unsigned rounds = timing ? 0 : enabled && gpuExport ? 8 : 2;
+        for (unsigned i = 0; i < rounds; i++) @autoreleasepool {
+            const BOOL early = enabled && gpuExport && (i < 2 || i == 7);
+            pipeReject = i == 5;
+            pipeAbort = i == 6;
+            pipeFailWriteUnlock = pipeAbort ? io : NULL;
+            atomic_store(&g_direct_scanout_caps, i == 4 ? caps & ~RN_CAP_DISPLAY_ROLE : caps);
+            atFinish = dispatch_semaphore_create(0); allowFinish = dispatch_semaphore_create(0);
+            atRecycle = dispatch_semaphore_create(0); allowRecycle = dispatch_semaphore_create(0);
+            dispatch_semaphore_t returned = dispatch_semaphore_create(0), callback = dispatch_semaphore_create(0);
+            dispatch_semaphore_t releaseHandler = dispatch_semaphore_create(0);
+            const uint32_t prior = IOSurfaceGetSeed(io);
+            const uint32_t pixel = i % 2 ? 0xff00ff00u : 0xffff0000u;
+            RedNaviMTLCommandBuffer *cb = (id)clearFrame(queue, writer, MTLClearColorMake(!(i % 2), i % 2, 0, 1));
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                assert(done == (id)cb);
+                dispatch_semaphore_signal(callback);
+                pipe_wait(releaseHandler);
+            }];
+            const uint64_t before = rn_vk_submitted_serial(vk);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                pipeTestSite = i == 2 ? "AccessComplete" : i == 3 ? "unrecognized" : "RunFullDisplayPipe";
+                [cb commitAndWaitUntilSubmitted];
+                pipeTestSite = NULL;
+                dispatch_semaphore_signal(returned);
+            });
+            if (early || pipeReject || pipeAbort) {
+                pipe_wait(atFinish);
+                assert(dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) != 0);
+                dispatch_semaphore_signal(allowFinish);
+                pipe_wait(atRecycle);
+                if (early) {
+                    pipe_wait(returned);
+                    assert(atomic_load(&cb->pipeVisible) && cb.status == MTLCommandBufferStatusScheduled);
+                    pipe_pixels(io, pixel, prior);
+                }
+                dispatch_semaphore_signal(allowRecycle);
+            } else {
+                pipe_wait(atRecycle);
+                assert(!cb->pipeVisibility);
+                dispatch_semaphore_signal(allowRecycle);
+                pipe_wait(atFinish);
+                dispatch_semaphore_signal(allowFinish);
+            }
+            pipe_wait(callback);
+            if (!early) assert(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) != 0);
+            dispatch_semaphore_signal(releaseHandler);
+            if (!early) pipe_wait(returned);
+            [cb waitUntilCompleted];
+            assert(atomic_load(&cb->pipeVisible) == early && !atomic_load(&cb->asyncScanoutHandedOff));
+            assert(cb.status == (pipeReject || pipeAbort ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted));
+            assert(pipeFinishes == i + 1 && pipeAcquires == i + 1 && pipeRecycles == i + 1);
+            assert(rn_vk_submitted_serial(vk) == before + 1);
+            if (!pipeReject && !pipeAbort) {
+                pipe_pixels(io, pixel, prior);
+                uint32_t seen = 0;
+                [reader getBytes:&seen bytesPerRow:4 fromRegion:MTLRegionMake2D(11, 13, 1, 1) mipmapLevel:0];
+                assert(seen == pixel);
+            }
+        }
+        dispatch_sync(frameRetirement, ^{});
+        if (!timing) {
+            // The final successful frame is green. Clear exactly 10% to red,
+            // with the same real full export and simulated display as above.
+            atFinish = atRecycle = nil;
+            atomic_store(&g_direct_scanout_caps, caps);
+            BOOL explicitReport = NO;
+            const BOOL reporting = rn_diag_report_interval(&explicitReport) != 0;
+            const RNCovTotals initial = rn_cov_snapshot();
+            // Explicit logging includes the role-less frame. Automatic role
+            // logging excludes it. Rejected finish and failed unlock never count.
+            const unsigned full = !reporting ? 0 : rounds == 2 ? 2 : (explicitReport ? 4 : 3);
+            assert(initial.total == full && initial.buckets[RN_COV_FULL] == full && initial.flags[RN_COV_CLEAR] == full);
+            const uint32_t prior = IOSurfaceGetSeed(io);
+            const uint64_t serial = rn_vk_submitted_serial(vk);
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.renderTargetWidth = 576; pass.renderTargetHeight = 360;
+            pass.colorAttachments[0].texture = writer;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(1,0,0,1);
+            RedNaviMTLCommandBuffer *cb = (id)[queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+            assert(enc); [enc endEncoding];
+            pipeTestSite = "RunFullDisplayPipe";
+            [cb commitAndWaitUntilSubmitted];
+            pipeTestSite = NULL;
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && pipeFinishes == rounds+1);
+            assert(pipeSeed != prior && pipeSeed == IOSurfaceGetSeed(io));
+            // A partial clear loads old pixels. With GPU export disabled, RADV
+            // can import them by DMA and submit a separate host_sync readback.
+            const uint64_t submits = rn_vk_submitted_serial(vk) - serial;
+            assert(submits == 1 || (hardware && !gpuExport && submits == 2));
+            const RNCovTotals done = rn_cov_snapshot();
+            assert(done.total == full+reporting && done.buckets[RN_COV_10] == reporting && done.flags[RN_COV_PART_CLEAR] == reporting);
+            assert(done.host == (gpuExport ? done.total : 0) && done.hostPartial == (gpuExport && reporting));
+            assert(done.hostPixels == done.host*pipeWidth*pipeHeight && done.hostBound == done.hostPixels - done.hostPartial*1866240);
+            assert(!IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL));
+            const uint8_t *base = IOSurfaceGetBaseAddress(io);
+            const uint32_t *slot = rn_vk_buffer_contents(pipeSlot);
+            for (unsigned y = 0; y < pipeHeight; y++) {
+                const uint32_t *line = (const uint32_t *)(base + y*pipePitch);
+                for (unsigned x = 0; x < pipeWidth; x++) {
+                    uint32_t expected = x < 576 && y < 360 ? 0xffff0000u : 0xff00ff00u;
+                    assert(line[x] == expected && slot[y*pipeWidth+x] == expected);
+                }
+                for (unsigned x = pipeRow; x < pipePitch; x++) assert(base[y*pipePitch+x] == 0xa5);
+            }
+            assert(!IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL));
+            rn_diag_report(YES);
+        }
+        atomic_store(&rn_test_scanout_backoff, 0);
+        rn_vk_buffer_destroy(vk, pipeSlot);
+        pipeSlot = NULL;
+        CFRelease(io);
+        if (timing) { puts("display-pipe timing: PASS (220 frames, simulated DCN)"); return 0; }
+        printf("display-pipe: PASS (%s, enabled=%d GPU export=%d, %u frames, simulated DCN, host+slot pixels, seed, padding, reader, completion order)\n",
+               rn_vk_device_name(vk), enabled, gpuExport, rounds + 1);
+        return 0;
+    }
+}
+
+// Inject only the diagnostic writer record. The two wrappers, import, transfer and pixel check are real.
+// This test never acquires a display lease or changes scanout configuration.
+static int lease_import_main(const char *dir, BOOL hardware) {
+    @autoreleasepool {
+        if (!(hardware ? offscreen_test_radv_dir(dir) : rn_test_swiftshader_dir(dir))) return 2;
+        const BOOL dma = getenv("RN_MTL_IOSURFACE_HOST_IMPORT") && !strcmp(getenv("RN_MTL_IOSURFACE_HOST_IMPORT"), "1");
+        enum { width = 160, height = 64, row = width * 4, pitch = 704, bytes = row * height };
+        NSDictionary *props = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(pitch)
+        };
+        IOSurfaceRef io = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(io && IOSurfaceGetBytesPerRow(io) == pitch);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        RedNaviMTLTexture *writer = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:io plane:0];
+        RedNaviMTLTexture *reader = [[RedNaviMTLTexture alloc] initWithDevice:nil descriptor:desc iosurface:io plane:0];
+        CFRelease(io);
+        assert(writer && reader && writer->surfId == reader->surfId);
+        const uint64_t w = rn_vk_surface_image_id(writer->img), r = rn_vk_surface_image_id(reader->img);
+        assert(w && r && w != r);
+        RNRenderPass *pass = [RNRenderPass new];
+        pass->nt = 1;
+        pass->tex[0] = reader;
+        rn_vk *vk = rn_vk_shared();
+        for (unsigned round = 0; round < 3; round++) {
+            assert(!IOSurfaceLock(writer->surf, 0, NULL));
+            uint8_t *src = IOSurfaceGetBaseAddress(writer->surf);
+            assert(src);
+            for (unsigned y = 0; y < height; y++)
+                for (unsigned x = 0; x < pitch; x++) src[y * pitch + x] = (uint8_t)(x + 7 * y + 31 * round);
+            assert(!IOSurfaceUnlock(writer->surf, 0, NULL));
+            const uint32_t seed = IOSurfaceGetSeed(writer->surf);
+            rn_diag_leased_write(writer->surfId, 0, seed, RN_DIAG_CALLER_DISPLAY_PIPE, w);
+            RNDmaImport pending = {0};
+            RNCompositeFlow flow = {0};
+            assert(rn_import_segment_dma_frame(@[pass], 0, nil, round ? &pending : NULL, nil, nil, nil, nil,
+                                               RN_DIAG_CALLER_COMPOSITE, &flow));
+            // With no pending list the import cannot defer, even without a write target.
+            const unsigned immediate = dma && !round;
+            assert(flow.immediate == immediate && flow.noDefer == immediate && !flow.blockedRW && !flow.vram);
+            assert(flow.immediateCopies == immediate && flow.immediateBytes == immediate * bytes);
+            assert(flow.dma.waits == immediate && !flow.immediateFallback && !flow.deferred);
+            assert(flow.scan && flow.lock && (dma ? !flow.lockedCopy : flow.lockedCopy > 0));
+            if (dma && round) {
+                assert(pending.count == 1 && rn_diag_event_count == round);
+                RNDmaImport *moved = rn_move_dma_import(&pending);
+                assert(moved && !pending.count && moved->entries[0].diagRead.serial);
+                if (round == 1) {
+                    rn_vk_render_batch *upload = rn_vk_render_batch_begin_async(vk);
+                    assert(upload && rn_vk_render_batch_import_host(upload, moved->copies, moved->count) == 1);
+                    assert(!rn_vk_render_batch_submit(upload));
+                    assert(rn_diag_event_count == round);
+                    assert(!rn_vk_render_batch_retire(upload));
+                    assert(rn_finish_dma_import(moved, YES));
+                } else assert(rn_fallback_dma_import(moved));
+                free(moved);
+            } else assert(!pending.count);
+            assert(rn_diag_event_count == round + 1);
+            RNDiagImportEvent event = rn_diag_events[round];
+            assert(event.read.writer == RN_DIAG_CALLER_DISPLAY_PIPE && event.read.reader == RN_DIAG_CALLER_COMPOSITE);
+            assert(event.read.image == RN_IMAGE_DIFFERENT && event.read.fallback == (dma && round == 2));
+            assert(event.result == (dma && round != 2 ? RN_IMPORT_DMA : RN_IMPORT_STAGING));
+            rn_vk_buffer *out = rn_vk_buffer_create(vk, bytes);
+            rn_vk_render_batch *batch = rn_vk_render_batch_begin(vk);
+            assert(out && batch && rn_vk_render_batch_copy_image_to_buffer(batch, reader->img, 0, 0, 0, 0, 0,
+                width, height, 1, out, 0, row, bytes) == 1);
+            assert(!rn_vk_render_batch_finish(batch));
+            const uint8_t *seen = rn_vk_buffer_contents(out);
+            assert(seen);
+            for (unsigned y = 0; y < height; y++)
+                for (unsigned x = 0; x < row; x++) assert(seen[y * row + x] == (uint8_t)(x + 7 * y + 31 * round));
+            rn_vk_buffer_destroy(vk, out);
+            assert(rn_import_segment(@[pass], 0, nil));
+            assert(atomic_load(&rn_diag_leased_host_reads) == round + 1 && rn_diag_event_count == round + 1);
+        }
+        rn_diag_report(YES);
+        printf("lease-import: PASS (%s, 3 generations, distinct images, unchanged-seed rereads, pixel comparison)\n",
+               dma ? "immediate DMA, moved DMA, forced fallback" : "staging");
+        return 0;
+    }
+}
+
 static int surface_dma_seed_main(const char *dir) {
     @autoreleasepool {
         if (!offscreen_test_radv_dir(dir)) return 2;
@@ -7952,7 +8653,8 @@ static int shared_publish_failure_main(const char *dir, BOOL hardware) {
         // Simulate a completed shared export whose connection disappears
         // before publication. The previous generation must lose authority.
         rn_vk_image_set_shared_vram_gen(texture->img, 41);
-        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], 0)) {
+        RNCompositeSample sample = {0};
+        if (!rn_writeback_surfaces([NSOrderedSet orderedSetWithObject:texture], [NSSet setWithObject:texture], 0, &sample)) {
             fprintf(stderr, "shared-publish-failure: no CPU fallback\n");
             return 1;
         }
@@ -8049,6 +8751,8 @@ static id<MTLDevice> rn_test_metal3_device(void) {
     });
     return [[deviceClass alloc] init];
 }
+
+#include "metal_composite.inc"
 
 static int metal_native_dynamic_main(const char *kernelPath, const char *clientPath, const char *firstPath, const char *secondPath, const char *dir) {
     if (!rn_test_swiftshader_dir(dir)) return 2;
@@ -9682,6 +10386,94 @@ static void test_audit_metal_regressions(void) {
     }
 }
 
+static void test_unaligned_compute_bounce_helpers(void) {
+    assert(rn_offset_aligned(0, 4) && rn_offset_aligned(1184, 4));
+    assert(!rn_offset_aligned(1182, 4) && !rn_offset_aligned(1182, 16));
+    assert(rn_offset_aligned(1182, 2) && rn_offset_aligned(1182, 0));
+    assert(rn_lcm_align(4, 16) == 16 && rn_lcm_align(4, 6) == 12 && rn_lcm_align(16, 16) == 16);
+}
+
+static int unaligned_compute_bounce_main(const char *dir) {
+    if (!rn_test_swiftshader_dir(dir)) return 2;
+    setenv("RN_METAL_COMPUTE", "1", 1);
+    rn_vk *vk = rn_vk_shared();
+    assert(vk);
+    const uint64_t al = rn_vk_storage_offset_alignment(vk);
+    assert(al >= 4);
+
+    const size_t total = 2048;
+    const uint64_t unalignedOff = 1182;
+    assert(!rn_offset_aligned(unalignedOff, al));
+    rn_vk_buffer *raw = rn_vk_buffer_create(vk, total);
+    assert(raw);
+    uint8_t *host = rn_vk_buffer_contents(raw);
+    assert(host);
+    for (size_t i = 0; i < total; i++) host[i] = (uint8_t)(i * 3 + 7);
+
+    RedNaviMTLBuffer *mtlBuf = [RedNaviMTLBuffer new];
+    mtlBuf->b = raw;
+    mtlBuf->len = total;
+
+    // 1. Default strict bind rejects unaligned offset (graphics contract stays strict).
+    unsigned kind[2] = {RN_VK_BUFFER, RN_VK_BUFFER};
+    unsigned mi[2] = {0, 1};
+    unsigned cnt[2] = {1, 1};
+    RNDispatch *d = [RNDispatch new];
+    d->bufs[0] = mtlBuf;
+    d->offs[0] = unalignedOff;
+    d->bufMask = 1u;
+    d->hasMasks = YES;
+    rn_vk_arg av[RN_VK_MAX_BINDINGS];
+    NSMutableArray<NSValue *> *temps = [NSMutableArray new];
+    assert(rn_bind_dispatch_args(vk, NULL, d, NULL, 1, kind, mi, cnt, av, temps, NULL) != nil);
+
+    // 2. Writable unaligned storage buffer bounces to offset 0 and copies back.
+    RNComputeBounce bounces[RN_VK_MAX_BINDINGS];
+    unsigned bounceCount = 0;
+    assert(rn_bind_dispatch_args_ex(vk, NULL, d, NULL, 1, kind, mi, cnt, av, temps, NULL, bounces, &bounceCount) == nil);
+    assert(bounceCount == 1 && bounces[0].writable && bounces[0].off == unalignedOff && bounces[0].size == total - unalignedOff);
+    assert(av[0].buffer == bounces[0].tmp && av[0].offset == 0);
+    uint8_t *tmpPtr = rn_vk_buffer_contents(bounces[0].tmp);
+    assert(tmpPtr);
+    for (size_t i = 0; i < bounces[0].size; i++) assert(tmpPtr[i] == (uint8_t)((unalignedOff + i) * 3 + 7));
+    tmpPtr[0] = 0xAA; tmpPtr[1] = 0x55; tmpPtr[bounces[0].size - 1] = 0xEE;
+    assert(rn_copy_back_compute_bounces(vk, NULL, bounces, bounceCount) == nil);
+    rn_finish_uploads(vk, temps, YES);
+    [temps removeAllObjects];
+    assert(host[unalignedOff - 1] == (uint8_t)((unalignedOff - 1) * 3 + 7));
+    assert(host[unalignedOff] == 0xAA && host[unalignedOff + 1] == 0x55 && host[total - 1] == 0xEE);
+
+    // 3. Read-only unaligned uniform buffer bounces to offset 0 with writable == NO and does not copy back.
+    unsigned ukind[1] = {RN_VK_UNIFORM_BUFFER};
+    host[unalignedOff] = 0x11;
+    assert(rn_bind_dispatch_args_ex(vk, NULL, d, NULL, 1, ukind, mi, cnt, av, temps, NULL, bounces, &bounceCount) == nil);
+    assert(bounceCount == 1 && !bounces[0].writable && av[0].offset == 0);
+    ((uint8_t *)rn_vk_buffer_contents(bounces[0].tmp))[0] = 0x99;
+    assert(rn_copy_back_compute_bounces(vk, NULL, bounces, bounceCount) == nil);
+    rn_finish_uploads(vk, temps, YES);
+    [temps removeAllObjects];
+    assert(host[unalignedOff] == 0x11);
+
+    // 4. Compatible same-buffer alias (1182 and 1182 + al) shares a single bounce buffer.
+    d->bufs[1] = mtlBuf;
+    d->offs[1] = unalignedOff + al;
+    d->bufMask = 3u;
+    assert(rn_bind_dispatch_args_ex(vk, NULL, d, NULL, 2, kind, mi, cnt, av, temps, NULL, bounces, &bounceCount) == nil);
+    assert(bounceCount == 1 && av[0].buffer == av[1].buffer && av[0].offset == 0 && av[1].offset == al);
+    rn_finish_uploads(vk, temps, YES);
+    [temps removeAllObjects];
+
+    // 5. Incompatible writable same-buffer alias (1182 vs 1200) is refused explicitly.
+    d->offs[1] = 1200;
+    NSString *aliasErr = rn_bind_dispatch_args_ex(vk, NULL, d, NULL, 2, kind, mi, cnt, av, temps, NULL, bounces, &bounceCount);
+    assert(aliasErr && [aliasErr containsString:@"incompatible offset alignment"]);
+    rn_finish_uploads(vk, temps, YES);
+    rn_vk_buffer_destroy(vk, raw);
+    mtlBuf->b = NULL;
+    puts("unaligned-compute-bounce: PASS");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc == 3 && (!strcmp(argv[1], "--atlas-updates") || !strcmp(argv[1], "--capture-pressure") ||
                       !strcmp(argv[1], "--surface-writeback") || !strcmp(argv[1], "--probe-switches") ||
@@ -9832,7 +10624,20 @@ int main(int argc, char **argv, char **envp) {
         fprintf(stderr, "usage: %s %s DIR\n", argv[0], argv[1]);
         return 2;
     }
+    if (argc == 3 && (!strcmp(argv[1], "--composite") || !strcmp(argv[1], "--composite-radv") ||
+                      !strcmp(argv[1], "--composite-timing-radv") || !strcmp(argv[1], "--composite-stages-radv") ||
+                      !strcmp(argv[1], "--composite-split-radv"))) {
+        const BOOL stages = !strcmp(argv[1], "--composite-stages-radv");
+        return composite_main(argv[2], strcmp(argv[1], "--composite") != 0,
+                              stages || !strcmp(argv[1], "--composite-timing-radv"), stages,
+                              !strcmp(argv[1], "--composite-split-radv"));
+    }
     if (argc == 3 && !strcmp(argv[1], "--video-device-radv")) return video_device_main(argv[2]);
+    if (argc == 3 && (!strcmp(argv[1], "--display-pipe") || !strcmp(argv[1], "--display-pipe-radv")))
+        return pipe_handoff_main(argv[2], !strcmp(argv[1], "--display-pipe-radv"), NO);
+    if (argc == 3 && !strcmp(argv[1], "--display-pipe-timing-radv")) return pipe_handoff_main(argv[2], YES, YES);
+    if (argc == 3 && (!strcmp(argv[1], "--lease-import") || !strcmp(argv[1], "--lease-import-radv")))
+        return lease_import_main(argv[2], !strcmp(argv[1], "--lease-import-radv"));
     if (argc == 3 && !strcmp(argv[1], "--surface-dma-seed-radv")) return surface_dma_seed_main(argv[2]);
     if (argc >= 2 && (!strcmp(argv[1], "--shared-publish-failure") || !strcmp(argv[1], "--shared-publish-failure-radv"))) {
         if (argc == 3) return shared_publish_failure_main(argv[2], !strcmp(argv[1], "--shared-publish-failure-radv"));
@@ -9879,6 +10684,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 5 && !strcmp(argv[1], "--metal-msaa")) return metal_msaa_main(argv[2], argv[3], argv[4]);
     if (argc == 5 && !strcmp(argv[1], "--metal-fetch")) return metal_fetch_main(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "--air-fetch")) return air_fetch_main(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--unaligned-compute-bounce")) return unaligned_compute_bounce_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--ordered-fetch-unavailable")) return ordered_fetch_unavailable_main(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--inline-air-unavailable")) return inline_air_main(argv[2], NO);
 #if __has_include(<Metal/MTLIOCommandQueue.h>)
@@ -9907,6 +10713,9 @@ int main(int argc, char **argv, char **envp) {
         test_icb_contract();
         test_callbacks();
         test_submitted();
+        test_pipe_coverage();
+        test_handoff_diagnostics();
+        test_composite_bins();
 #if __has_include(<Metal/MTL4CommandQueue.h>)
         test_metal4_recording();
         test_metal4_compute_bindings();
@@ -9985,6 +10794,7 @@ int main(int argc, char **argv, char **envp) {
         test_draw_stage_and_resource_generations();
         test_phase1_icb_tile_and_mtl4_regressions();
         test_audit_metal_regressions();
+        test_unaligned_compute_bounce_helpers();
         puts("Metal callbacks, frame conflicts, event boundaries, 4K IOSurface damage, gate policy, lazy VT bridge, and IOSurface alive probe: PASS");
     }
     return 0;
