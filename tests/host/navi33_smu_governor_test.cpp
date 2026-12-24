@@ -10,13 +10,23 @@ using namespace rn_navi33::smu_governor;
 Sample makeSample(uint32_t busyPct, uint32_t submits = 1u, uint32_t eops = 1u,
                   uint64_t dwords = 1000u, uint32_t hotspotTempC = 0u) {
     Sample s{};
-    s.dtNs = static_cast<uint64_t>(kTickMs) * 1000000ull; // 50 ms
+    s.dtNs = static_cast<uint64_t>(kTickMs) * 1000000ull; // 20 ms
     s.busyNs = (s.dtNs * busyPct) / 100ull;
     s.submits = submits;
     s.eops = eops;
     s.submitDwords = dwords;
     s.hotspotTempC = hotspotTempC;
     return s;
+}
+
+void seedSmooth(State &s, uint32_t busyPct) {
+    s.smoothInitialized = true;
+    s.smoothBusyQ16 = static_cast<int64_t>(busyPct) * kSmoothQ16Scale;
+    s.smoothBusyPct = busyPct;
+    s.oscQ16 = 0;
+    s.oscPct = 0u;
+    s.sameSideUs = 0;
+    s.lastSign = 0;
 }
 
 void testTierTableAndClamping() {
@@ -74,17 +84,23 @@ void testFastScaleUpAndHotZoneDebounce() {
     Decision dSteady = step(s, makeSample(40u));
     assert(!dSteady.shouldApply && s.currentTier == 1u);
 
-    // >= 45% -> +1 tier (600 -> 1000) immediately in 1 tick.
-    Decision dUp1 = step(s, makeSample(46u));
+    // A single 20 ms tick at 46% after 23% smooth does NOT jump immediately; sustained 46% steps up.
+    Decision dOne46 = step(s, makeSample(46u));
+    assert(!dOne46.shouldApply && s.currentTier == 1u && s.smoothBusyPct < kStepUpOneBusyPct);
+    Decision dUp1{};
+    for (int i = 0; i < 40 && !dUp1.shouldApply; ++i) {
+        dUp1 = step(s, makeSample(46u));
+    }
     assert(dUp1.shouldApply && !dUp1.syncSoftMin && dUp1.targetMinMhz == 255u &&
            dUp1.targetMaxMhz == 1000u && dUp1.newTier == 2u);
     recordApplyResult(s, true, dUp1.targetMaxMhz, dUp1.syncSoftMin, dUp1.targetMinMhz);
     assert(s.transitions == 1u);
 
-    // From floor 300 MHz, 62% steps up to interactive desktop tier (1500 MHz, soft-min 1000) in 1 tick.
+    // From floor 300 MHz, sustained 62% steps up to interactive desktop tier (1500 MHz, soft-min 1000).
     s.currentTier = 0u;
     s.appliedMaxMhz = 300u;
     s.appliedMinMhz = 255u;
+    seedSmooth(s, 62u);
     Decision dUp2 = step(s, makeSample(62u));
     assert(dUp2.shouldApply && dUp2.newTier == 3u && dUp2.targetMaxMhz == 1500u && dUp2.targetMinMhz == 1000u);
     recordApplyResult(s, true, dUp2.targetMaxMhz, dUp2.syncSoftMin, dUp2.targetMinMhz);
@@ -93,16 +109,18 @@ void testFastScaleUpAndHotZoneDebounce() {
     s.currentTier = 3u;
     s.appliedMaxMhz = 1500u;
     s.appliedMinMhz = 1000u;
+    seedSmooth(s, 55u);
     for (int i = 0; i < 8; ++i) {
         Decision dCoolCap = step(s, makeSample(55u));
         assert(!dCoolCap.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 0u);
     }
 
-    // >= 80% from 1000 MHz: tick 1 boosts immediately to 1500 MHz (< kHotTierMhz 1900),
+    // >= 80% from 1000 MHz (once smoothed >= 80%): tick 1 boosts to 1500 MHz (< kHotTierMhz 1900),
     // and enters 2900 MHz after kHotUpHoldTicks sustained >= 60% ticks.
     s.currentTier = 2u;
     s.appliedMaxMhz = 1000u;
     s.appliedMinMhz = 255u;
+    seedSmooth(s, 84u);
     Decision dJump1 = step(s, makeSample(84u));
     assert(dJump1.shouldApply && dJump1.newTier == 3u && dJump1.targetMaxMhz == 1500u && dJump1.targetMinMhz == 1000u);
     recordApplyResult(s, true, dJump1.targetMaxMhz, dJump1.syncSoftMin, dJump1.targetMinMhz);
@@ -114,12 +132,13 @@ void testFastScaleUpAndHotZoneDebounce() {
     assert(dJumpHot.shouldApply && dJumpHot.newTier == 5u && dJumpHot.targetMaxMhz == 2900u);
     recordApplyResult(s, true, dJumpHot.targetMaxMhz, dJumpHot.syncSoftMin, dJumpHot.targetMinMhz);
 
-    // A brief spike followed by moderate load does NOT unlock >= 1900 MHz.
+    // A brief 20 ms spike (84%) on a 35% baseline must NOT enter >= 1900 MHz or even arm hotUpHoldCount.
     s.currentTier = 3u;
     s.appliedMaxMhz = 1500u;
     s.appliedMinMhz = 1000u;
+    seedSmooth(s, 35u);
     Decision dSpike = step(s, makeSample(84u));
-    assert(!dSpike.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 1u);
+    assert(!dSpike.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 0u && s.smoothBusyPct < kHotUpBusyPct);
     Decision dCalm = step(s, makeSample(40u));
     assert(!dCalm.shouldApply && s.currentTier == 3u && s.hotUpHoldCount == 0u);
 }
@@ -159,6 +178,7 @@ void testDesktopAnimationAntiRatchetAndSmoothDownshift() {
     }
 
     // At 30% busy: 1500 -> 1000 (projected 45% <= 52%) and 1000 -> 600 (projected 50% <= 52%).
+    seedSmooth(s, 30u);
     for (uint32_t i = 0u; i + 1u < kDownHoldTicks; ++i) {
         Decision dw = step(s, makeSample(30u));
         assert(!dw.shouldApply && s.currentTier == 3u);
@@ -487,8 +507,11 @@ static void testSubmitWakeAndThermalOnlyCap() {
     assert(uIdle.shouldApply && uIdle.targetMaxMhz == 2900u && uIdle.targetMinMhz == 255u);
     recordApplyResult(u, true, uIdle.targetMaxMhz, uIdle.syncSoftMin, uIdle.targetMinMhz);
 
-    // Active 100 Hz burst keeps SoftMax at 2900 MHz and raises SoftMin to 1000 MHz.
-    Decision uBurst = step(u, makeSample(20u, kInteractiveBurstSubmits, kInteractiveBurstSubmits, 2000u, 60u));
+    // Active 100 Hz burst keeps SoftMax at 2900 MHz and raises SoftMin to 1000 MHz once smoothed >= 10%.
+    Decision uBurst{};
+    for (int i = 0; i < 10 && !uBurst.shouldApply; ++i) {
+        uBurst = step(u, makeSample(20u, kInteractiveBurstSubmits, kInteractiveBurstSubmits, 2000u, 60u));
+    }
     assert(uBurst.shouldApply && uBurst.targetMaxMhz == 2900u && uBurst.targetMinMhz == 1000u);
     recordApplyResult(u, true, uBurst.targetMaxMhz, uBurst.syncSoftMin, uBurst.targetMinMhz);
 
@@ -500,6 +523,112 @@ static void testSubmitWakeAndThermalOnlyCap() {
     // Emergency (105 C) still steps down below 1500 MHz immediately.
     Decision uEmerg = step(u, makeSample(90u, 10u, 10u, 10000u, 106u));
     assert(uEmerg.shouldApply && uEmerg.targetMaxMhz < 1500u && uEmerg.targetMinMhz == 255u);
+}
+
+static void testAdaptiveSmoothingAndPingPongDwell() {
+    // 1. Live-like noisy trace (0..62%) converges cleanly with tiny ripple and stays off hot boost tier 5.
+    State s{};
+    Config cfg{};
+    cfg.startEnabled = true;
+    init(s, cfg);
+    recordApplyResult(s, true, 600u, true, 255u);
+    static constexpr uint32_t kLiveTrace[] = {
+        16u, 11u, 24u, 3u, 48u, 62u, 24u, 42u, 3u, 8u, 20u, 0u, 0u,
+        3u, 0u, 24u, 0u, 19u, 10u, 2u, 5u, 20u, 33u, 17u, 18u, 32u
+    };
+    uint32_t minSm = 100u, maxSm = 0u;
+    for (int rep = 0; rep < 4; ++rep) {
+        for (uint32_t raw : kLiveTrace) {
+            Decision d = step(s, makeSample(raw, 1u, 1u));
+            if (d.shouldApply) recordApplyResult(s, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+            if (rep == 3) {
+                if (s.smoothBusyPct < minSm) minSm = s.smoothBusyPct;
+                if (s.smoothBusyPct > maxSm) maxSm = s.smoothBusyPct;
+            }
+        }
+    }
+    assert(maxSm - minSm <= 4u);
+    assert(s.oscPct >= 50u);
+    assert(s.currentTier < 5u);
+
+    // 2. Alternating 20 ms sawtooth (62% / 5%) from a neutral baseline converges near the mean (~34%)
+    //    with zero tier transitions.
+    State saw{};
+    init(saw, cfg);
+    recordApplyResult(saw, true, 600u, true, 255u);
+    seedSmooth(saw, 34u);
+    for (int i = 0; i < 200; ++i) {
+        const uint32_t raw = (i % 2 == 0) ? 62u : 5u;
+        Decision d = step(saw, makeSample(raw, 1u, 1u));
+        if (d.shouldApply) recordApplyResult(saw, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(saw.smoothBusyPct >= 30u && saw.smoothBusyPct <= 38u);
+    assert(saw.transitions == 0u);
+
+    // 3. Sustained step up (10% -> 85%) tracks crisply within 400 ms (20 ticks) and climbs to 2900 MHz.
+    State up{};
+    init(up, cfg);
+    recordApplyResult(up, true, 600u, true, 255u);
+    for (int i = 0; i < 20; ++i) step(up, makeSample(10u, 1u, 1u));
+    for (int i = 0; i < 20; ++i) {
+        Decision d = step(up, makeSample(85u, 2u, 2u, 10000u));
+        if (d.shouldApply) recordApplyResult(up, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(up.smoothBusyPct >= 80u && up.tiers[up.currentTier] == 2900u);
+
+    // 4. Ping-pong down->up within kPingPongWindowTicks increases oscHoldBoost and extends down dwell,
+    //    then decays back down after steady hold or idle.
+    State pp{};
+    init(pp, cfg);
+    pp.currentTier = 5u;
+    pp.appliedMaxMhz = 2900u;
+    pp.appliedMinMhz = 2100u;
+    pp.softMinSynced = true;
+    seedSmooth(pp, 30u);
+    for (uint32_t i = 0u; i < kHotDownHoldTicks; ++i) {
+        Decision d = step(pp, makeSample(30u, 1u, 1u));
+        if (d.shouldApply) recordApplyResult(pp, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(pp.currentTier == 4u && pp.lastDownFromTier == 5u && pp.oscHoldBoost == 0u);
+
+    // Bounce straight back up to tier 5 -> oscHoldBoost increments to 1.
+    seedSmooth(pp, 85u);
+    for (uint32_t i = 0u; i < kHotUpHoldTicks; ++i) {
+        Decision d = step(pp, makeSample(85u, 2u, 2u));
+        if (d.shouldApply) recordApplyResult(pp, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(pp.currentTier == 5u && pp.oscHoldBoost == 1u);
+
+    // Now holding at tier 5 requires 1.5x kHotDownHoldTicks (37 ticks) instead of 25.
+    seedSmooth(pp, 30u);
+    for (uint32_t i = 0u; i < kHotDownHoldTicks; ++i) {
+        Decision d = step(pp, makeSample(30u, 1u, 1u));
+        assert(!d.shouldApply && pp.currentTier == 5u);
+    }
+    const uint32_t extra = kHotDownHoldTicks / 2u;
+    for (uint32_t i = 0u; i < extra; ++i) {
+        Decision d = step(pp, makeSample(30u, 1u, 1u));
+        if (d.shouldApply) recordApplyResult(pp, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(pp.currentTier == 4u);
+
+    // Emergency thermal drop still bypasses smoothing and dwell immediately in 1 tick.
+    Decision dEm = step(pp, makeSample(95u, 2u, 2u, 20000u, kThermalEmergencyC));
+    assert(dEm.shouldApply && pp.currentTier == 3u);
+
+    // Full idle decay clears oscHoldBoost.
+    for (uint32_t i = 0u; i < kIdleFastDownTicks; ++i) {
+        Decision d = step(pp, makeSample(0u, 0u, 0u, 0u));
+        if (d.shouldApply) recordApplyResult(pp, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+    }
+    assert(pp.oscHoldBoost == 0u);
+
+    // Steady hold decay also decrements oscHoldBoost.
+    pp.oscHoldBoost = 2u;
+    pp.steadyTicks = 0u;
+    seedSmooth(pp, 40u);
+    for (uint32_t i = 0u; i < kOscDecayTicks; ++i) step(pp, makeSample(40u, 1u, 1u));
+    assert(pp.oscHoldBoost == 1u);
 }
 
 } // namespace
@@ -515,5 +644,6 @@ int main() {
     testHeavyMultiClientBurstToHotStepTier();
     testPptableThermalLimits();
     testSubmitWakeAndThermalOnlyCap();
+    testAdaptiveSmoothingAndPingPongDwell();
     return 0;
 }

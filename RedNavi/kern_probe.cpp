@@ -3805,8 +3805,8 @@ void RedNaviProbe::publishNavi33SmuGov() {
     }
     static const char *const keys[] = {
         "early_eops", "idle_corrections",
-        "enabled", "tier", "busy_pct", "target_mhz",
-        "floor_mhz", "ceil_mhz", "transitions", "smu_errors",
+        "enabled", "tier", "busy_pct", "smooth_busy_pct", "osc_pct", "osc_hold_boost",
+        "target_mhz", "floor_mhz", "ceil_mhz", "transitions", "smu_errors",
         "thermal_hot_block_c", "thermal_step_down_c", "thermal_emergency_c", "thermal_from_pptable"
     };
     const uint32_t values[] = {
@@ -3814,6 +3814,9 @@ void RedNaviProbe::publishNavi33SmuGov() {
         st.enabled ? 1u : 0u,
         st.currentTier,
         st.lastBusyPct,
+        st.smoothBusyPct,
+        st.oscPct,
+        st.oscHoldBoost,
         st.lastTargetMhz,
         st.floorMhz,
         st.ceilMhz,

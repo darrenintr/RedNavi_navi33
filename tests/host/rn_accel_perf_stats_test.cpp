@@ -175,6 +175,89 @@ int main() {
     pt2.exportSnapshotV2(u2);
     assert(u2.entries[0].vramBytes == 0ull);
 
+    // 12. Oscillation-adaptive UtilWindow smoothing flattens sawtooth/square waves while
+    //     preserving fast sustained step response, rawPercent(), and early-wakeup accuracy.
+    UtilWindow saw{};
+    uint64_t ts = 1000000000ull;
+    uint32_t sawMin = 100u, sawMax = 0u;
+    for (int i = 0; i < 500; ++i) {
+        ts += 20000000ull;
+        const uint32_t pct = (i % 2 == 0) ? 50u : 0u;
+        saw.recordPct(20000000ull, pct, ts);
+        if (i >= 300) {
+            const uint32_t p = saw.percent();
+            if (p < sawMin) sawMin = p;
+            if (p > sawMax) sawMax = p;
+        }
+    }
+    assert(sawMin >= 24u && sawMax <= 26u && saw.oscPercent() >= 90u);
+
+    // 1-second square wave (50% on / 0% off): rawPercent() swings 0..50%, smoothed stays tightly damped.
+    UtilWindow sq{};
+    ts = 1000000000ull;
+    uint32_t sqMin = 100u, sqMax = 0u, rawMin = 100u, rawMax = 0u;
+    for (int i = 0; i < 1000; ++i) {
+        ts += 20000000ull;
+        const uint32_t pct = ((i / 50) % 2 == 0) ? 50u : 0u;
+        sq.recordPct(20000000ull, pct, ts);
+        if (i >= 800) {
+            const uint32_t p = sq.percent();
+            const uint32_t r = sq.rawPercent();
+            if (p < sqMin) sqMin = p;
+            if (p > sqMax) sqMax = p;
+            if (r < rawMin) rawMin = r;
+            if (r > rawMax) rawMax = r;
+        }
+    }
+    assert(rawMax - rawMin >= 45u);
+    assert(sqMin >= 19u && sqMax <= 31u);
+    // Sustained idle after oscillation settles cleanly back to 0% within 3.5 s.
+    for (int i = 0; i < 175; ++i) {
+        ts += 20000000ull;
+        sq.recordPct(20000000ull, 0u, ts);
+    }
+    assert(sq.percent() == 0u);
+
+    // Early sub-20 ms wakeups (2 ms @ 50% + 18 ms @ 0% -> true average 5%).
+    UtilWindow wake{};
+    ts = 1000000000ull;
+    for (int i = 0; i < 250; ++i) {
+        ts += 2000000ull;
+        wake.recordPct(2000000ull, 50u, ts);
+        ts += 18000000ull;
+        wake.recordPct(18000000ull, 0u, ts);
+    }
+    assert(wake.percent() >= 4u && wake.percent() <= 6u);
+
+    // Single 20 ms 90% spike on 10% baseline stays damped and returns to 10%.
+    UtilWindow sp{};
+    ts = 1000000000ull;
+    for (int i = 0; i < 20; ++i) {
+        ts += 20000000ull;
+        sp.recordPct(20000000ull, 10u, ts);
+    }
+    ts += 20000000ull;
+    sp.recordPct(20000000ull, 90u, ts);
+    assert(sp.percent() <= 20u);
+    for (int i = 0; i < 50; ++i) {
+        ts += 20000000ull;
+        sp.recordPct(20000000ull, 10u, ts);
+    }
+    assert(sp.percent() == 10u);
+
+    // Sustained step change (10% -> 90%) tracks crisply within 500 ms.
+    UtilWindow st{};
+    ts = 1000000000ull;
+    for (int i = 0; i < 50; ++i) {
+        ts += 20000000ull;
+        st.recordPct(20000000ull, 10u, ts);
+    }
+    for (int i = 0; i < 25; ++i) {
+        ts += 20000000ull;
+        st.recordPct(20000000ull, 90u, ts);
+    }
+    assert(st.percent() >= 80u);
+
     std::puts("rn_accel_perf_stats_test: PASS");
     return 0;
 }

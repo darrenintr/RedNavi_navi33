@@ -81,11 +81,22 @@ struct SensorCache {
     uint64_t updatedNs = 0ull;
 };
 
-// Fixed-size rolling window over the last 50 governor ticks (50 * 20 ms = 1.0 s) so 1 Hz
-// Activity Monitor polling reflects true sustained GPU duty cycle without 20 ms aliasing.
+// Fixed-size rolling window over the last 50 governor ticks (50 * 20 ms = 1.0 s) paired with an
+// oscillation-adaptive, time-aware Q16 EWMA smoother so Activity Monitor / menu-bar polling stays
+// smooth under bursty or sawtooth workloads without adding lag to genuine sustained load changes.
 struct UtilWindow {
     static constexpr uint32_t kBuckets = 50u;
     static constexpr uint64_t kMaxBucketUs = 5000000ull; // clamp single tick to 5 s
+    static constexpr uint64_t kSmoothMaxDtUs = 200000ull; // clamp smoother dt to 200 ms
+    static constexpr int64_t kQ16Scale = 65536;
+    static constexpr int64_t kMaxQ16 = 100 * kQ16Scale;
+    static constexpr int64_t kDeadbandQ16 = 3 * kQ16Scale; // +/- 3% crossing hysteresis
+    static constexpr uint64_t kTauMinUs = 180000ull;       // fast response for sustained steps
+    static constexpr uint64_t kTauMaxUs = 3600000ull;      // heavy damping under repeated oscillation
+    static constexpr uint64_t kOscTauUs = 4000000ull;
+    static constexpr uint64_t kSameSideFastUs = 2500000ull;
+    static constexpr int64_t kOscIncQ16 = 16384;           // +0.25 per reversal (0..65536)
+    static constexpr int64_t kOscDeadQ16 = 16384;          // ignore a single isolated spike return
 
     uint32_t dtUs[kBuckets]{};
     uint32_t busyUs[kBuckets]{};
@@ -94,6 +105,12 @@ struct UtilWindow {
     uint32_t head = 0u;
     uint32_t count = 0u;
     uint64_t lastSampleNs = 0ull;
+
+    int64_t smoothQ16 = 0;
+    int64_t oscQ16 = 0;
+    int64_t sameSideUs = 0;
+    int8_t lastSign = 0;
+    bool smoothValid = false;
 
     inline void reset() {
         for (uint32_t i = 0u; i < kBuckets; ++i) {
@@ -105,6 +122,58 @@ struct UtilWindow {
         head = 0u;
         count = 0u;
         lastSampleNs = 0ull;
+        smoothQ16 = 0;
+        oscQ16 = 0;
+        sameSideUs = 0;
+        lastSign = 0;
+        smoothValid = false;
+    }
+
+    inline void updateAdaptiveSmooth(uint64_t rawDtUs, uint64_t clampedBusyUs) {
+        const uint64_t dt = (rawDtUs > kSmoothMaxDtUs) ? kSmoothMaxDtUs : rawDtUs;
+        const int64_t rawQ16 = static_cast<int64_t>((clampedBusyUs * static_cast<uint64_t>(kMaxQ16) + (rawDtUs / 2ull)) / rawDtUs);
+        if (!smoothValid) {
+            smoothQ16 = rawQ16;
+            smoothValid = true;
+            return;
+        }
+        if (count <= 2u) {
+            // Exact cumulative average over the first two samples avoids startup bias.
+            smoothQ16 = static_cast<int64_t>((sumBusyUs * static_cast<uint64_t>(kMaxQ16) + (sumDtUs / 2ull)) / sumDtUs);
+            return;
+        }
+
+        const int64_t err = rawQ16 - smoothQ16;
+        const int8_t sign = (err > kDeadbandQ16) ? 1 : ((err < -kDeadbandQ16) ? -1 : 0);
+        if (sign != 0 && lastSign != 0 && sign != lastSign) {
+            oscQ16 += kOscIncQ16;
+            if (oscQ16 > kQ16Scale) oscQ16 = kQ16Scale;
+            lastSign = sign;
+            sameSideUs = 0;
+        } else {
+            if (sign != 0) lastSign = sign;
+            sameSideUs += static_cast<int64_t>(dt);
+            if (sameSideUs > 10000000) sameSideUs = 10000000;
+            const uint64_t effOscTauUs = (sameSideUs >= static_cast<int64_t>(kSameSideFastUs))
+                ? (kOscTauUs / 8ull)
+                : kOscTauUs;
+            int64_t decay = static_cast<int64_t>((static_cast<uint64_t>(oscQ16) * dt) / (effOscTauUs + dt));
+            if (decay == 0 && oscQ16 > 0 && sameSideUs >= static_cast<int64_t>(kSameSideFastUs)) decay = 1;
+            oscQ16 -= decay;
+            if (oscQ16 < 0) oscQ16 = 0;
+        }
+
+        uint64_t tauUs = kTauMinUs;
+        if (oscQ16 > kOscDeadQ16) {
+            const uint64_t effOsc = static_cast<uint64_t>(oscQ16 - kOscDeadQ16);
+            const uint64_t span = static_cast<uint64_t>(kQ16Scale - kOscDeadQ16);
+            tauUs = kTauMinUs + ((kTauMaxUs - kTauMinUs) * effOsc) / span;
+        }
+        int64_t stepQ16 = (err * static_cast<int64_t>(dt)) / static_cast<int64_t>(tauUs + dt);
+        if (stepQ16 == 0 && err != 0) stepQ16 = (err > 0) ? 1 : -1;
+        smoothQ16 += stepQ16;
+        if (smoothQ16 < 0) smoothQ16 = 0;
+        if (smoothQ16 > kMaxQ16) smoothQ16 = kMaxQ16;
     }
 
     inline void record(uint64_t dtNs, uint64_t busyNs, uint64_t nowNs) {
@@ -126,6 +195,7 @@ struct UtilWindow {
         sumBusyUs += b;
         head = (head + 1u) % kBuckets;
         lastSampleNs = nowNs;
+        updateAdaptiveSmooth(d, b);
     }
 
     // Record a fallback percentage (0..100) when EOP timestamps were unavailable for a tick.
@@ -135,11 +205,25 @@ struct UtilWindow {
         record(dtNs, busyNs, nowNs);
     }
 
-    inline uint32_t percent() const {
+    // Raw unweighted boxcar utilization across the ring buffer.
+    inline uint32_t rawPercent() const {
         if (count == 0u || sumDtUs == 0ull) return 0u;
         uint64_t pct = (sumBusyUs * 100ull + (sumDtUs / 2ull)) / sumDtUs;
         if (pct > 100ull) pct = 100ull;
         return static_cast<uint32_t>(pct);
+    }
+
+    // Oscillation-adaptive smoothed utilization percentage (0..100).
+    inline uint32_t percent() const {
+        if (!smoothValid || count == 0u) return 0u;
+        int64_t pct = (smoothQ16 + (kQ16Scale / 2)) / kQ16Scale;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        return static_cast<uint32_t>(pct);
+    }
+
+    inline uint32_t oscPercent() const {
+        return static_cast<uint32_t>((oscQ16 * 100 + (kQ16Scale / 2)) / kQ16Scale);
     }
 
     inline bool isFresh(uint64_t nowNs, uint64_t staleNs = 2500000000ull) const {
