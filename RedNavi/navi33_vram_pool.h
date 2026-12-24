@@ -15,15 +15,17 @@
 //     does not. Linux hands it out as one heap (amdgpu_bo with
 //     AMDGPU_GEM_DOMAIN_VRAM), and the bridge needs that heap to be larger
 //     than a gibibyte before it builds a device;
-//   - the IP discovery table sits 64 KiB below the end of the VRAM
-//     (amdgpu_discovery.c: adev->discovery.offset = (vram_size << 20) -
-//     DISCOVERY_TMR_OFFSET) and belongs to no client.
+//   - the top of VRAM holds firmware-owned state: IP discovery sits 64 KiB
+//     below the end (amdgpu_discovery.c), RX 7600 Linux places PSP TMR 48 MiB
+//     below the end (0x1fc000000), and live GOP DMCUB region4 mailbox sits
+//     4 MiB below the end (0x1fec00000). Never hand out that region: a
+//     top-down allocation colliding with DMCUB region4 produced full-width
+//     8.5-row rainbow scanline corruption across the display.
 //
 // The pool of this card is therefore the range above the window the CPU
-// reaches and below the table of the discovery. Nothing else is in it: the
-// boot console, the images of the firmware, the table of the GART and the
-// trees of the user VMIDs all live in the window the CPU reaches, which
-// this pool does not touch.
+// reaches and below the lowest of: the discovery table, a conservative
+// top-of-VRAM guard band (128 MiB by default), and any live top-of-VRAM
+// owner reported by the board profile or DMCUB registers.
 
 #include <stdint.h>
 
@@ -35,10 +37,14 @@ constexpr uint64_t kPage = 4096ull;
 // When PCIe Resizable BAR exposes all of VRAM (e.g. 8 GiB BAR0), cap the
 // system-visible reservation window here (unless the boot console extends
 // further) so GART/VM reservations stay inside [0, 256 MiB) away from IP
-// discovery and the device-local VRAM pool still gets [window, discovery).
+// discovery and the device-local VRAM pool still gets [window, top).
 constexpr uint64_t kDefaultSystemVisibleWindow = 256ull << 20;
 constexpr uint64_t kSystemVisibleAlign = 2ull << 20;
 constexpr uint64_t kSystemVisibleHeadroom = 32ull << 20;
+// Conservative top-of-VRAM guard band protecting IP discovery, GOP/VBIOS
+// DMCUB windows, PSP TMR, and adjacent firmware scratch from top-down BOs.
+constexpr uint64_t kDefaultTopReserveBytes = 128ull << 20;
+constexpr uint64_t kTopWindowHeadroomBytes = 16ull << 20;
 
 inline uint64_t systemVisibleAperture(uint64_t cpuVisibleBytes,
                                       uint64_t discoveryOffset,
@@ -74,6 +80,8 @@ struct Input {
     uint64_t usableVramBytes = 0; // the conservative span the card reports
     uint64_t cpuVisibleBytes = 0; // the window the CPU reaches
     uint64_t discoveryOffset = 0; // the IP discovery table
+    uint64_t topReserveBytes = kDefaultTopReserveBytes; // guard band below usableVramBytes
+    uint64_t reservedTopOffset = 0; // lowest live top-of-VRAM FW/DMUB/PSP ceiling (optional)
 };
 
 struct Report {
@@ -98,10 +106,23 @@ inline Report inspect(const Input &in) {
     // The pool starts above the window the CPU reaches: the CPU writes
     // there (the boot console lives in it) and the pool is for the GPU.
     const uint64_t base = in.cpuVisibleBytes;
-    // The pool ends at the table of the discovery, which is not ours, and
-    // never above the span the card reports as usable.
-    const uint64_t end = in.discoveryOffset < in.usableVramBytes ?
+    // The pool ends below the discovery table, the top-of-VRAM firmware guard
+    // band, and any live top-of-VRAM owner offset (aligned down to 2 MiB so
+    // huge-page allocations stay well clear of firmware regions).
+    uint64_t end = in.discoveryOffset < in.usableVramBytes ?
         in.discoveryOffset : in.usableVramBytes;
+    if (in.topReserveBytes && in.usableVramBytes > in.topReserveBytes) {
+        const uint64_t guardedEnd =
+            (in.usableVramBytes - in.topReserveBytes) & ~(kSystemVisibleAlign - 1ull);
+        if (guardedEnd < end) end = guardedEnd;
+    } else if (in.topReserveBytes) {
+        r.error = Error::NoDeviceLocalRange;
+        return r;
+    }
+    if (in.reservedTopOffset) {
+        const uint64_t alignedTop = in.reservedTopOffset & ~(kSystemVisibleAlign - 1ull);
+        if (alignedTop < end) end = alignedTop;
+    }
     if (end <= base) {
         r.error = Error::NoDeviceLocalRange;
         return r;

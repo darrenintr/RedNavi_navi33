@@ -19,6 +19,7 @@ namespace {
 constexpr uint64_t kUsable = 8176ull << 20;              // 0x1FF000000
 constexpr uint64_t kVisible = 256ull << 20;              // 0x10000000
 constexpr uint64_t kDiscovery = kUsable - (64ull << 10); // 0x1FEFF0000
+constexpr uint64_t kGuardedEnd = kUsable - kDefaultTopReserveBytes; // 0x1F7000000 (8048 MiB)
 
 Input input() {
     Input in{};
@@ -43,24 +44,62 @@ int main() {
         assert(r.base == 0 && r.bytes == 0 && r.pages == 0);
     }
 
-    // The pool of this card: above the window the CPU reaches, below the
-    // table of the discovery.
+    // The pool of this card: above the window the CPU reaches, and below the
+    // default 128 MiB top-of-VRAM firmware guard band (covering discovery at
+    // 0x1FEFF0000, live DMCUB region4 at 0x1FEC00000, and PSP TMR at 0x1FC000000).
     {
         const Report r = inspect(input());
         assert(r.error == Error::Ok);
         assert(r.mayHandOut);
         assert(r.base == kVisible);
-        assert(r.bytes == kDiscovery - kVisible);
-        assert(r.bytes == 0x1EEFF0000ull);        // 7919 MiB and 960 KiB
+        assert(r.bytes == kGuardedEnd - kVisible);
+        assert(r.bytes == 0x1E7000000ull);        // 7792 MiB
         assert(r.pages == r.bytes / 4096ull);
-        assert(r.pages == 2027504ull);
+        assert(r.pages == 1994752ull);
         // It is more than the gibibyte the bridge needs before it builds a
         // device (ac_drm_query_heap_info).
         assert(r.bytes > (1ull << 30));
-        // The pool is page aligned and outside the window the CPU reaches.
+        // The pool is page aligned, outside the window the CPU reaches, and
+        // strictly below PSP TMR, DMCUB region4, and IP discovery.
         assert((r.base % 4096ull) == 0);
         assert(r.base >= kVisible);
+        assert(r.base + r.bytes <= 0x1FC000000ull);
+        assert(r.base + r.bytes <= 0x1FEC00000ull);
         assert(r.base + r.bytes <= kDiscovery);
+    }
+
+    // Opting out of the guard band reproduces the raw discovery ceiling.
+    {
+        Input in = input();
+        in.topReserveBytes = 0;
+        const Report r = inspect(in);
+        assert(r.error == Error::Ok && r.mayHandOut);
+        assert(r.bytes == kDiscovery - kVisible);
+        assert(r.bytes == 0x1EEFF0000ull);
+        assert(r.pages == 2027504ull);
+    }
+
+    // Dynamic top-of-VRAM owner floor (e.g. live DMCUB window or PSP TMR):
+    // clamps down (2 MiB aligned) when lower than the default guard band, and
+    // never weakens the guard band when higher.
+    {
+        Input hiFloor = input();
+        hiFloor.reservedTopOffset = 0x1FDC00000ull; // e.g. DMUB region4 - 16 MiB
+        const Report hr = inspect(hiFloor);
+        assert(hr.error == Error::Ok && hr.base + hr.bytes == kGuardedEnd);
+
+        Input loFloor = input();
+        loFloor.reservedTopOffset = 0x1F5100000ull; // unaligned, below 0x1F7000000
+        const Report lr = inspect(loFloor);
+        assert(lr.error == Error::Ok && lr.base + lr.bytes == 0x1F5000000ull);
+
+        Input badFloor = input();
+        badFloor.reservedTopOffset = kVisible;
+        assert(inspect(badFloor).error == Error::NoDeviceLocalRange);
+
+        Input hugeReserve = input();
+        hugeReserve.topReserveBytes = kUsable;
+        assert(inspect(hugeReserve).error == Error::NoDeviceLocalRange);
     }
 
     // A card whose geometry was not verified hands out nothing.
@@ -129,7 +168,7 @@ int main() {
         const Report r = inspect(in);
         assert(r.error == Error::Ok && r.mayHandOut);
         assert(r.base == kDefaultSystemVisibleWindow);
-        assert(r.bytes == kDiscovery - kDefaultSystemVisibleWindow);
+        assert(r.bytes == kGuardedEnd - kDefaultSystemVisibleWindow);
         assert(r.bytes > (1ull << 30));
 
         // Partial 512 MiB ReBAR also caps to 256 MiB when console sits low.
@@ -144,7 +183,7 @@ int main() {
         hiIn.cpuVisibleBytes = highConsoleVis;
         const Report hr = inspect(hiIn);
         assert(hr.error == Error::Ok && hr.base == (332ull << 20));
-        assert(hr.base + hr.bytes == kDiscovery);
+        assert(hr.base + hr.bytes == kGuardedEnd);
     }
 
     // Range allocator (rn_vram_pool::Pool) overflow safety under kMax fragmentation:
@@ -203,6 +242,40 @@ int main() {
         assert(pool->largestPages() == 64ull);
         uint64_t reAlloc = 0;
         assert(pool->alloc(64ull * kPage, &reAlloc) && reAlloc == bigOff);
+    }
+
+    // Dual-ended segregated allocation: bottom-up best-fit slabs + top-down
+    // transient shared-surface churn keep a huge contiguous middle free run.
+    {
+        auto pool = std::make_unique<rn_vram_pool::Pool>();
+        constexpr uint64_t kMiB = 1ull << 20;
+        constexpr uint64_t k2MiBPages = 512ull;
+        constexpr uint64_t k64KiBPages = 16ull;
+        pool->init(256ull * kMiB, 1024ull * kMiB);
+
+        uint64_t slab1 = 0, slab2 = 0;
+        assert(pool->allocAligned(64ull * kMiB, k2MiBPages, &slab1));
+        assert(pool->allocAligned(64ull * kMiB, k2MiBPages, &slab2));
+        assert(slab1 == 256ull * kMiB && slab2 == 320ull * kMiB);
+
+        uint64_t surf[16]{};
+        for (uint32_t i = 0; i < 16u; i++) {
+            assert(pool->allocTopDown(4ull * kMiB, k64KiBPages, &surf[i]));
+            assert((surf[i] & ((64ull << 10) - 1ull)) == 0);
+            assert(surf[i] >= 1216ull * kMiB);
+        }
+        // Punch holes in the top-down shared-surface region.
+        for (uint32_t i = 0; i < 16u; i += 2u) {
+            pool->release(surf[i], 4ull * kMiB);
+        }
+        // The entire 832 MiB middle remains contiguous!
+        assert(pool->largestPages() * 4096ull == 832ull * kMiB);
+        // Best-fit aligned 4 MiB allocation picks one of the top holes instead of
+        // slicing the giant middle run.
+        uint64_t fit = 0;
+        assert(pool->allocAligned(4ull * kMiB, k64KiBPages, &fit));
+        assert(fit >= 1216ull * kMiB);
+        assert(pool->largestPages() * 4096ull == 832ull * kMiB);
     }
 
     printf("navi33 vram pool: ok\n");

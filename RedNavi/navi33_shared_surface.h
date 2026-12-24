@@ -315,10 +315,11 @@ public:
     }
 
     // Dynamically scale the shared-VRAM ceiling from the live device-local VRAM pool
-    // (35% of pool, clamped to [512 MiB, 3584 MiB]; per-owner ceiling = 75% of total).
+    // (25% of pool, clamped to [512 MiB, 3584 MiB]; per-owner ceiling = 75% of total)
+    // so cross-process caches leave ample headroom for per-process slabs and heaps.
     void configureBudget(uint64_t deviceLocalPoolBytes) {
         if (!deviceLocalPoolBytes) return;
-        uint64_t target = (deviceLocalPoolBytes / 100ull) * 35ull;
+        uint64_t target = (deviceLocalPoolBytes / 100ull) * 25ull;
         target &= ~4095ull;
         if (target < kMinDynamicTotalVramBytes) target = kMinDynamicTotalVramBytes;
         if (target > kMaxDynamicTotalVramBytes) target = kMaxDynamicTotalVramBytes;
@@ -384,6 +385,45 @@ public:
             }
         }
         return reclaimed;
+    }
+
+    // Shrink extra double-buffer staging BOs under VRAM pressure (even before kIdleStagingTtlNs).
+    template <typename FreeFn>
+    uint32_t shrinkIdleStaging(FreeFn &&freeBo) {
+        if (!count) return 0u;
+        uint32_t shrunk = 0u;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            Entry &e = entries[i];
+            if (!e.active || !e.published || e.stagingInFlight || e.stagingBoIdx < 0) continue;
+            const int oldStaging = e.stagingBoIdx;
+            e.stagingBoIdx = -1;
+            e.prevValid = false;
+            vramBytes = (vramBytes >= e.boBytes) ? (vramBytes - e.boBytes) : 0ull;
+            reaped++;
+            shrunk++;
+            freeBo(oldStaging);
+        }
+        return shrunk;
+    }
+
+    // Evict the lowest-tier LRU entry at or below `maxTier` to satisfy external
+    // device-local VRAM allocation pressure (e.g. createVramBo).
+    template <typename FreeFn>
+    bool evictOne(uint32_t maxTier, FreeFn &&freeBo, int skipSlot = -1) {
+        int best = -1;
+        for (uint32_t i = 0; i < kCapacity; i++) {
+            if (static_cast<int>(i) == skipSlot || !entries[i].active) continue;
+            if (evictionTier(entries[i]) > maxTier) continue;
+            if (best < 0 || isBetterVictim(entries[i], entries[best]))
+                best = static_cast<int>(i);
+        }
+        if (best < 0) return false;
+        int oldStaging = -1;
+        const int oldBo = dropSlot(best, &oldStaging);
+        evictions++;
+        if (oldBo >= 0) freeBo(oldBo);
+        if (oldStaging >= 0) freeBo(oldStaging);
+        return true;
     }
 
     void recordProducerSeen(uint32_t iosurfaceId, uint32_t plane, uint32_t ownerTag) {

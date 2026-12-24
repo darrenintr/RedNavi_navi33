@@ -64,31 +64,89 @@ struct Pool {
         const uint64_t pages = bytes / 4096;
         if (!pages) return false;
         const uint64_t mask = alignPages - 1ull;
+        // Best-fit among aligned candidates (tie-breaking on lower address and
+        // smaller lead waste) keeps large/long-lived allocations packed at the
+        // low end without slicing holes out of the giant middle free run.
+        int best = -1;
+        uint64_t bestPages = 0;
+        uint64_t bestLead = 0;
+        uint64_t bestAlignedFirst = 0;
+        uint64_t bestTail = 0;
         for (uint32_t i = 0; i < n; i++) {
             const uint64_t alignedFirst = (seg[i].first + mask) & ~mask;
             const uint64_t lead = alignedFirst - seg[i].first;
             if (seg[i].pages < lead + pages) continue;
             const uint64_t tail = seg[i].pages - lead - pages;
             if (lead > 0 && tail > 0 && n >= kMax) continue;
-            *off = alignedFirst * 4096;
-            if (lead == 0 && tail == 0) {
+            if (best < 0 || seg[i].pages < bestPages ||
+                (seg[i].pages == bestPages && lead < bestLead)) {
+                best = static_cast<int>(i);
+                bestPages = seg[i].pages;
+                bestLead = lead;
+                bestAlignedFirst = alignedFirst;
+                bestTail = tail;
+            }
+        }
+        if (best >= 0) {
+            const uint32_t i = static_cast<uint32_t>(best);
+            *off = bestAlignedFirst * 4096;
+            if (bestLead == 0 && bestTail == 0) {
                 for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k];
                 n--;
-            } else if (lead == 0) {
-                seg[i].first = alignedFirst + pages;
-                seg[i].pages = tail;
-            } else if (tail == 0) {
-                seg[i].pages = lead;
+            } else if (bestLead == 0) {
+                seg[i].first = bestAlignedFirst + pages;
+                seg[i].pages = bestTail;
+            } else if (bestTail == 0) {
+                seg[i].pages = bestLead;
             } else {
                 for (uint32_t k = n; k > i + 1; k--) seg[k] = seg[k - 1];
-                seg[i].pages = lead;
-                seg[i + 1] = {alignedFirst + pages, tail};
+                seg[i].pages = bestLead;
+                seg[i + 1] = {bestAlignedFirst + pages, bestTail};
                 n++;
             }
             freePages -= pages;
             return true;
         }
         return alloc(bytes, off);
+    }
+
+    // Allocate from the high end of the pool downward (optionally aligned),
+    // segregating transient/shared-surface BOs away from bottom-up long-lived
+    // slabs so neither lifetime class fragments the other.
+    bool allocTopDown(uint64_t bytes, uint64_t alignPages, uint64_t *off) {
+        const uint64_t pages = bytes / 4096;
+        if (!pages) return false;
+        const bool wantAlign = alignPages > 1ull && (alignPages & (alignPages - 1ull)) == 0ull;
+        const uint64_t mask = wantAlign ? (alignPages - 1ull) : 0ull;
+        for (uint32_t idx = n; idx > 0; idx--) {
+            const uint32_t i = idx - 1u;
+            if (seg[i].pages < pages) continue;
+            const uint64_t segEnd = seg[i].first + seg[i].pages;
+            uint64_t start = segEnd - pages;
+            if (wantAlign) start &= ~mask;
+            if (start < seg[i].first) continue;
+            const uint64_t lead = start - seg[i].first;
+            const uint64_t tail = segEnd - (start + pages);
+            if (lead > 0 && tail > 0 && n >= kMax) continue;
+            *off = start * 4096;
+            if (lead == 0 && tail == 0) {
+                for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k];
+                n--;
+            } else if (lead == 0) {
+                seg[i].first = start + pages;
+                seg[i].pages = tail;
+            } else if (tail == 0) {
+                seg[i].pages = lead;
+            } else {
+                for (uint32_t k = n; k > i + 1; k--) seg[k] = seg[k - 1];
+                seg[i].pages = lead;
+                seg[i + 1] = {start + pages, tail};
+                n++;
+            }
+            freePages -= pages;
+            return true;
+        }
+        return false;
     }
 
     uint64_t largestPages() const {

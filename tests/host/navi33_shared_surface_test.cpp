@@ -776,6 +776,45 @@ int main() {
         assert(rel.releaseOwner(kOwnerA, rFree) == 1u && relFreed == 4 && rel.count == 0u && rel.vramBytes == 0ull);
     }
 
+    // Pressure reclamation: shrinkIdleStaging frees idle double-buffer BOs, and
+    // evictOne(maxTier) enforces strict tier ordering (0 -> 1 -> 2 -> 3).
+    {
+        s::Table pr{};
+        int pBo = 12000;
+        int pFreed = 0;
+        auto pAlloc = [&](uint32_t) -> int { return pBo++; };
+        auto pFree = [&](int) { pFreed++; };
+        const s::BackingProof pDesk = makeProof(65536ull, 0xe00000000ull);
+        const s::BackingProof pVid = makeProof(65536ull, 0xe10000000ull);
+        const s::BackingProof pMir = makeProof(65536ull, 0xe20000000ull);
+        const s::BackingProof pUnpub = makeProof(65536ull, 0xe30000000ull);
+        s::VerifiedResult vr{};
+        const uint64_t t0 = 900000000000ull;
+
+        assert(pr.reserveVerified(7001u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pDesk, pAlloc, pFree, &vr, false, t0));
+        assert(pr.publishVerified(7001u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerA, pDesk, &vr, t0));
+        assert(pr.queryVerified(7001u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerB, pDesk, &vr, t0));
+        assert(pr.reserveVerified(7001u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pDesk, pAlloc, pFree, &vr, false, t0));
+        assert(pr.publishVerified(7001u, 0u, 80u, 128u, 128u, 65536u, 2u, kOwnerA, pDesk, &vr, t0)); // staging retained
+
+        assert(pr.reserveVerified(7002u, 0u, 10u, 256u, 128u, 32768u, kOwnerA, pVid, pAlloc, pFree, &vr, false, t0));
+        assert(pr.publishVerified(7002u, 0u, 10u, 256u, 128u, 32768u, 1u, kOwnerA, pVid, &vr, t0));
+        assert(pr.queryVerified(7002u, 0u, 10u, 256u, 128u, 32768u, 1u, kOwnerB, pVid, &vr, t0));
+
+        assert(pr.reserveVerified(7003u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pMir, pAlloc, pFree, &vr, false, t0));
+        assert(pr.publishVerified(7003u, 0u, 80u, 128u, 128u, 65536u, 1u, kOwnerA, pMir, &vr, t0));
+
+        assert(pr.reserveVerified(7004u, 0u, 80u, 128u, 128u, 65536u, kOwnerA, pUnpub, pAlloc, pFree, &vr, false, t0));
+
+        assert(pr.shrinkIdleStaging(pFree) == 1u && pFreed == 1);
+        assert(pr.evictOne(0u, pFree) && pr.findSlotVerified(7004u, 0u, pUnpub) < 0);
+        assert(!pr.evictOne(0u, pFree));
+        assert(pr.evictOne(1u, pFree) && pr.findSlotVerified(7003u, 0u, pMir) < 0);
+        assert(pr.evictOne(2u, pFree) && pr.findSlotVerified(7002u, 0u, pVid) < 0);
+        assert(!pr.evictOne(2u, pFree) && pr.findSlotVerified(7001u, 0u, pDesk) >= 0);
+        assert(pr.evictOne(3u, pFree) && pr.count == 0u && pr.vramBytes == 0ull);
+    }
+
     std::puts("Navi33 shared GPU IOSurface registry tests passed");
     return 0;
 }

@@ -1077,6 +1077,7 @@ class RedNaviProbe : public IOService {
     uint64_t navi33VramPoolBase {0};               // the first byte of the pool, in VRAM
     uint64_t navi33VramPoolBytes {0};              // its size
     uint64_t navi33VramPoolDiscovery {0};          // the table of the discovery, which ends the pool
+    uint64_t navi33VramPoolTopFloor {0};           // lowest live top-of-VRAM FW/DMUB/PSP ceiling
     uint32_t navi33VramPoolError {0};              // why there is no pool
     // The pool of CPU-visible VRAM the card hands out (checkpoint 0.0.95):
     // the parts of the window BAR0 shows that belong to nobody else. The
@@ -1124,6 +1125,7 @@ class RedNaviProbe : public IOService {
     void recordHostBoFail(bool isImport, const char *reason, uint64_t size);
     void vramBoRefused(uint32_t reason, uint64_t size, const VramPool *pool);
     void publishNavi33VramPool();
+    uint64_t navi33TopVramFloor(uint64_t usableVramBytes);
     void publishNavi33VisiblePool();
     void publishNavi33Vm();
     void publishNavi33VmTelemetry();
@@ -1229,6 +1231,7 @@ class RedNaviProbe : public IOService {
                                           rn_navi33::shared_surface::GrantTable *grants);
     void publishNavi33SharedSurfaces();
     void reapIdleNavi33SharedSurfaces();
+    bool reclaimNavi33SharedSurfacesForAllocLocked(uint64_t size, uint64_t *outOff);
     void releaseSharedSurfacesForOwner(uint32_t ownerTag);
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
@@ -4140,6 +4143,11 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     if (!govStopping && (++govSharedReapTick >= 100u)) {
         govSharedReapTick = 0u;
         reapIdleNavi33SharedSurfaces();
+        if (boLock) {
+            IOLockLock(boLock);
+            publishNavi33BoStatsLocked();
+            IOLockUnlock(boLock);
+        }
     }
     if (!govStopping && (++govVmPublishTick >= 50u)) {
         govVmPublishTick = 0u;
@@ -10027,11 +10035,65 @@ void RedNaviProbe::publishNavi33GartPool() {
     rnPublish(this, "navi33-gart-flush", fn, fs, 7);
 }
 
+// Read-only scan for top-of-VRAM firmware owners (board PSP TMR offset and
+// active DMCUB window bases) so devPool never overlaps live FW memory.
+uint64_t RedNaviProbe::navi33TopVramFloor(uint64_t usableVramBytes) {
+    if (!usableVramBytes) return 0ull;
+    constexpr uint64_t kHeadroom = rn_navi33::vram_pool::kTopWindowHeadroomBytes;
+    const uint64_t halfVram = usableVramBytes / 2ull;
+    uint64_t floor = usableVramBytes;
+    auto considerOff = [&](uint64_t off) {
+        if (off < halfVram || off >= usableVramBytes) return;
+        const uint64_t cand = (off > kHeadroom) ? (off - kHeadroom) : 0ull;
+        if (cand < floor) floor = cand;
+    };
+    auto considerAddr = [&](uint64_t addr) {
+        if (!addr) return;
+        if (addr >= kRNVramMcBase && addr - kRNVramMcBase < usableVramBytes)
+            considerOff(addr - kRNVramMcBase);
+        else if (addr < usableVramBytes)
+            considerOff(addr);
+    };
+    if (board && board->psp_tmr_mb &&
+        vramMbytes + 64u >= board->vram_mb && vramMbytes <= board->vram_mb + 64u) {
+        considerOff(static_cast<uint64_t>(board->psp_tmr_mb) << 20);
+    }
+    uint32_t dmu = 0;
+    if (regs && ipBase(kRNHwIdDmu, &dmu, 2) &&
+        static_cast<uint64_t>(dmu + 0x1c6u) * 4ull + 4ull <= regs->getLength()) {
+        auto readD = [&](uint32_t dword) { return rd((dmu + dword) * 4u); };
+        auto scanWin = [&](uint32_t loReg, uint32_t hiReg, uint32_t topReg) {
+            const uint32_t top = readD(topReg);
+            if (top == 0xffffffffu || !(top & rn_navi33::modeset::kDmubWindowEnable)) return;
+            const uint32_t lo = readD(loReg);
+            const uint32_t hi = readD(hiReg);
+            if (lo == 0xffffffffu && hi == 0xffffffffu) return;
+            considerAddr((static_cast<uint64_t>(hi) << 32) | lo);
+        };
+        // Exact register offsets already read by navi33AttachDmub() and dmcubSnapshot().
+        scanWin(rn_navi33::modeset::reg::kDmubRegion4OffLo,
+                rn_navi33::modeset::reg::kDmubRegion4OffHi,
+                rn_navi33::modeset::reg::kDmubRegion4Top);
+        scanWin(0x198u, 0x199u, 0x1a2u); // REGION5
+        for (uint32_t n = 0; n < 8u; n++) {
+            scanWin(0x1b5u + 2u * n, 0x1b6u + 2u * n, 0x1adu + n); // CW0..CW7
+        }
+    }
+    return (floor < usableVramBytes) ? floor : 0ull;
+}
+
 // The pool of local VRAM the card hands out (checkpoint 0.0.91): where it
 // is, how big it is, and whether the allocator hands out of it.
 void RedNaviProbe::publishNavi33VramPool() {
+    const uint64_t poolEnd = navi33VramPoolBase + navi33VramPoolBytes;
+    const uint64_t topReserveBytes =
+        (navi33VramPoolDiscovery && poolEnd && navi33VramPoolDiscovery + rn_navi33::vram_pool::kPage * 16ull > poolEnd)
+            ? ((navi33VramPoolDiscovery + (64ull << 10)) - poolEnd)
+            : 0ull;
     const char *const n[] = {"enabled", "ready", "error", "base", "bytes",
-                             "pages", "visible", "discovery"};
+                             "pages", "visible", "discovery",
+                             "base_hi", "bytes_hi", "discovery_hi",
+                             "top_floor_lo", "top_floor_hi", "top_reserve_mib"};
     const uint32_t v[] = {
         navi33VramPoolEnabled ? 1u : 0u, navi33VramPoolReady ? 1u : 0u,
         navi33VramPoolError,
@@ -10039,7 +10101,13 @@ void RedNaviProbe::publishNavi33VramPool() {
         static_cast<uint32_t>(navi33VramPoolBytes),
         static_cast<uint32_t>(navi33VramPoolBytes / 4096ull),
         static_cast<uint32_t>(navi33CpuVisible),
-        static_cast<uint32_t>(navi33VramPoolDiscovery)};
+        static_cast<uint32_t>(navi33VramPoolDiscovery),
+        static_cast<uint32_t>(navi33VramPoolBase >> 32),
+        static_cast<uint32_t>(navi33VramPoolBytes >> 32),
+        static_cast<uint32_t>(navi33VramPoolDiscovery >> 32),
+        static_cast<uint32_t>(navi33VramPoolTopFloor),
+        static_cast<uint32_t>(navi33VramPoolTopFloor >> 32),
+        static_cast<uint32_t>(topReserveBytes >> 20)};
     rnPublish(this, "navi33-vram-pool", n, v, sizeof(v) / sizeof(v[0]));
 }
 
@@ -10095,7 +10163,8 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         "bo_count", "bo_cap", "bo_bytes_mib", "bo_budget_mib",
         "host_import_mib", "host_import_budget_mib",
         "host_alloc_fails", "host_import_fails", "vm_unmap_inv_fails",
-        "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages"
+        "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages",
+        "dev_pool_largest_mib", "shared_vram_mib"
     };
     const uint32_t v[] = {
         boCount,
@@ -10109,7 +10178,9 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         vmUnmapInvFails,
         devPool.n,
         static_cast<uint32_t>(devPool.freePages >> 8),
-        devPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(devPool.droppedPages)
+        devPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(devPool.droppedPages),
+        static_cast<uint32_t>(devPool.largestPages() >> 8),
+        static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20)
     };
     rnPublish(this, "navi33-bo-stats", n, v, sizeof(v) / sizeof(v[0]));
 }
@@ -10356,8 +10427,62 @@ void RedNaviProbe::reapIdleNavi33SharedSurfaces() {
     if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !boLock) return;
     RNLockGuard g(boLock);
     if (!sharedSurfaces.count) return;
-    const uint32_t n = sharedSurfaces.reapIdle(rn_now_ns(), [this](int idx) { destroyBoLocked(idx); });
+    auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+    uint32_t n = sharedSurfaces.reapIdle(rn_now_ns(), freeBo);
+    // Keep devPool headroom healthy: if free VRAM drops below 20% or largest contiguous
+    // run drops below 64 MiB, shrink idle staging BOs and evict non-authoritative/video
+    // slots proactively before createVramBo stalls or hits fragmentation failure.
+    const uint64_t totalPages = devPool.totalPages;
+    const uint64_t lowFreePages = totalPages / 5ull;
+    const uint64_t lowLargestPages = 64ull << 8; // 64 MiB in 4 KiB pages
+    if (totalPages && (devPool.freePages < lowFreePages || devPool.largestPages() < lowLargestPages)) {
+        n += sharedSurfaces.shrinkIdleStaging(freeBo);
+        uint32_t evicted = 0u;
+        while (evicted < 32u &&
+               (devPool.freePages < lowFreePages || devPool.largestPages() < lowLargestPages) &&
+               sharedSurfaces.evictOne(2u, freeBo)) {
+            evicted++;
+            n++;
+        }
+    }
     if (n) publishNavi33SharedSurfaces();
+}
+
+bool RedNaviProbe::reclaimNavi33SharedSurfacesForAllocLocked(uint64_t size, uint64_t *outOff) {
+    if (!navi33Card || !navi33SharedSurfaceEnabled || !navi33NativeReady || !outOff || !sharedSurfaces.count)
+        return false;
+    auto freeBo = [this](int idx) { destroyBoLocked(idx); };
+    auto tryAlloc = [this, size, outOff]() -> bool {
+        if (size >= rn_navi33::vm::kHugeBytes && devPool.allocAligned(size, rn_navi33::vm::kHugePages, outOff))
+            return true;
+        if (size >= rn_navi33::vm::kFrag64kBytes && devPool.allocAligned(size, rn_navi33::vm::kFrag64kPages, outOff))
+            return true;
+        return devPool.alloc(size, outOff);
+    };
+    uint32_t touched = sharedSurfaces.reapIdle(rn_now_ns(), freeBo);
+    if (touched && tryAlloc()) {
+        publishNavi33SharedSurfaces();
+        return true;
+    }
+    touched += sharedSurfaces.shrinkIdleStaging(freeBo);
+    if (touched && tryAlloc()) {
+        publishNavi33SharedSurfaces();
+        return true;
+    }
+    bool ok = false;
+    // Progressively evict Tier 0 -> 1 -> 2 (unpublished, host-mirrored, planar video),
+    // falling back to LRU Tier 3 desktop slots only as a last resort before failing OOM.
+    uint32_t totalEvicted = 0u;
+    for (uint32_t tier = 0u; tier <= 3u && totalEvicted < 96u; tier++) {
+        while (totalEvicted < 96u && sharedSurfaces.evictOne(tier, freeBo)) {
+            totalEvicted++;
+            touched++;
+            if (tryAlloc()) { ok = true; break; }
+        }
+        if (ok) break;
+    }
+    if (touched) publishNavi33SharedSurfaces();
+    return ok;
 }
 
 bool RedNaviProbe::tryFastSkipSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &req, uint32_t ownerTag) {
@@ -10465,12 +10590,14 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
             if (slot < 0) return -1;
             uint64_t off = 0;
             bool allocOk = false;
+            // Allocate transient cross-process shared-surface BOs top-down so they
+            // stay segregated from bottom-up long-lived process slabs.
             if (needBytes >= rn_navi33::vm::kHugeBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kHugePages, &off);
+                allocOk = devPool.allocTopDown(needBytes, rn_navi33::vm::kHugePages, &off);
             if (!allocOk && needBytes >= rn_navi33::vm::kFrag64kBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kFrag64kPages, &off);
+                allocOk = devPool.allocTopDown(needBytes, rn_navi33::vm::kFrag64kPages, &off);
             if (!allocOk)
-                allocOk = devPool.alloc(needBytes, &off);
+                allocOk = devPool.allocTopDown(needBytes, 1ull, &off);
             if (!allocOk) return -1;
             if (static_cast<uint32_t>(slot) == boCount) boCount++;
             bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
@@ -10561,11 +10688,11 @@ IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, 
             uint64_t off = 0;
             bool allocOk = false;
             if (needBytes >= rn_navi33::vm::kHugeBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kHugePages, &off);
+                allocOk = devPool.allocTopDown(needBytes, rn_navi33::vm::kHugePages, &off);
             if (!allocOk && needBytes >= rn_navi33::vm::kFrag64kBytes)
-                allocOk = devPool.allocAligned(needBytes, rn_navi33::vm::kFrag64kPages, &off);
+                allocOk = devPool.allocTopDown(needBytes, rn_navi33::vm::kFrag64kPages, &off);
             if (!allocOk)
-                allocOk = devPool.alloc(needBytes, &off);
+                allocOk = devPool.allocTopDown(needBytes, 1ull, &off);
             if (!allocOk) return -1;
             if (static_cast<uint32_t>(slot) == boCount) boCount++;
             bos[slot] = {nullptr, nullptr, 0, needBytes, nullptr, false, nullptr, off, RN_BO_VRAM};
@@ -10985,6 +11112,8 @@ int RedNaviProbe::createVramBo(uint64_t size, bool visible) {
         allocOk = pool.allocAligned(size, rn_navi33::vm::kFrag64kPages, &off);
     if (!allocOk)
         allocOk = pool.alloc(size, &off);
+    if (!allocOk && !visible && navi33Card)
+        allocOk = reclaimNavi33SharedSurfacesForAllocLocked(size, &off);
     if (!allocOk) {
         vramBoRefused(visible ? kVramBoVisPoolFull : kVramBoPoolFull, size, &pool);
         return -1;
@@ -16463,10 +16592,14 @@ void RedNaviProbe::navi33StartMemoryAndP6(Navi33StartCtx &s) {
                 // from at this boot (the signature matched): the memsize
                 // register minus DISCOVERY_TMR_OFFSET.
                 poolInput.discoveryOffset = discoveryOffset;
+                poolInput.reservedTopOffset = stageGeometry.ok()
+                    ? navi33TopVramFloor(stageGeometry.geometry.usableVramBytes)
+                    : 0ull;
                 const auto poolPlan = rn_navi33::vram_pool::inspect(poolInput);
                 navi33VramPoolBase = poolPlan.base;
                 navi33VramPoolBytes = poolPlan.bytes;
                 navi33VramPoolDiscovery = poolInput.discoveryOffset;
+                navi33VramPoolTopFloor = poolInput.reservedTopOffset;
                 navi33VramPoolError = static_cast<uint32_t>(poolPlan.error);
                 publishNavi33VramPool();
 
@@ -21367,9 +21500,11 @@ void RedNaviProbe::navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard
                         devPool.init(navi33VramPoolBase, navi33VramPoolBytes);
                         sharedSurfaces.configureBudget(navi33VramPoolBytes);
                         navi33VramPoolReady = true;
-                        IOLog("RedNavi: Navi33 local VRAM pool: base 0x%llx, %llu MiB\n",
+                        IOLog("RedNavi: Navi33 local VRAM pool: base 0x%llx, end 0x%llx, %llu MiB (top floor 0x%llx)\n",
                               (uint64_t)navi33VramPoolBase,
-                              (uint64_t)(navi33VramPoolBytes >> 20));
+                              (uint64_t)(navi33VramPoolBase + navi33VramPoolBytes),
+                              (uint64_t)(navi33VramPoolBytes >> 20),
+                              (uint64_t)navi33VramPoolTopFloor);
                         // The pool of CPU-visible VRAM (checkpoint 0.0.95):
                         // the parts of the window BAR0 shows that belong to
                         // nobody else. The plan refuses when one of the
@@ -25160,6 +25295,7 @@ void RedNaviProbe::stop(IOService *provider) {
     navi33VramPoolBase = 0;
     navi33VramPoolBytes = 0;
     navi33VramPoolDiscovery = 0;
+    navi33VramPoolTopFloor = 0;
     navi33VramPoolError = 0;
     if (regs) { regs->release(); regs = nullptr; }
     IOService::stop(provider);
