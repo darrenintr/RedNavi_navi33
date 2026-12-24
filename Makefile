@@ -769,6 +769,7 @@ endif
 	python3 -m unittest discover -s tests/host -p navi33_xnu_access_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_identity_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_desktop_admission_audit_test.py
+	python3 -m unittest discover -s tests/host -p rn_discord_krisp_test.py
 	python3 -m unittest discover -s tests/host -p rn_pr_evidence_test.py
 	python3 -m unittest discover -s tests/host -p rn_upstream_intake_test.py
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
