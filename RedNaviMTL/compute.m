@@ -959,6 +959,67 @@ static int rn_iosurface_alive(uint32_t surface_id) {
     return 1;
 }
 
+static uint64_t rn_cf_dict_u64(CFDictionaryRef dict, CFStringRef key) {
+    if (!dict || !key) return 0;
+    CFTypeRef val = CFDictionaryGetValue(dict, key);
+    if (!val || CFGetTypeID(val) != CFNumberGetTypeID()) return 0;
+    uint64_t out = 0;
+    if (!CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &out)) return 0;
+    return out;
+}
+
+// Queries live kernel VRAM headroom and largest contiguous free block from
+// IORegistry (called only every 4 s on the background reclaim timer).
+static int rn_query_vram_pressure(void) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static io_service_t accelSvc = IO_OBJECT_NULL;
+    static io_service_t probeSvc = IO_OBJECT_NULL;
+    os_unfair_lock_lock(&lock);
+    if (accelSvc == IO_OBJECT_NULL)
+        accelSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
+    if (probeSvc == IO_OBJECT_NULL)
+        probeSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+    io_service_t accel = accelSvc;
+    io_service_t probe = probeSvc;
+    if (accel != IO_OBJECT_NULL) IOObjectRetain(accel);
+    if (probe != IO_OBJECT_NULL) IOObjectRetain(probe);
+    os_unfair_lock_unlock(&lock);
+
+    int level = RN_VRAM_PRESSURE_NORMAL;
+    if (accel != IO_OBJECT_NULL) {
+        CFTypeRef statsRef = IORegistryEntryCreateCFProperty(accel, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+        if (statsRef && CFGetTypeID(statsRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef d = (CFDictionaryRef)statsRef;
+            const uint64_t used = rn_cf_dict_u64(d, CFSTR("vramUsedBytes"));
+            const uint64_t freeBytes = rn_cf_dict_u64(d, CFSTR("vramFreeBytes"));
+            const uint64_t total = used + freeBytes;
+            if (total > 0) {
+                if (freeBytes < (total * 12ull) / 100ull) level = RN_VRAM_PRESSURE_CRITICAL;
+                else if (freeBytes < (total * 25ull) / 100ull && level < RN_VRAM_PRESSURE_WARN) level = RN_VRAM_PRESSURE_WARN;
+            }
+        }
+        if (statsRef) CFRelease(statsRef);
+        IOObjectRelease(accel);
+    }
+    if (probe != IO_OBJECT_NULL) {
+        CFTypeRef boRef = IORegistryEntryCreateCFProperty(probe, CFSTR("navi33-bo-stats"), kCFAllocatorDefault, 0);
+        if (boRef && CFGetTypeID(boRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef d = (CFDictionaryRef)boRef;
+            const uint64_t largestMib = rn_cf_dict_u64(d, CFSTR("dev_pool_largest_mib"));
+            const uint64_t freeMib = rn_cf_dict_u64(d, CFSTR("dev_pool_free_mib"));
+            if ((largestMib > 0 && largestMib < 64ull) || (freeMib > 0 && freeMib < 512ull)) {
+                level = RN_VRAM_PRESSURE_CRITICAL;
+            } else if (((largestMib > 0 && largestMib < 128ull) || (freeMib > 0 && freeMib < 1024ull)) &&
+                       level < RN_VRAM_PRESSURE_WARN) {
+                level = RN_VRAM_PRESSURE_WARN;
+            }
+        }
+        if (boRef) CFRelease(boRef);
+        IOObjectRelease(probe);
+    }
+    return level;
+}
+
 static BOOL rn_iosurface_lookup_probe(void) {
     NSDictionary *props = @{
         (__bridge NSString *)kIOSurfaceWidth: @1,
@@ -1016,6 +1077,7 @@ static rn_vk *rn_vk_shared(void) {
             } else {
                 rn_log("IOSurface recycling disabled: IOSurfaceLookup probe failed");
             }
+            rn_vk_set_vram_pressure_fn(rn_query_vram_pressure);
             rn_log("RADV opened: %s", rn_vk_device_name(vk));
         } else rn_log("RADV not available: %s", err);
     });

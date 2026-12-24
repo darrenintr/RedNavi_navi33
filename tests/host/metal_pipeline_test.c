@@ -1137,7 +1137,8 @@ static void test_slab_suballoc(void) {
     // Purging reclaims even the last empty slab.
     assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 3);
 
-    // Device-local images <= RN_VK_IMG_SLAB_MAX sub-allocate from type 0 VRAM slabs.
+    // Device-local images <= RN_VK_IMG_SLAB_MAX sub-allocate from tiered type 0 VRAM slabs
+    // (4 MiB / 16 MiB / 64 MiB) so small persistent textures never pin 64 MiB slabs.
     slabMock.reqSize = 256 * 1024;
     slabMock.reqAlign = 4096;
     rn_vk_image im0 = {.img = (VkImage)(uintptr_t)1, .fmt = VK_FORMAT_B8G8R8A8_UNORM, .viewType = VK_IMAGE_VIEW_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .levels = 1, .layers = 1};
@@ -1145,11 +1146,28 @@ static void test_slab_suballoc(void) {
     VkMemoryRequirements mr0 = {.size = 256 * 1024, .alignment = 4096, .memoryTypeBits = 0x5};
     assert(prepare_image_storage(&svk, &im0, mr0, NULL, 0));
     assert(prepare_image_storage(&svk, &im1, mr0, NULL, 0));
-    assert(slabMock.mems == 4 && slabMock.lastAllocType == 0 && slabMock.lastAllocSize == RN_VK_IMG_SLAB_BYTES);
+    assert(slabMock.mems == 4 && slabMock.lastAllocType == 0 && slabMock.lastAllocSize == RN_VK_IMG_SLAB_SMALL_BYTES);
     assert(im0.slab == im1.slab && im0.slabRegion.offset == 0 && im1.slabRegion.offset == 256 * 1024);
+
+    // Medium (2 MiB) and large (8 MiB) images land in distinct 16 MiB and 64 MiB tiers.
+    VkMemoryRequirements mrMed = {.size = 2u << 20, .alignment = 4096, .memoryTypeBits = 0x5};
+    VkMemoryRequirements mrBig = {.size = 8u << 20, .alignment = 4096, .memoryTypeBits = 0x5};
+    rn_vk_slab *sMed = NULL, *sBig = NULL, *sSmall2 = NULL;
+    rn_heap_region rMed = {0}, rBig = {0}, rSmall2 = {0};
+    assert(slab_alloc(&svk, mrMed, 0, 1, &sMed, &rMed));
+    assert(sMed->size == RN_VK_IMG_SLAB_MED_BYTES && slabMock.lastAllocSize == RN_VK_IMG_SLAB_MED_BYTES);
+    assert(slab_alloc(&svk, mrBig, 0, 1, &sBig, &rBig));
+    assert(sBig->size == RN_VK_IMG_SLAB_BYTES && slabMock.lastAllocSize == RN_VK_IMG_SLAB_BYTES);
+    // Another small image must pack into the existing 4 MiB slab, not the 64 MiB slab.
+    assert(slab_alloc(&svk, mr0, 0, 1, &sSmall2, &rSmall2));
+    assert(sSmall2 == im0.slab && sSmall2->size == RN_VK_IMG_SLAB_SMALL_BYTES);
+
+    slab_free(&svk, sSmall2, &rSmall2);
+    slab_free(&svk, sBig, &rBig);
+    slab_free(&svk, sMed, &rMed);
     slab_free(&svk, im0.slab, &im0.slabRegion);
     slab_free(&svk, im1.slab, &im1.slabRegion);
-    assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == 4);
+    assert(image_cache_purge(&svk) == 1 && slabMock.freedMems == slabMock.mems);
 
     // A normal sweep between bursts must not force another 64 MiB allocation.
     const unsigned before = slabMock.mems;
@@ -1784,17 +1802,36 @@ static void test_bounce_transfer(void) {
     assert(bounceMock.bufToImg == 1 && bounceMock.imgToBuf == 1 &&
            bounceMock.imgCopySrc == staging.buf && bounceMock.imgCopyDst == staging.buf);
 
-    // Default: a nonlocal transfer over 1 MiB uses the device-local bounce buffer, created once.
+    // Default: a nonlocal transfer over 1 MiB uses the tiered device-local bounce buffer (8 MiB for 4 MiB).
     staging.inVram = 0;
     memset(&bounceMock, 0, sizeof(bounceMock));
     transfer_image(&svk, cb, &big, 1);
-    assert(svk.bounce && bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
+    assert(svk.bounce && svk.bounceSize == RN_VK_BOUNCE_SMALL_BYTES && bounceMock.bufferCopies == 1 && bounceMock.bufToImg == 1);
     assert(bounceMock.lastSrc == staging.buf && bounceMock.lastDst == svk.bounce);
     assert(!bounceMock.lastSrcOff && !bounceMock.lastDstOff && bounceMock.lastSize == (VkDeviceSize)(4u << 20));
     assert(bounceMock.imgCopySrc == svk.bounce);
     const unsigned bufs = slabMock.bufs;
     transfer_image(&svk, cb, &big, 1);
     assert(slabMock.bufs == bufs && bounceMock.bufferCopies == 2);
+
+    // Idle reclaim frees bounce buffer after TTL when GPU is idle and allows re-creation.
+    const unsigned freedBeforeBounce = slabMock.freedMems;
+    assert(bounce_reclaim_idle(&svk, svk.bounceLastUseNs + RN_VK_IDLE_STAGE_TTL_NS + 1ull, RN_VK_IDLE_STAGE_TTL_NS) == 1);
+    assert(!svk.bounce && !svk.bounceSize && !svk.bounceTried && slabMock.freedMems == freedBeforeBounce + 1);
+    transfer_image(&svk, cb, &big, 1);
+    assert(svk.bounce && svk.bounceSize == RN_VK_BOUNCE_SMALL_BYTES);
+    // Do not destroy/grow an in-flight bounce buffer before its submission completes.
+    rn_vk_buffer big12Stage = {.buf = (VkBuffer)(uintptr_t)0x5353, .size = 12u << 20};
+    rn_vk_image big12 = {.w = 2048, .h = 1536, .d = 1, .layers = 1, .levels = 1, .texel = 4,
+        .img = (VkImage)(uintptr_t)0x6363, .stage = &big12Stage, .initialized = 1,
+        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+    transfer_image(&svk, cb, &big12, 1);
+    assert(svk.bounce && svk.bounceSize == RN_VK_BOUNCE_SMALL_BYTES);
+    // Once the GPU completes that submission, the larger transfer cleanly grows to 16 MiB.
+    svk.submitted = 1;
+    svk.completed = 1;
+    transfer_image(&svk, cb, &big12, 1);
+    assert(svk.bounce && svk.bounceSize == RN_VK_BOUNCE_MED_BYTES);
 
     // A dirty row range under 1 MiB stays on the direct copy.
     big.dirtyFirst = 100; big.dirtyEnd = 200;
@@ -4157,6 +4194,26 @@ static void test_dynamic_idle_reclaim(void) {
     assert(rn_vk_reclaim_idle(&svk, t0 + RN_VK_IDLE_HOST_IMPORT_TTL_NS + 1000000ULL,
                               RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0) == 1);
     assert(videoRefs == 0 && svk.imageCacheBytes == 0);
+
+    // 8. CRITICAL VRAM pressure (purgeAuxCaches=2) trims duplicate sharedVram backup slots
+    //    on surviving authoritative images while keeping the latest/direct slot and updating imageCacheBytes.
+    rn_vk_image *dupImg = cached_surface(0, 16, 96);
+    dupImg->surfId = 7107u;
+    const size_t dupBaseBytes = dupImg->allocationBytes;
+    dupImg->sharedVram[0] = calloc(1, sizeof(*dupImg->sharedVram[0]));
+    dupImg->sharedVram[1] = calloc(1, sizeof(*dupImg->sharedVram[1]));
+    assert(dupImg->sharedVram[0] && dupImg->sharedVram[1]);
+    dupImg->sharedVram[0]->externalHost = 1;
+    dupImg->sharedVram[1]->externalHost = 1;
+    dupImg->sharedVramBytes[0] = 8u << 20;
+    dupImg->sharedVramBytes[1] = 8u << 20;
+    dupImg->sharedVramNext = 0; // slot 1 is newest (keep), slot 0 is backup (trim)
+    dupImg->sharedVramGen = 42u;
+    rn_vk_image_destroy(&svk, dupImg);
+    assert(svk.imageCacheBytes == dupBaseBytes + (16u << 20));
+    rn_vk_reclaim_idle(&svk, t0 + 1000ULL, 0, 0, 0, 2);
+    assert(!dupImg->sharedVram[0] && dupImg->sharedVram[1] && svk.imageCacheBytes == dupBaseBytes + (8u << 20));
+    assert(image_cache_purge(&svk) >= 1 && svk.imageCacheBytes == 0);
 
     rn_vk_set_surface_alive(NULL);
     pthread_mutex_destroy(&svk.retireLock);

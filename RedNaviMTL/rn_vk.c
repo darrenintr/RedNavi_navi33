@@ -6,6 +6,7 @@
 #define _GNU_SOURCE // glibc exposes Dl_info and dladdr under this feature macro
 #endif
 #include "rn_vk.h"
+#include "../RedNavi/rn_uapi.h"
 #include "rn_shared_direct.h"
 #include "rn_host_import_share.h"
 #include "rn_air.h"
@@ -85,15 +86,19 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_BUF_CACHE_MAX_TOTAL_BYTES (4u << 20)
 #define RN_BIG_BUF_CACHE_MAX_BYTES (64u << 20)
 #define RN_BIG_BUF_CACHE_SLOTS 24
-#define RN_BIG_BUF_CACHE_MAX_TOTAL_BYTES (256u << 20)
+#define RN_BIG_BUF_CACHE_MAX_TOTAL_BYTES (96u << 20)
 #define RN_IMG_MEM_POOL_SLOTS 16
-#define RN_IMG_MEM_POOL_MAX_BYTES (512ull << 20)
+#define RN_IMG_MEM_POOL_MAX_BYTES (128ull << 20)
 #define RN_VK_FENCE_CACHE_COUNT 16
 #define RN_VK_BATCH_POOL_COUNT (RN_VK_FRAME_SLOTS + 2)
 #define RN_VK_RENDER_POOL_DEPTH (RN_VK_FRAME_SLOTS + 1)
 #define RN_VK_COMPUTE_BATCH_POOL_CACHE 8
 #define RN_VK_BUF_SLAB_BYTES (4u << 20)
 #define RN_VK_BUF_SLAB_MAX (512u << 10)
+#define RN_VK_IMG_SLAB_SMALL_BYTES (4u << 20)
+#define RN_VK_IMG_SLAB_SMALL_MAX (1u << 20)
+#define RN_VK_IMG_SLAB_MED_BYTES (16u << 20)
+#define RN_VK_IMG_SLAB_MED_MAX (4u << 20)
 #define RN_VK_IMG_SLAB_BYTES (64u << 20)
 #define RN_VK_IMG_SLAB_MAX (16u << 20)
 #define RN_VK_SLAB_KEEP_EMPTY 1u
@@ -118,16 +123,19 @@ typedef int (*rn_bridge_shared_surface_v2_fn)(const struct rn_uc_shared_surface_
 #define RN_VK_PRESSURE_WARN_IMAGE_TTL_NS (5ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_HOST_TTL_NS  (2ULL * 1000000000ULL)
 #define RN_VK_PRESSURE_WARN_STAGE_TTL_NS (5ULL * 1000000000ULL)
-#define RN_VK_RECLAIM_ALIVE_BATCH     32u
+#define RN_VK_RECLAIM_ALIVE_BATCH     128u
 // The alive check is a kernel call: a scan asks it about at most this many candidates that passed every cheap test.
 #define RN_VK_RECYCLE_LOOKUPS 16
 #define RN_VK_STAGE_POOL_COUNT 24
 #define RN_VK_STAGE_POOL_MIN_BYTES (RN_VK_BUF_SLAB_MAX + 1u)
-#define RN_VK_STAGE_POOL_BYTES (192u << 20)
+#define RN_VK_STAGE_POOL_BYTES (96u << 20)
 #define RN_VK_SAMPLER_CACHE_SLOTS 128
 // Large image transfers run faster through a device-local buffer than straight
-// between host memory and the image. One fixed buffer serves every transfer; it
-// is never resized, so a command buffer in flight cannot lose its backing store.
+// between host memory and the image. Sized dynamically in tiers (8/16/32/64 MiB)
+// and released back to VRAM once idle or under VRAM pressure.
+#define RN_VK_BOUNCE_SMALL_BYTES (8u << 20)
+#define RN_VK_BOUNCE_MED_BYTES (16u << 20)
+#define RN_VK_BOUNCE_LARGE_BYTES (32u << 20)
 #define RN_VK_BOUNCE_BYTES (64u << 20)
 #define RN_VK_BOUNCE_MIN_BYTES (1u << 20)
 #define RN_VK_EXPORT_PITCH_SETS_PER_SLOT 8
@@ -367,6 +375,9 @@ struct rn_vk {
     rn_vk_sampler *samplerCache[RN_VK_SAMPLER_CACHE_SLOTS];
     VkBuffer bounce;
     VkDeviceMemory bounceMemory;
+    VkDeviceSize bounceSize;
+    uint64_t bounceLastUseNs;
+    uint64_t bounceUsedSerial;
     int bounceTried;
     rn_vk_image *imageCache[RN_VK_IMAGE_CACHE_COUNT];
     uint32_t absentSurfaceIds[RN_VK_SURFACE_MISS_SLOTS];
@@ -587,6 +598,7 @@ static int vk_direct_transfer;
 static int vk_surface_recycle;
 static int vk_force_store_proxy;                        // RN_VK_FORCE_STORE_PROXY: a test device that can store sRGB takes the stand-in path all the same
 static _Atomic(rn_vk_surface_alive_fn) surface_alive_fn;
+static _Atomic(rn_vk_vram_pressure_fn) vram_pressure_fn;
 // Explicit cache budget overrides in megabytes (0 = derive from hardware). The
 // budget bounds what the surface image cache pins beyond active use; it is a
 // memory footprint policy, not a correctness mechanism, because allocation
@@ -637,8 +649,8 @@ static void configure_vk_env(void) {
 // properties) at the long-standing defaults; the ceiling keeps large cards
 // from pinning more than the desktop ever needed. Pressure adaptivity comes
 // from the purge-on-failure path, uniformly.
-#define RN_VK_CACHE_HEAP_FRACTION 12
-#define RN_VK_CACHE_CEILING_BYTES (768u << 20)
+#define RN_VK_CACHE_HEAP_FRACTION 24
+#define RN_VK_CACHE_CEILING_BYTES (384u << 20)
 static size_t rn_vk_cache_budget(const VkPhysicalDeviceMemoryProperties *mp, size_t overrideBytes, int stage) {
     if (overrideBytes) return overrideBytes;
     uint64_t deviceLocal = 0;
@@ -923,6 +935,7 @@ struct rn_vk_image {
     uint8_t sharedExportSkip;
     uint8_t sharedExportMisses;
     uint8_t sharedExportHasMissSeed;
+    uint8_t sharedExported;
     uint32_t sharedExportLastMissSeed;
     uint8_t sharedQuerySkip;
     uint8_t sharedQueryMisses;
@@ -3132,8 +3145,20 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                 dispatch_source_set_event_handler(vk->reclaimTimer, ^{
                     if (vk->closing || vk->deviceFailed || vk->quarantined) return;
                     rn_in_reclaim_queue = 1;
-                    rn_vk_reclaim_idle(vk, rn_profile_now(),
-                        RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0);
+                    const rn_vk_vram_pressure_fn pfn = atomic_load_explicit(&vram_pressure_fn, memory_order_acquire);
+                    const int pressure = pfn ? pfn() : RN_VRAM_PRESSURE_NORMAL;
+                    const uint64_t now = rn_profile_now();
+                    if (pressure >= RN_VRAM_PRESSURE_CRITICAL) {
+                        rn_vk_reclaim_idle(vk, now, 0, 0, 0, 2);
+                        (void)reclaim_drain(vk);
+                    } else if (pressure == RN_VRAM_PRESSURE_WARN) {
+                        rn_vk_reclaim_idle(vk, now,
+                            RN_VK_PRESSURE_WARN_IMAGE_TTL_NS, RN_VK_PRESSURE_WARN_HOST_TTL_NS,
+                            RN_VK_PRESSURE_WARN_STAGE_TTL_NS, 1);
+                    } else {
+                        rn_vk_reclaim_idle(vk, now,
+                            RN_VK_IDLE_IMAGE_TTL_NS, RN_VK_IDLE_HOST_IMPORT_TTL_NS, RN_VK_IDLE_STAGE_TTL_NS, 0);
+                    }
                     rn_in_reclaim_queue = 0;
                 });
                 dispatch_resume(vk->reclaimTimer);
@@ -3147,8 +3172,8 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
                     rn_in_reclaim_queue = 1;
                     if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) {
                         // Reclaim all non-authoritative caches, host bindings, staging pools,
-                        // and empty slabs without discarding live GPU-only IOSurface backing.
-                        rn_vk_reclaim_idle(vk, rn_profile_now(), 0, 0, 0, 1);
+                        // idle bounce buffer, backup shared-VRAM slots, and empty slabs.
+                        rn_vk_reclaim_idle(vk, rn_profile_now(), 0, 0, 0, 2);
                         (void)reclaim_drain(vk);
                     } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) {
                         rn_vk_reclaim_idle(vk, rn_profile_now(),
@@ -3646,11 +3671,17 @@ static int slab_take_locked(rn_vk_slab *slab, uint64_t size, uint64_t align, rn_
     return 0;
 }
 
+static uint64_t img_slab_size_for(uint64_t mrSize) {
+    if (mrSize <= RN_VK_IMG_SLAB_SMALL_MAX) return RN_VK_IMG_SLAB_SMALL_BYTES;
+    if (mrSize <= RN_VK_IMG_SLAB_MED_MAX) return RN_VK_IMG_SLAB_MED_BYTES;
+    return RN_VK_IMG_SLAB_BYTES;
+}
+
 static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recover,
     rn_vk_slab **outSlab, rn_heap_region *outRegion) {
     ensure_vk_env();
     const uint64_t maxItem = mapped ? RN_VK_BUF_SLAB_MAX : RN_VK_IMG_SLAB_MAX;
-    const uint64_t slabSize = mapped ? RN_VK_BUF_SLAB_BYTES : RN_VK_IMG_SLAB_BYTES;
+    const uint64_t slabSize = mapped ? RN_VK_BUF_SLAB_BYTES : img_slab_size_for(mr.size);
     if (!vk->slabInit || vk_disable_suballoc || !mr.size || mr.size > maxItem) return 0;
     uint64_t align = mr.alignment ? mr.alignment : 1;
     if (align < 256) align = 256;
@@ -3662,7 +3693,7 @@ static int slab_alloc(rn_vk *vk, VkMemoryRequirements mr, int mapped, int recove
 
     pthread_mutex_lock(&vk->slabLock);
     for (rn_vk_slab *s = vk->slabs; s; s = s->next) {
-        if (s->mapped != mapped || !(mr.memoryTypeBits & (1u << s->type))) continue;
+        if (s->mapped != mapped || s->size != slabSize || !(mr.memoryTypeBits & (1u << s->type))) continue;
         if (slab_take_locked(s, span, align, outRegion)) {
             *outSlab = s;
             pthread_mutex_unlock(&vk->slabLock);
@@ -6240,6 +6271,49 @@ static int image_cache_purge(rn_vk *vk) {
     return had_images || had_stages || had_bufs || had_big_bufs || had_img_mem || had_uploads || purged_slabs || drained;
 }
 
+static int bounce_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t ttlNs);
+
+static void shared_surface_release_id(rn_vk *vk, uint32_t surfId) {
+    if (!vk || !surfId || !vk->bridgeSharedSurfaceV2 || vk->closing || vk->quarantined || vk->deviceFailed)
+        return;
+    struct rn_uc_shared_surface_req_v2 req = {
+        .op = RN_SHARED_SURF_RELEASE,
+        .iosurface_id = surfId,
+    };
+    struct rn_uc_shared_surface_resp_v2 resp = {0};
+    (void)vk->bridgeSharedSurfaceV2(&req, &resp);
+}
+
+static void image_cache_trim_shared_backup_slots(rn_vk *vk) {
+    rn_vk_buffer *toDrop[RN_VK_IMAGE_CACHE_COUNT];
+    unsigned n = 0;
+    pthread_mutex_lock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
+        rn_vk_image *idle = vk->imageCache[i];
+        if (!idle) continue;
+        unsigned liveCount = 0;
+        for (unsigned s = 0; s < RN_VK_SHARED_VRAM_SLOTS; s++)
+            if (idle->sharedVram[s]) liveCount++;
+        if (liveCount <= 1u) continue;
+        // Keep the most recently inserted slot (prior to sharedVramNext) and any
+        // slot referenced by sharedDirectBuf; drop older ping-pong duplicates.
+        const unsigned keepSlot = (idle->sharedVramNext + RN_VK_SHARED_VRAM_SLOTS - 1u) % RN_VK_SHARED_VRAM_SLOTS;
+        for (unsigned s = 0; s < RN_VK_SHARED_VRAM_SLOTS; s++) {
+            if (!idle->sharedVram[s] || s == keepSlot || idle->sharedVram[s] == idle->sharedDirectBuf)
+                continue;
+            toDrop[n++] = idle->sharedVram[s];
+            vk->imageCacheBytes -= idle->sharedVramBytes[s];
+            idle->sharedVram[s] = NULL;
+            idle->sharedVramToken[s] = 0;
+            idle->sharedVramBytes[s] = 0;
+            if (n >= RN_VK_IMAGE_CACHE_COUNT) break;
+        }
+        if (n >= RN_VK_IMAGE_CACHE_COUNT) break;
+    }
+    pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned i = 0; i < n; i++) buffer_destroy_async(vk, toDrop[i]);
+}
+
 // Periodic & memory-pressure dynamic cache shrinker:
 //  1. Probes a bounded batch of cached IOSurfaces outside renderPoolLock and immediately
 //     reaps entries whose backing IOSurface has already been destroyed.
@@ -6296,7 +6370,18 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
                 }
             }
             pthread_mutex_unlock(&vk->renderPoolLock);
+            uint32_t deadSids[RN_VK_RECLAIM_ALIVE_BATCH];
+            unsigned deadSidCount = 0;
             for (unsigned i = 0; i < dn; i++) {
+                const uint32_t deadSid = deadImgs[i]->sharedExported ? deadImgs[i]->surfId : 0u;
+                if (deadSid) {
+                    int dup = 0;
+                    for (unsigned j = 0; j < deadSidCount; j++) {
+                        if (deadSids[j] == deadSid) { dup = 1; break; }
+                    }
+                    if (!dup && deadSidCount < RN_VK_RECLAIM_ALIVE_BATCH)
+                        deadSids[deadSidCount++] = deadSid;
+                }
                 rn_vk_buffer *st = deadImgs[i]->stage;
                 deadImgs[i]->stage = NULL;
                 if (st) st->noCache = 1;
@@ -6304,6 +6389,8 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
                 image_destroy(vk, deadImgs[i]);
                 reclaimed = 1;
             }
+            for (unsigned i = 0; i < deadSidCount; i++)
+                shared_surface_release_id(vk, deadSids[i]);
         }
     }
 
@@ -6424,6 +6511,8 @@ static int rn_vk_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t imageTtlNs,
         if (img_mem_pool_purge(vk)) reclaimed = 1;
         if (upload_cache_purge(vk)) reclaimed = 1;
     }
+    if (bounce_reclaim_idle(vk, nowNs, purgeAuxCaches >= 2 ? 0 : stageTtlNs)) reclaimed = 1;
+    if (purgeAuxCaches >= 2) image_cache_trim_shared_backup_slots(vk);
     if (slab_purge_empty(vk, nowNs, purgeAuxCaches ? 0 : imageTtlNs)) reclaimed = 1;
     return reclaimed;
 }
@@ -7007,6 +7096,9 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
         pthread_mutex_unlock(&vk->renderPoolLock);
     }
     if (recycled) {
+        if (recycled->sharedExported && recycled->surfId)
+            shared_surface_release_id(vk, recycled->surfId);
+        recycled->sharedExported = 0;
         image_destroy_host_buffer_async(vk, recycled, host_import_release(vk, recycled->hostImport));
         buffer_destroy_async(vk, recycled->hostWriteback);
         for (unsigned i = 0; i < RN_VK_SHARED_VRAM_SLOTS; i++) {
@@ -8092,6 +8184,9 @@ int rn_vk_image_scanout_source(const rn_vk_image *img) {
 void rn_vk_set_surface_alive(rn_vk_surface_alive_fn fn) {
     atomic_store_explicit(&surface_alive_fn, fn, memory_order_release);
 }
+void rn_vk_set_vram_pressure_fn(rn_vk_vram_pressure_fn fn) {
+    atomic_store_explicit(&vram_pressure_fn, fn, memory_order_release);
+}
 void rn_vk_recycle_stats(rn_vk *vk, unsigned *images, unsigned *stages) {
     if (!vk) { if (images) *images = 0; if (stages) *stages = 0; return; }
     if (images) *images = (unsigned)atomic_load(&vk->recycledImages);
@@ -8607,6 +8702,7 @@ void rn_vk_image_shared_export_note_result(rn_vk_image *img, int accepted, uint3
         root->sharedExportSkip = 0;
         root->sharedExportMisses = 0;
         root->sharedExportHasMissSeed = 0;
+        root->sharedExported = 1u;
         return;
     }
     root->sharedExportLastMissSeed = seed;
@@ -9586,14 +9682,76 @@ static int fill_writes(rn_vk *vk, const char *stage, unsigned n, const unsigned 
                           bi, ii, views, w, in, nin, out, nout, NULL);
 }
 
-// transfer. Callers hold submitLock. A failed creation is remembered and the
-// direct copy is used from then on.
-static VkBuffer bounce_buffer(rn_vk *vk) {
+static VkDeviceSize bounce_tier_bytes(size_t needBytes) {
+    if (needBytes <= RN_VK_BOUNCE_SMALL_BYTES) return RN_VK_BOUNCE_SMALL_BYTES;
+    if (needBytes <= RN_VK_BOUNCE_MED_BYTES) return RN_VK_BOUNCE_MED_BYTES;
+    if (needBytes <= RN_VK_BOUNCE_LARGE_BYTES) return RN_VK_BOUNCE_LARGE_BYTES;
+    return RN_VK_BOUNCE_BYTES;
+}
+
+static int bounce_reclaim_idle(rn_vk *vk, uint64_t nowNs, uint64_t ttlNs) {
+    if (!vk || vk->closing || vk->quarantined || vk->deviceFailed) return 0;
+    if (pthread_mutex_trylock(&vk->submitLock) != 0) return 0;
+    int freed = 0;
+    if (vk->bounce) {
+        const int expired = (ttlNs == 0) ||
+            (vk->bounceLastUseNs && nowNs > vk->bounceLastUseNs && nowNs - vk->bounceLastUseNs >= ttlNs);
+        if (expired) {
+            pthread_mutex_lock(&vk->renderPoolLock);
+            const unsigned activeSlots = vk->frameSlots;
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            const uint64_t sub = __atomic_load_n(&vk->submitted, __ATOMIC_ACQUIRE);
+            const uint64_t comp = __atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE);
+            if (!activeSlots && sub == comp) {
+                vk->DestroyBuffer(vk->dev, vk->bounce, NULL);
+                if (vk->bounceMemory) vk->FreeMemory(vk->dev, vk->bounceMemory, NULL);
+                vk->bounce = VK_NULL_HANDLE;
+                vk->bounceMemory = VK_NULL_HANDLE;
+                vk->bounceSize = 0;
+                vk->bounceLastUseNs = 0;
+                vk->bounceUsedSerial = 0;
+                vk->bounceTried = 0;
+                freed = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&vk->submitLock);
+    return freed;
+}
+
+// transfer. Callers hold submitLock. Sized dynamically in tiers (8/16/32/64 MiB)
+// and grown only when the GPU is finished with the prior bounce buffer.
+static VkBuffer bounce_buffer_for(rn_vk *vk, size_t needBytes) {
     ensure_vk_env();
-    if (vk->bounce) return vk->bounce;
-    if (!vk->CmdCopyBuffer || vk_direct_transfer || vk->bounceTried || vk->deviceFailed) return VK_NULL_HANDLE;
+    if (!vk->CmdCopyBuffer || vk_direct_transfer || vk->deviceFailed || !needBytes || needBytes > RN_VK_BOUNCE_BYTES)
+        return VK_NULL_HANDLE;
+    if (vk->bounce && vk->bounceSize >= needBytes) {
+        vk->bounceLastUseNs = rn_profile_now();
+        vk->bounceUsedSerial = __atomic_load_n(&vk->submitted, __ATOMIC_RELAXED) + 1;
+        return vk->bounce;
+    }
+    if (vk->bounce) {
+        // Grow only once the GPU has completed all submissions that referenced the smaller buffer.
+        if (vk->quarantined) return VK_NULL_HANDLE;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        const unsigned activeSlots = vk->frameSlots;
+        pthread_mutex_unlock(&vk->renderPoolLock);
+        const uint64_t sub = __atomic_load_n(&vk->submitted, __ATOMIC_ACQUIRE);
+        const uint64_t comp = __atomic_load_n(&vk->completed, __ATOMIC_ACQUIRE);
+        if (activeSlots || sub != comp || comp < vk->bounceUsedSerial) return VK_NULL_HANDLE;
+        vk->DestroyBuffer(vk->dev, vk->bounce, NULL);
+        if (vk->bounceMemory) vk->FreeMemory(vk->dev, vk->bounceMemory, NULL);
+        vk->bounce = VK_NULL_HANDLE;
+        vk->bounceMemory = VK_NULL_HANDLE;
+        vk->bounceSize = 0;
+        vk->bounceLastUseNs = 0;
+        vk->bounceUsedSerial = 0;
+        vk->bounceTried = 0;
+    }
+    if (vk->bounceTried) return VK_NULL_HANDLE;
+    const VkDeviceSize wantBytes = bounce_tier_bytes(needBytes);
     vk->bounceTried = 1;
-    const VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = RN_VK_BOUNCE_BYTES,
+    const VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = wantBytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer buf = VK_NULL_HANDLE;
@@ -9609,6 +9767,9 @@ static VkBuffer bounce_buffer(rn_vk *vk) {
     if (vk->BindBufferMemory(vk->dev, buf, mem, 0) != VK_SUCCESS) goto fail;
     vk->bounce = buf;
     vk->bounceMemory = mem;
+    vk->bounceSize = wantBytes;
+    vk->bounceLastUseNs = rn_profile_now();
+    vk->bounceUsedSerial = __atomic_load_n(&vk->submitted, __ATOMIC_RELAXED) + 1;
     return buf;
 fail:
     if (mem) vk->FreeMemory(vk->dev, mem, NULL);
@@ -9668,7 +9829,7 @@ static void transfer_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, int
                                      root->dirtyRectCount, root->dirtyRects);
             bytes = rectBytes;
         } else if (!stage->inVram && rangeSize >= RN_VK_BOUNCE_MIN_BYTES && rangeOffset + rangeSize <= RN_VK_BOUNCE_BYTES &&
-                   (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE) {
+                   (bounce = bounce_buffer_for(vk, (size_t)(rangeOffset + rangeSize))) != VK_NULL_HANDLE) {
             const VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                 .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -9688,7 +9849,7 @@ static void transfer_image(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *root, int
         image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0);
         VkBuffer bounce = VK_NULL_HANDLE;
         if (!stage->inVram && rangeSize >= RN_VK_BOUNCE_MIN_BYTES && rangeOffset + rangeSize <= RN_VK_BOUNCE_BYTES &&
-            (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE) {
+            (bounce = bounce_buffer_for(vk, (size_t)(rangeOffset + rangeSize))) != VK_NULL_HANDLE) {
             const VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                 .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -12520,12 +12681,12 @@ static int batch_encode_host_copies(rn_vk_render_batch *batch, const rn_vk_host_
         const int wantBounce = !copies[i].source->inVram && pending != NULL &&
             spanBytes >= RN_VK_BOUNCE_MIN_BYTES && spanBytes <= RN_VK_BOUNCE_BYTES;
         if (wantBounce && !bounceChecked) {
-            bounce = bounce_buffer(vk);
+            bounce = bounce_buffer_for(vk, spanBytes);
             bounceChecked = 1;
         }
         rn_bounce_alloc ba = {0, 0};
         if (wantBounce && bounce != VK_NULL_HANDLE &&
-            rn_bounce_suballoc(&bounceCursor, spanBytes, RN_VK_BOUNCE_BYTES, &ba)) {
+            rn_bounce_suballoc(&bounceCursor, spanBytes, (size_t)vk->bounceSize, &ba)) {
             int dupRoot = 0;
             for (unsigned p = 0; p < pendingCount; p++) {
                 if (copies[pending[p].copyIdx].image == root) { dupRoot = 1; break; }
@@ -12880,7 +13041,7 @@ static int batch_export_image(rn_vk_render_batch *batch, rn_vk_image *image, rn_
     const size_t bytes = rowBytes * root->h;
     VkBuffer bounce = VK_NULL_HANDLE;
     const int bounceSized = toHost && bytes >= RN_VK_BOUNCE_MIN_BYTES && bytes <= RN_VK_BOUNCE_BYTES;
-    const int usePackedBounce = bounceSized && pitch == rowBytes && (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE;
+    const int usePackedBounce = bounceSized && pitch == rowBytes && (bounce = bounce_buffer_for(vk, bytes)) != VK_NULL_HANDLE;
     int usePitchedBounce = 0;
     uint32_t rowWords = 0, pitchWords = 0, dstBaseWords = 0, groupsX = 0, groupsY = 0;
     if (!usePackedBounce && bounceSized && pitch != rowBytes &&
@@ -12897,7 +13058,7 @@ static int batch_export_image(rn_vk_render_batch *batch, rn_vk_image *image, rn_
         groupsY = root->h;
         if (groupsX > 0 && groupsY > 0 && dstEndWords <= UINT32_MAX && srcEndWords <= UINT32_MAX &&
             groupsX <= vk->maxComputeGroupCount[0] && groupsY <= vk->maxComputeGroupCount[1] &&
-            (bounce = bounce_buffer(vk)) != VK_NULL_HANDLE && export_pitch_prepare(vk)) {
+            (bounce = bounce_buffer_for(vk, bytes)) != VK_NULL_HANDLE && export_pitch_prepare(vk)) {
             usePitchedBounce = 1;
         }
     }

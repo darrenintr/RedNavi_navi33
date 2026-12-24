@@ -435,6 +435,13 @@ int rn_vk_image_scanout_source(const rn_vk_image *img);
 // NULL (the default) disables recycling; RN_VK_SURFACE_RECYCLE=0 disables it too.
 typedef int (*rn_vk_surface_alive_fn)(uint32_t surface_id);
 void rn_vk_set_surface_alive(rn_vk_surface_alive_fn fn);
+typedef enum {
+    RN_VRAM_PRESSURE_NORMAL = 0,
+    RN_VRAM_PRESSURE_WARN = 1,
+    RN_VRAM_PRESSURE_CRITICAL = 2,
+} rn_vram_pressure;
+typedef int (*rn_vk_vram_pressure_fn)(void);
+void rn_vk_set_vram_pressure_fn(rn_vk_vram_pressure_fn fn);
 // Cumulative counts of recycled cached images and recycled host copies.
 void rn_vk_recycle_stats(rn_vk *vk, unsigned *images, unsigned *stages);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
