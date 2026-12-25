@@ -25,6 +25,7 @@
 #include "../RedNavi/rn_dcn_scanout.h"
 #include "../RedNavi/rn_accel_perf_stats.h"
 #include "rn_accel2_bringup.h"
+#include "rn_accel2_metal_gate.h"
 #include "IOAccelEventMachineFast2.h"
 #include "IOAccelDisplayMachine.h"
 #include "IOAccelDisplayPipe.h"
@@ -653,6 +654,88 @@ static IOService *rnProbeService() {
     if (IOService *found = rnProbeServiceQuiet()) return found;
     if (gProv) rnNote("no RedNaviProbe among the children of the PCI device %p", (void *)gProv);
     return nullptr;
+}
+
+static uint32_t rnReadPciDeviceId(IOService *provider) {
+    if (!provider) return 0u;
+    OSObject *prop = provider->copyProperty("device-id");
+    if (!prop) return 0u;
+    uint32_t pciId = 0u;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        const unsigned len = data->getLength();
+        const uint8_t *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        if (bytes && len >= 2u) {
+            pciId = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8);
+        }
+    } else if (OSNumber *num = OSDynamicCast(OSNumber, prop)) {
+        pciId = num->unsigned32BitValue();
+    }
+    prop->release();
+    return pciId;
+}
+
+static rn_accel2::MetalGateDecision rnCheckNavi33MetalGate(IOService *provider, IOService *knownProbe, bool inProbe) {
+    rn_accel2::MetalGateInput in {};
+    in.pciDeviceId = rnReadPciDeviceId(provider);
+    uint32_t p4 = 0, ladder33 = 0, allowUnready = 0;
+    PE_parse_boot_argn("rednavi_navi33_unsafe_p4", &p4, sizeof(p4));
+    PE_parse_boot_argn("rednavi_ladder33", &ladder33, sizeof(ladder33));
+    PE_parse_boot_argn("rednavi_accel2_allow_unready", &allowUnready, sizeof(allowUnready));
+    in.p4BootArg = (p4 == 1u);
+    in.ladder33BootArg = (ladder33 != 0u);
+    in.allowUnready = (allowUnready == 1u);
+    in.inProbe = inProbe;
+
+    IOService *probeSvc = knownProbe;
+    bool ownedProbe = false;
+    if (!probeSvc && rn_accel2::isNavi33Gated(in) && !in.allowUnready &&
+        !(in.ladder33BootArg && !in.p4BootArg)) {
+        if (provider && provider == gProv) probeSvc = rnProbeServiceQuiet();
+        if (!probeSvc) {
+            OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
+            probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
+            if (match) match->release();
+            ownedProbe = (probeSvc != nullptr);
+        }
+    }
+    in.probePresent = (probeSvc != nullptr);
+    if (probeSvc) {
+        if (OSObject *compObj = probeSvc->copyProperty("navi33-native-compute")) {
+            if (OSDictionary *dict = OSDynamicCast(OSDictionary, compObj)) {
+                in.computeDictPresent = true;
+                if (OSNumber *vn = OSDynamicCast(OSNumber, dict->getObject("verified")))
+                    in.verified = vn->unsigned32BitValue();
+                if (OSNumber *en = OSDynamicCast(OSNumber, dict->getObject("may_expose_queue")))
+                    in.mayExposeQueue = en->unsigned32BitValue();
+            }
+            compObj->release();
+        }
+    }
+    if (ownedProbe) probeSvc->release();
+    return rn_accel2::evaluateNavi33MetalGate(in);
+}
+
+static void rnRecordMetalGateBlocked(IOService *provider, IOService *accel, const char *where,
+                                     rn_accel2::MetalGateDecision decision) {
+    const char *reason = rn_accel2::metalGateReason(decision);
+    IOLog("RedNaviAccel2: fail-closed in %s: %s (staying off Metal/IOAccelerator; use rednavi_accel2_allow_unready=1 only for diagnostics)\n",
+          where, reason);
+    if (gProv && gLogLock && gLog) rnNote("fail-closed in %s: %s", where, reason);
+    if (provider) {
+        if (OSString *s = OSString::withCString(reason)) {
+            provider->setProperty("rednavi-accel2-gate-blocked", s);
+            s->release();
+        }
+    }
+    if (accel) {
+        accel->removeProperty("MetalPluginName");
+        accel->removeProperty("MetalPluginClassName");
+        accel->setProperty("RedNaviMetalGate", 0ULL, 32);
+        if (OSString *s = OSString::withCString(reason)) {
+            accel->setProperty("rednavi-accel2-gate-blocked", s);
+            s->release();
+        }
+    }
 }
 
 // Performance statistics subclass for macOS Activity Monitor (GPU History) and SafeEjectGPU.
@@ -1503,32 +1586,46 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     // once it is. A card that drives the display keeps the early attach: WindowServer decides in its first seconds whether Metal can composite.
     uint32_t fb = 0;
     PE_parse_boot_argn("rednavi_fb", &fb, sizeof(fb));
-    if (!fb && provider) {
+    IOService *probeSvc = nullptr;
+    if (provider) {
         OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
-        IOService *probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
+        probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
         if (match) match->release();
-        if (!probeSvc) {
-            static uint32_t rematchScheduled = 0;
-            if (__atomic_exchange_n(&rematchScheduled, 1u, __ATOMIC_ACQ_REL) == 0u) {
-                provider->retain();
-                thread_call_t rematch = thread_call_allocate([](thread_call_param_t p, thread_call_param_t) {
-                    IOService *pci = static_cast<IOService *>(p);
-                    OSDictionary *m = IOService::serviceMatching("RedNaviProbe");
-                    IOService *svc = m ? IOService::waitForMatchingService(m, 900ULL * 1000000000ULL) : nullptr;
-                    if (m) m->release();
-                    if (svc) { svc->release(); pci->registerService(); }      // matching runs again on the PCI device, and this probe() now accepts
-                    pci->release();
-                }, provider);
-                if (rematch) {
-                    thread_call_enter(rematch);
-                } else {
-                    __atomic_store_n(&rematchScheduled, 0u, __ATOMIC_RELEASE);
-                    provider->release();
-                }
+    }
+    const rn_accel2::MetalGateDecision gateDecision = rnCheckNavi33MetalGate(provider, probeSvc, /*inProbe=*/true);
+    if (rn_accel2::isMetalGateBlocked(gateDecision)) {
+        if (probeSvc) probeSvc->release();
+        rnRecordMetalGateBlocked(provider, nullptr, "probe()", gateDecision);
+        return nullptr;
+    }
+    if (!fb && provider && !probeSvc) {
+        static uint32_t rematchScheduled = 0;
+        if (__atomic_exchange_n(&rematchScheduled, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            provider->retain();
+            thread_call_t rematch = thread_call_allocate([](thread_call_param_t p, thread_call_param_t) {
+                IOService *pci = static_cast<IOService *>(p);
+                OSDictionary *m = IOService::serviceMatching("RedNaviProbe");
+                IOService *svc = m ? IOService::waitForMatchingService(m, 900ULL * 1000000000ULL) : nullptr;
+                if (m) m->release();
+                if (svc) { svc->release(); pci->registerService(); }      // matching runs again on the PCI device, and this probe() now accepts
+                pci->release();
+            }, provider);
+            if (rematch) {
+                thread_call_enter(rematch);
+            } else {
+                __atomic_store_n(&rematchScheduled, 0u, __ATOMIC_RELEASE);
+                provider->release();
             }
-            return nullptr;
         }
-        probeSvc->release();
+        return nullptr;
+    }
+    if (probeSvc) probeSvc->release();
+    if (provider) {
+        if (gateDecision == rn_accel2::MetalGateDecision::AllowOverride) {
+            IOLog("RedNaviAccel2: WARNING: proceeding on Navi 33 via %s\n", rn_accel2::metalGateReason(gateDecision));
+        } else {
+            provider->removeProperty("rednavi-accel2-gate-blocked");
+        }
     }
     if (!gLogLock) gLogLock = IOLockAlloc();
     if (!gXferLock) gXferLock = IOLockAlloc();
@@ -1584,6 +1681,11 @@ static bool rnHasDisplayFb() {
 // IOAccelDisplayPipeCapabilities and AccelCaps. The reference driver publishes them only after the heads are registered and the transactions can be served; start() used to do it, before
 // any pipe existed (bit 5 of rednavi_accel2_exp moves it to the end of the display bring-up).
 static void rnPublishCaps(IOService *a) {
+    const rn_accel2::MetalGateDecision gateDecision = rnCheckNavi33MetalGate(gProv, nullptr, /*inProbe=*/false);
+    if (rn_accel2::isMetalGateBlocked(gateDecision)) {
+        rnRecordMetalGateBlocked(gProv, a, "rnPublishCaps()", gateDecision);
+        return;
+    }
     // A card that drives no display here (neither rednavi_fb=1 nor rednavi_navi33_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
     // accelerator that does, and there is no framebuffer, scanout or timing behind it on such a card (the first run on a Navi 33 froze when the desktop appeared).
     if (!rnHasDisplayFb()) { rnNote("no rednavi_fb=1 or rednavi_navi33_fb=1: no display pipe capabilities published (headless card)"); return; }
@@ -1668,12 +1770,22 @@ static bool rnHeadless() {
 // The display bring-up, in a thread: not in start() or createDisplayPipe, which hold the family's locks while they run.
 static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         rnNote("display bring-up");
+        const bool headless = rnHeadless();
+        const rn_accel2::MetalGateDecision gateDecision = rnCheckNavi33MetalGate(gProv, nullptr, /*inProbe=*/false);
+        if (rn_accel2::isMetalGateBlocked(gateDecision)) {
+            rnRecordMetalGateBlocked(gProv, gSelf, "rnBringUp()", gateDecision);
+            if (gUpLock) {
+                IOLockLock(gUpLock);
+                (void)gBringUp.finishRun(0u, headless);
+                IOLockUnlock(gUpLock);
+            }
+            return;
+        }
         static bool gfxCtrlAttached;
         if (!gfxCtrlAttached) { gfxCtrlAttached = true; attachGraphicsControl(); }
         if (!gRegistered) { gSelf->registerService(); gRegistered = true; rnNote("registerService returned"); }
         // If the framebuffer attached before RedNaviAccel2::start() finished (e.g. Navi 33 rematch),
         // discover it from the PCI subtree now so head 0 is never left unpowered at the splash screen.
-        const bool headless = rnHeadless();
         if (!headless) {
             IOFramebuffer *curFb = nullptr;
             if (gUpLock) IOLockLock(gUpLock);
@@ -1855,8 +1967,7 @@ static void rnMaybeBringUp() {
 // after it; stage 3 and up do it here.
 bool RedNaviAccel2::start(IOService *provider) {
     uint32_t stream = 1, pciID = 0;
-    OSData *device = OSDynamicCast(OSData, provider->getProperty("device-id"));
-    if (device && device->getLength() == sizeof(pciID)) memcpy(&pciID, device->getBytesNoCopy(), sizeof(pciID));
+    pciID = rnReadPciDeviceId(provider);
     PE_parse_boot_argn("rednavi_accel2_wc", &stream, sizeof(stream));
     gStreamScanout = version_major >= 24 && pciID == 0x7480 && stream == 1;
     PE_parse_boot_argn("rednavi_accel2_submit", &gSubmitMode, sizeof(gSubmitMode));
@@ -1874,6 +1985,11 @@ bool RedNaviAccel2::start(IOService *provider) {
         if (match) match->release();
         rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
         if (probeSvc) probeSvc->release();
+    }
+    const rn_accel2::MetalGateDecision startGate = rnCheckNavi33MetalGate(provider, nullptr, /*inProbe=*/false);
+    if (rn_accel2::isMetalGateBlocked(startGate)) {
+        rnRecordMetalGateBlocked(provider, this, "start()", startGate);
+        return false;
     }
     bool ok = IOGraphicsAccelerator2::start(provider);
     rnNote("family start -> %s", ok ? "true" : "false");

@@ -4,6 +4,9 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <os/log.h>
+#endif
 
 // Weak fallback for standalone host tests (rn_caps_test) that do not link rn_air.c.
 // The real plugin links rn_air.c, whose strong rn_air_probe_caps inspects the resolved
@@ -52,6 +55,10 @@ static void rn_caps_init(void) {
         fprintf(stderr, "rn_caps: RADV probed: %s\n", g_caps.probe.device_name);
     } else {
         fprintf(stderr, "rn_caps: RADV probe not available: %s\n", err);
+#ifdef __APPLE__
+        os_log_error(os_log_create("org.rednavi.metal", "plugin"),
+                     "rn_caps: RADV probe not available: %{public}s", err);
+#endif
     }
     const rn_vk_probe_info *p = g_caps.probe_valid ? &g_caps.probe : NULL;
     const uint32_t air_caps = p ? rn_air_probe_caps(NULL) : 0u;

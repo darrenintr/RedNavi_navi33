@@ -9,6 +9,8 @@
 # The kexts are taken from /Users/Shared/rnfb/<name>.kext (staged with rsync by the machine the work is done on). Remove one with: sudo rm -rf /Library/Extensions/<name>.kext, then reboot.
 set -e
 STAGE=${RN_STAGE:-/Users/Shared/rnfb}
+HERE=$(cd "$(dirname "$0")" && pwd)
+VERIFY="$HERE/../tools/rn_verify_navi33_deploy.py"
 REBOOT=0
 if [ "$1" = "-r" ]; then REBOOT=1; shift; fi
 [ $# -gt 0 ] || { echo "usage: sudo sh $0 [-r] RedNaviFB RedNaviAccel2 ..."; exit 2; }
@@ -16,6 +18,9 @@ CHANGED=0
 for N in "$@"; do
   SRC="$STAGE/$N.kext"; DST="/Library/Extensions/$N.kext"
   [ -d "$SRC" ] || { echo "$N: $SRC not found"; exit 1; }
+  if [ "$N" = "RedNaviNavi33P4" ] && [ -f "$VERIFY" ]; then
+    python3 "$VERIFY" --kext "$SRC" || { echo "$N: failed fail-closed deployment verification"; exit 1; }
+  fi
   if [ -f "$DST/Contents/MacOS/$N" ] && cmp -s "$SRC/Contents/MacOS/$N" "$DST/Contents/MacOS/$N" && cmp -s "$SRC/Contents/Info.plist" "$DST/Contents/Info.plist"; then
     echo "$N: already installed and identical, left alone"; continue
   fi

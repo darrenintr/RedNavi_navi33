@@ -254,6 +254,9 @@ $(P4KEXT): $(OUT)/navi33_p4_kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/vc
 	cp "$(RN_FW_MANIFEST)" "$(P4KEXT)/Contents/Resources/firmware-inputs.json"
 	$(call SIGN,$(P4KEXT))
 	@echo "built $(P4KEXT) (P4 EXPERIMENTAL; NOT SAFE TO AUTO-INJECT)"
+ifneq ($(NAVI33_RLC_AUTOLOAD_UNSAFE),1)
+	@echo "WARNING: built WITHOUT NAVI33_RLC_AUTOLOAD_UNSAFE=1 (rlc_autoload_compiled=false); NOT suitable for Metal desktop / useMetal=1"
+endif
 
 navi33-p4: $(P4KEXT)
 
@@ -645,6 +648,8 @@ endif
 	./build/navi33_fb_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/rn_accel2_bringup_test.cpp -o build/rn_accel2_bringup_test
 	./build/rn_accel2_bringup_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/rn_accel2_metal_gate_test.cpp -o build/rn_accel2_metal_gate_test
+	./build/rn_accel2_metal_gate_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_modeset_test.cpp -o build/navi33_modeset_test
 	./build/navi33_modeset_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vbios_display_test.cpp -o build/navi33_vbios_display_test
@@ -775,6 +780,7 @@ endif
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
+	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Fail-closed verifier for Navi 33 P4 kext, Metal bundle, and OpenCore config.plist."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+
+NVRAM_BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+PRIVATE_KEY_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
+RLC_AUTOLOAD_BINARY_MARKER = b"RedNavi: native SMU setup"
+ROOT_CA_AUTHORITY = "Authority=RedNavi Local Root CA"
+
+
+def find_private_keys(root: Path):
+    hits = []
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            if name.lower().endswith(PRIVATE_KEY_SUFFIXES):
+                hits.append(str(Path(dirpath, name).relative_to(root)))
+    return sorted(hits)
+
+
+def run_cmd(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def verify_kext(path: Path, allow_no_rlc_autoload: bool = False, skip_codesign: bool = False):
+    errors = []
+    warnings = []
+    if not path.is_dir():
+        return [f"kext not found: {path}"], warnings
+
+    info_path = path / "Contents" / "Info.plist"
+    if not info_path.is_file():
+        errors.append(f"missing Info.plist: {info_path}")
+        return errors, warnings
+
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except Exception as exc:
+        return [f"invalid Info.plist {info_path}: {exc}"], warnings
+
+    bundle_id = info.get("CFBundleIdentifier")
+    if bundle_id != "org.rednavi.Navi33P4":
+        errors.append(f"unexpected CFBundleIdentifier {bundle_id!r} (expected 'org.rednavi.Navi33P4')")
+
+    keys = find_private_keys(path)
+    if keys:
+        errors.append(f"private key material found inside kext: {', '.join(keys)}")
+
+    binary_path = path / "Contents" / "MacOS" / "RedNaviNavi33P4"
+    binary_data = None
+    if not binary_path.is_file():
+        errors.append(f"missing kext binary: {binary_path}")
+    else:
+        binary_data = binary_path.read_bytes()
+
+    manifest_path = path / "Contents" / "Resources" / "firmware-inputs.json"
+    if not manifest_path.is_file():
+        errors.append(f"missing firmware manifest: {manifest_path}")
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"invalid firmware-inputs.json: {exc}")
+            manifest = None
+        if isinstance(manifest, dict):
+            if manifest.get("schema") != 1:
+                errors.append(f"unexpected firmware manifest schema: {manifest.get('schema')!r}")
+            if manifest.get("firmware_asic") != "navi33":
+                errors.append(f"unexpected firmware_asic: {manifest.get('firmware_asic')!r}")
+            rlc_ok = manifest.get("rlc_autoload_compiled") is True
+            if not rlc_ok and not allow_no_rlc_autoload:
+                errors.append(
+                    "rlc_autoload_compiled is not true; rebuild with "
+                    "`make navi33-p4 NAVI33_RLC_AUTOLOAD_UNSAFE=1` for Metal desktop "
+                    "(or pass --allow-no-rlc-autoload for non-Metal lab builds)"
+                )
+            elif not rlc_ok:
+                warnings.append("rlc_autoload_compiled is false (allowed explicitly)")
+
+    if binary_data is not None and not allow_no_rlc_autoload:
+        if RLC_AUTOLOAD_BINARY_MARKER not in binary_data:
+            errors.append(
+                f"kext binary lacks {RLC_AUTOLOAD_BINARY_MARKER.decode()!r}; "
+                "RN_ENABLE_NAVI33_RLC_AUTOLOAD_UNSAFE was not compiled into the binary"
+            )
+
+    if not skip_codesign:
+        res = run_cmd(["codesign", "--verify", "--strict", str(path)])
+        if res.returncode != 0:
+            errors.append(f"codesign --verify failed for kext: {(res.stderr or res.stdout).strip()}")
+
+    return errors, warnings
+
+
+def verify_bundle(
+    path: Path,
+    require_anchor_ca: bool = False,
+    skip_codesign: bool = False,
+    skip_otool: bool = False,
+):
+    errors = []
+    warnings = []
+    if not path.is_dir():
+        return [f"bundle not found: {path}"], warnings
+
+    info_path = path / "Contents" / "Info.plist"
+    if not info_path.is_file():
+        return [f"missing Info.plist: {info_path}"], warnings
+
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except Exception as exc:
+        return [f"invalid Info.plist {info_path}: {exc}"], warnings
+
+    bundle_id = info.get("CFBundleIdentifier")
+    if bundle_id != "org.rednavi.RedNaviMTLDriver":
+        errors.append(f"unexpected CFBundleIdentifier {bundle_id!r} (expected 'org.rednavi.RedNaviMTLDriver')")
+
+    keys = find_private_keys(path)
+    if keys:
+        errors.append(f"private key material found inside bundle: {', '.join(keys)}")
+
+    exe = path / "Contents" / "MacOS" / "RedNaviMTLDriver"
+    if not exe.is_file():
+        errors.append(f"missing bundle executable: {exe}")
+
+    vk_dir = path / "Contents" / "Resources" / "vk"
+    for req in ("libvulkan_radeon.dylib", "librn_air2spirv.dylib"):
+        p = vk_dir / req
+        if not p.is_file():
+            errors.append(f"missing required Vulkan/translator library: {p}")
+
+    air_manifest = vk_dir / "air-manifest.txt"
+    if not air_manifest.is_file():
+        errors.append(f"missing AIR translator manifest: {air_manifest}")
+
+    dylibs = sorted(vk_dir.glob("*.dylib")) if vk_dir.is_dir() else []
+    if not skip_otool:
+        for dylib in dylibs:
+            res = run_cmd(["otool", "-L", str(dylib)])
+            if res.returncode != 0:
+                errors.append(f"otool -L failed for {dylib.name}: {(res.stderr or res.stdout).strip()}")
+                continue
+            for line in res.stdout.splitlines()[1:]:
+                if "/opt/local/" in line or "/Users/" in line:
+                    errors.append(f"{dylib.name} links external path: {line.strip()}")
+
+    if not skip_codesign:
+        res = run_cmd(["codesign", "--verify", "--deep", "--strict", str(path)])
+        if res.returncode != 0:
+            errors.append(f"codesign --verify --deep --strict failed: {(res.stderr or res.stdout).strip()}")
+        if require_anchor_ca:
+            targets = [path] + dylibs
+            for target in targets:
+                res = run_cmd(["codesign", "-dvvv", str(target)])
+                combined = (res.stdout or "") + "\n" + (res.stderr or "")
+                if res.returncode != 0 or ROOT_CA_AUTHORITY not in combined:
+                    errors.append(f"{target.name} missing full AMFIAnchor chain ({ROOT_CA_AUTHORITY})")
+
+    return errors, warnings
+
+
+def verify_config_plist(path: Path, expect_p4: bool = True):
+    errors = []
+    warnings = []
+    if not path.is_file():
+        return [f"config.plist not found: {path}"], warnings
+
+    try:
+        cfg = plistlib.loads(path.read_bytes())
+    except Exception as exc:
+        return [f"invalid config.plist {path}: {exc}"], warnings
+
+    boot_args = (
+        cfg.get("NVRAM", {})
+        .get("Add", {})
+        .get(NVRAM_BOOT_GUID, {})
+        .get("boot-args", "")
+    )
+    if not isinstance(boot_args, str):
+        errors.append("NVRAM boot-args is not a string")
+        tokens = []
+    else:
+        tokens = boot_args.split()
+
+    token_map = {}
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            token_map[k] = v
+        else:
+            token_map[tok] = ""
+
+    kext_entries = cfg.get("Kernel", {}).get("Add", [])
+    kext_by_path = {}
+    if isinstance(kext_entries, list):
+        for entry in kext_entries:
+            if isinstance(entry, dict) and isinstance(entry.get("BundlePath"), str):
+                kext_by_path[os.path.basename(entry["BundlePath"])] = entry
+
+    if expect_p4:
+        if "rednavi_ladder33" in token_map:
+            errors.append(
+                "boot-args contains legacy rednavi_ladder33="
+                f"{token_map['rednavi_ladder33']}; conflicts with Navi33P4 desktop stack"
+            )
+        if token_map.get("rednavi_navi33_unsafe_p4") != "1":
+            errors.append("boot-args missing rednavi_navi33_unsafe_p4=1")
+        p4_entry = kext_by_path.get("RedNaviNavi33P4.kext")
+        if p4_entry is not None and p4_entry.get("Enabled") is not True:
+            errors.append("Kernel/Add entry RedNaviNavi33P4.kext is not Enabled=true")
+        legacy_entry = kext_by_path.get("RedNavi.kext")
+        if legacy_entry is not None and legacy_entry.get("Enabled") is True:
+            errors.append("Kernel/Add entry RedNavi.kext is Enabled=true (must be disabled with P4)")
+        anchor_entry = kext_by_path.get("AMFIAnchor.kext")
+        if anchor_entry is not None and anchor_entry.get("Enabled") is not True:
+            errors.append("Kernel/Add entry AMFIAnchor.kext is not Enabled=true")
+
+    if token_map.get("rednavi_accel2_force_ready") == "1" and token_map.get("rednavi_mtl_gate") == "2":
+        warnings.append(
+            "rednavi_accel2_force_ready=1 with rednavi_mtl_gate=2: persistent CoreDisplay useMetal=1 "
+            "has no automatic CPU fallback if MetalDevice creation returns nil (keep recovery EFI "
+            "and SSH /Users/Shared/rednavi-off ready)"
+        )
+
+    return errors, warnings
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kext", type=Path, help="Path to RedNaviNavi33P4.kext")
+    parser.add_argument("--bundle", type=Path, help="Path to RedNaviMTLDriver.bundle")
+    parser.add_argument("--config-plist", type=Path, help="Path to OpenCore config.plist")
+    parser.add_argument("--allow-no-rlc-autoload", action="store_true")
+    parser.add_argument("--require-anchor-ca", action="store_true")
+    parser.add_argument("--skip-codesign", action="store_true")
+    parser.add_argument("--skip-otool", action="store_true")
+    args = parser.parse_args(argv)
+
+    if not args.kext and not args.bundle and not args.config_plist:
+        parser.error("specify at least one of --kext, --bundle, or --config-plist")
+
+    all_errors = []
+    all_warnings = []
+
+    if args.kext:
+        errs, warns = verify_kext(
+            args.kext,
+            allow_no_rlc_autoload=args.allow_no_rlc_autoload,
+            skip_codesign=args.skip_codesign,
+        )
+        all_errors.extend(f"[kext] {e}" for e in errs)
+        all_warnings.extend(f"[kext] {w}" for w in warns)
+
+    if args.bundle:
+        errs, warns = verify_bundle(
+            args.bundle,
+            require_anchor_ca=args.require_anchor_ca,
+            skip_codesign=args.skip_codesign,
+            skip_otool=args.skip_otool,
+        )
+        all_errors.extend(f"[bundle] {e}" for e in errs)
+        all_warnings.extend(f"[bundle] {w}" for w in warns)
+
+    if args.config_plist:
+        errs, warns = verify_config_plist(args.config_plist)
+        all_errors.extend(f"[config] {e}" for e in errs)
+        all_warnings.extend(f"[config] {w}" for w in warns)
+
+    for w in all_warnings:
+        print(f"WARN: {w}", file=sys.stderr)
+    for e in all_errors:
+        print(f"FAIL: {e}", file=sys.stderr)
+    if all_errors:
+        return 1
+    print("PASS: Navi 33 deployment checks succeeded.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
