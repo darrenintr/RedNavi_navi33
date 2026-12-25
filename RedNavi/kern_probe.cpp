@@ -1205,7 +1205,8 @@ class RedNaviProbe : public IOService {
     void initPowerManagement(IOService *provider);
     bool drainAllInFlightFences(uint32_t timeoutMs);
     void applyGfxOffAction(rn_navi33::power::GfxOffAction act);
-    IOReturn setNavi33SmuPptLimitLocked(uint32_t watts, uint32_t *appliedOut, bool *timedOut);
+    IOReturn setNavi33SmuPptLimitLocked(uint32_t watts, uint32_t *appliedOut, bool *timedOut,
+                                        int *smuRcOut = nullptr, uint32_t *smuRespOut = nullptr);
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint64_t size, bool writeCombine = false, bool gart = true);
@@ -3737,15 +3738,25 @@ void RedNaviProbe::applyGfxOffAction(rn_navi33::power::GfxOffAction act) {
     }
 }
 
-IOReturn RedNaviProbe::setNavi33SmuPptLimitLocked(uint32_t watts, uint32_t *appliedOut, bool *timedOut) {
+IOReturn RedNaviProbe::setNavi33SmuPptLimitLocked(uint32_t watts, uint32_t *appliedOut, bool *timedOut,
+                                                    int *smuRcOut, uint32_t *smuRespOut) {
     if (appliedOut) *appliedOut = 0u;
     if (timedOut) *timedOut = false;
+    if (smuRcOut) *smuRcOut = 0;
+    if (smuRespOut) *smuRespOut = 0u;
     const uint32_t defaultAcW = navi33SmuStaticTablesCached ? navi33SmuStaticTables.pptLimitAcW : 165u;
     uint32_t validW = 0u;
-    if (!rn_navi33::power::validatePptLimitW(watts, defaultAcW, &validW))
+    if (!rn_navi33::power::validatePptLimitW(watts, defaultAcW, &validW)) {
+        if (smuRcOut) *smuRcOut = -EINVAL;
+        IOLog("RedNavi: SMU SetPptLimit rejected locally req=%uW default_ac=%uW\n", watts, defaultAcW);
         return kIOReturnBadArgument;
+    }
     uint32_t outVal = 0u, resp = 0u;
     const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetPptLimit, validW, &outVal, &resp, 1000000u);
+    if (smuRcOut) *smuRcOut = rc;
+    if (smuRespOut) *smuRespOut = resp;
+    IOLog("RedNavi: SMU SetPptLimit req=%uW valid=%uW default_ac=%uW rc=%d resp=0x%x out=0x%x\n",
+          watts, validW, defaultAcW, rc, resp, outVal);
     if (rc == -ETIMEDOUT) {
         if (timedOut) *timedOut = true;
         navi33SmuBackoff.recordTimeout(rn_now_ns());
@@ -4207,11 +4218,13 @@ IOReturn RedNaviProbe::setNavi33SmuDpmGfxRange(const rn_uc_smu_dpm_set_req &in,
     if (in.flags == RN_SMU_DPM_SET_PPT_LIMIT) {
         uint32_t appliedW = 0u;
         bool timedOut = false;
-        const IOReturn prc = setNavi33SmuPptLimitLocked(in.min_mhz, &appliedW, &timedOut);
+        int smuRc = 0;
+        uint32_t smuResp = 0u;
+        const IOReturn prc = setNavi33SmuPptLimitLocked(in.min_mhz, &appliedW, &timedOut, &smuRc, &smuResp);
         out.applied_min_mhz = appliedW;
         out.applied_max_mhz = appliedW;
-        out.soft_min_rc = (prc == kIOReturnSuccess) ? 0 : -1;
-        out.soft_max_rc = out.soft_min_rc;
+        out.soft_min_rc = (prc == kIOReturnSuccess) ? 0 : static_cast<int32_t>(smuRc);
+        out.soft_max_rc = static_cast<int32_t>(smuResp);
         out.quarantined = timedOut ? 1u : 0u;
         IOLockUnlock(smuTableLock);
         return prc;

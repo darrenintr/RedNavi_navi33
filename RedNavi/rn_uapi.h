@@ -736,7 +736,9 @@ struct rn_uc_smu_telemetry {
 
 // Admin-only live GFXCLK soft min/max, governor, and PPT power limit control (RN_UC_SMU_DPM_SET).
 // 0 for min_mhz or max_mhz restores the hardware DPM min/max or keeps existing governor range.
-// With RN_SMU_DPM_SET_PPT_LIMIT, min_mhz carries the requested PPT power cap in Watts.
+// With RN_SMU_DPM_SET_PPT_LIMIT, min_mhz carries the requested PPT power cap in Watts;
+// resp.soft_min_rc returns the raw SMU errno (0 on success) and resp.soft_max_rc returns
+// the raw PMFW mailbox response (PPSMC_Result_*).
 #define RN_SMU_DPM_SET_GFX_RANGE   1u
 #define RN_SMU_DPM_SET_GOV_ENABLE  2u
 #define RN_SMU_DPM_SET_GOV_DISABLE 3u
