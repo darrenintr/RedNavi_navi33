@@ -1111,22 +1111,24 @@ int rn_wsi_metal_swapchain_acquire_ex(struct rn_wsi_metal_swapchain *swapchain,
 
     uint32_t chosen = find_available_image(swapchain);
     if (chosen == UINT32_MAX && timeout_ns > 0ull) {
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        if (timeout_ns < UINT64_MAX - 1000000000ull) {
-            uint64_t add_sec = timeout_ns / 1000000000ull;
-            uint64_t add_nsec = timeout_ns % 1000000000ull;
-            deadline.tv_sec += (time_t)add_sec;
-            deadline.tv_nsec += (long)add_nsec;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
-        }
+        const uint64_t start_ns = rn_wsi_now_ns();
         while (chosen == UINT32_MAX) {
-            int rc = (timeout_ns == UINT64_MAX)
-                         ? pthread_cond_wait(&swapchain->avail_cond, &swapchain->lock)
-                         : pthread_cond_timedwait(&swapchain->avail_cond, &swapchain->lock, &deadline);
+            int rc = 0;
+            if (timeout_ns == UINT64_MAX) {
+                rc = pthread_cond_wait(&swapchain->avail_cond, &swapchain->lock);
+            } else {
+                const uint64_t elapsed_ns = rn_wsi_now_ns() - start_ns;
+                if (elapsed_ns >= timeout_ns) {
+                    rc = ETIMEDOUT;
+                } else {
+                    const uint64_t rem_ns = timeout_ns - elapsed_ns;
+                    struct timespec rel = {
+                        .tv_sec = (time_t)(rem_ns / 1000000000ull),
+                        .tv_nsec = (long)(rem_ns % 1000000000ull),
+                    };
+                    rc = pthread_cond_timedwait_relative_np(&swapchain->avail_cond, &swapchain->lock, &rel);
+                }
+            }
             if (swapchain->acquire_aborted) {
                 pthread_mutex_unlock(&swapchain->lock);
                 return RN_WSI_OUT_OF_DATE;
@@ -1233,17 +1235,18 @@ int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain)
                 bound_ns = 40000000ull;
             if (bound_ns > 100000000ull)
                 bound_ns = 100000000ull;
-            struct timespec dl;
-            clock_gettime(CLOCK_REALTIME, &dl);
-            dl.tv_sec += (time_t)(bound_ns / 1000000000ull);
-            dl.tv_nsec += (long)(bound_ns % 1000000000ull);
-            if (dl.tv_nsec >= 1000000000L) {
-                dl.tv_sec += 1;
-                dl.tv_nsec -= 1000000000L;
-            }
+            const uint64_t start_ns = rn_wsi_now_ns();
             while (swapchain->vblank_seq <= target_seq &&
                    swapchain->vblank_active && !swapchain->vblank_stopping) {
-                if (pthread_cond_timedwait(&swapchain->vblank_cond, &swapchain->vblank_lock, &dl) == ETIMEDOUT)
+                const uint64_t elapsed_ns = rn_wsi_now_ns() - start_ns;
+                if (elapsed_ns >= bound_ns)
+                    break;
+                const uint64_t rem_ns = bound_ns - elapsed_ns;
+                struct timespec rel = {
+                    .tv_sec = (time_t)(rem_ns / 1000000000ull),
+                    .tv_nsec = (long)(rem_ns % 1000000000ull),
+                };
+                if (pthread_cond_timedwait_relative_np(&swapchain->vblank_cond, &swapchain->vblank_lock, &rel) == ETIMEDOUT)
                     break;
             }
         }
@@ -1431,8 +1434,15 @@ int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
                         };
                         struct rn_wsi_shared_surface_resp_v2 presp;
                         memset(&presp, 0, sizeof(presp));
-                        if (sops.shared_surface_v2(&preq, &presp) == 0 && presp.status != 0u)
+                        if (sops.shared_surface_v2(&preq, &presp) == 0 && presp.status != 0u) {
                             shared_published = true;
+                        } else {
+                            static unsigned pubFailSaid = 0;
+                            const unsigned n = __atomic_fetch_add(&pubFailSaid, 1u, __ATOMIC_RELAXED);
+                            if (n < 4u || (n & (n - 1u)) == 0u)
+                                fprintf(stderr, "rn-wsi: shared surface publish failed for surface %u (status=%u, count=%u)\n",
+                                        surface_id, presp.status, n + 1u);
+                        }
                     }
                 }
             }

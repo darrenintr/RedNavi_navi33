@@ -638,10 +638,16 @@ static MTLIOStatus rn_io_failed(NSError * _Nullable * _Nullable error, NSString 
             if (!flushBatch(&error, @"Metal I/O upload failed")) { status = MTLIOStatusError; break; }
             if (op->kind == RN_IO_OP_WAIT_EVENT) {
                 BOOL signaled = NO;
-                while (![self isCancelled]) {
+                uint64_t waitedMS = 0;
+                const uint64_t kMaxEventWaitMS = 10000;
+                while (![self isCancelled] && waitedMS < kMaxEventWaitMS) {
                     if ([shared waitFor:op->eventValue timeoutMS:25]) { signaled = YES; break; }
+                    waitedMS += 25;
                 }
-                if (!signaled) status = MTLIOStatusCancelled;
+                if (!signaled) {
+                    if ([self isCancelled]) status = MTLIOStatusCancelled;
+                    else status = rn_io_failed(&error, @"Timed out waiting for Metal I/O shared event", ETIMEDOUT);
+                }
             } else {
                 [shared signalValueAtLeast:op->eventValue];
             }
@@ -757,6 +763,8 @@ static MTLIOStatus rn_io_failed(NSError * _Nullable * _Nullable error, NSString 
             *(uint32_t *)ptr = (uint32_t)status;
             if (ensureBlit())
                 [batchBlit copyFromBuffer:(id)stage sourceOffset:stageOff toBuffer:(id)dest destinationOffset:w->offset size:sizeof(uint32_t)];
+            else if (!writeError)
+                (void)rn_io_failed(&writeError, @"Metal I/O status blit failed", 0);
         }
         if (batchCmd && !flushBatch(&writeError, @"Metal I/O status upload failed")) {
             // error captured in writeError

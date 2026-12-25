@@ -389,8 +389,9 @@ struct rn_vk_video_session {
     rn_video_shared_vram_entry_t shared_vram_cache[RN_VIDEO_SHARED_VRAM_CACHE_MAX];
     size_t                shared_vram_cache_bytes;
     uint64_t              shared_vram_tick;
-    uint32_t              shared_surf_ids[256];
+    uint32_t             *shared_surf_ids;
     uint32_t              shared_surf_id_count;
+    uint32_t              shared_surf_id_cap;
 };
 
 // RN_PROFILE_VIDEO_XFER=1: per-session host wall times, not GPU timestamps.
@@ -1370,7 +1371,10 @@ static void rn_video_shared_surfaces_release_locked(rn_vk_video_session_t *s) {
         memset(&resp, 0, sizeof(resp));
         (void)ctx->bridge_shared_surface_v2(&req, &resp);
     }
+    free(s->shared_surf_ids);
+    s->shared_surf_ids = NULL;
     s->shared_surf_id_count = 0;
+    s->shared_surf_id_cap = 0;
 }
 
 static void rn_video_track_shared_surface_locked(rn_vk_video_session_t *s, uint32_t iosurface_id) {
@@ -1378,9 +1382,15 @@ static void rn_video_track_shared_surface_locked(rn_vk_video_session_t *s, uint3
     for (uint32_t i = 0; i < s->shared_surf_id_count; i++) {
         if (s->shared_surf_ids[i] == iosurface_id) return;
     }
-    if (s->shared_surf_id_count < (uint32_t)(sizeof(s->shared_surf_ids) / sizeof(s->shared_surf_ids[0]))) {
-        s->shared_surf_ids[s->shared_surf_id_count++] = iosurface_id;
+    if (s->shared_surf_id_count == s->shared_surf_id_cap) {
+        const uint32_t next_cap = s->shared_surf_id_cap ? s->shared_surf_id_cap * 2u : 256u;
+        if (next_cap <= s->shared_surf_id_cap || next_cap > 65536u) return;
+        uint32_t *grown = (uint32_t *)realloc(s->shared_surf_ids, (size_t)next_cap * sizeof(uint32_t));
+        if (!grown) return;
+        s->shared_surf_ids = grown;
+        s->shared_surf_id_cap = next_cap;
     }
+    s->shared_surf_ids[s->shared_surf_id_count++] = iosurface_id;
 }
 
 static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
@@ -2400,8 +2410,10 @@ static int rn_vk_video_transfer_picture_impl(rn_vk_video_picture_t *picture,
         }
     }
     if (has_vram) {
-        (void)rn_video_copy_hwframe_multi_locked(s, hw, out->width, out->height, depth,
-                                                 NULL, NULL, &vy, &vuv);
+        const int vrc = rn_video_copy_hwframe_multi_locked(s, hw, out->width, out->height, depth,
+                                                           NULL, NULL, &vy, &vuv);
+        if (vrc != 0)
+            fprintf(stderr, "rednavi-video: VRAM-only mirror retry failed (rc=%d)\n", vrc);
     }
 
     // Fallback: FFmpeg av_hwframe_transfer_data into session's dedicated xfer_sw_frame.

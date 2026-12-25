@@ -2355,8 +2355,10 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
         } else {
             c->pfnResetFences(c->device, 1u, &slot->tx_fence);
             if (c->pfnQueueSubmit(c->transfer_queue, 1u, &tx_sub, slot->tx_fence) != VK_SUCCESS) return -EIO;
-            if (c->pfnWaitForFences(c->device, 1u, &slot->tx_fence, VK_TRUE, 5000000000ull) != VK_SUCCESS)
+            if (c->pfnWaitForFences(c->device, 1u, &slot->tx_fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+                s->timed_out = true;
                 return -ETIMEDOUT;
+            }
         }
 
         c->pfnResetCmdBuf(slot->enc_cmd, 0);
@@ -2978,6 +2980,11 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
             s->reorder_buf[b_cnt].yuv_data = NULL;
             if (enqueue_pending_frame(s, &plans[0], last.yuv_data, last.pts,
                                       next_reordered_dts(s, last.pts)) != 0) {
+                for (uint32_t j = 0; j < b_cnt; j++) {
+                    release_yuv_buf(s, s->reorder_buf[j].yuv_data);
+                    s->reorder_buf[j].yuv_data = NULL;
+                }
+                s->reorder_count = 0u;
                 release_yuv_buf(s, anchor_yuv);
                 return -ENOSPC;
             }
@@ -2987,6 +2994,11 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
                 s->reorder_buf[i].yuv_data = NULL;
                 if (enqueue_pending_frame(s, &plans[1u + i], byuv, bpts,
                                           next_reordered_dts(s, bpts)) != 0) {
+                    for (uint32_t j = i + 1u; j < b_cnt; j++) {
+                        release_yuv_buf(s, s->reorder_buf[j].yuv_data);
+                        s->reorder_buf[j].yuv_data = NULL;
+                    }
+                    s->reorder_count = 0u;
                     release_yuv_buf(s, anchor_yuv);
                     return -ENOSPC;
                 }
@@ -3015,8 +3027,14 @@ static int flush_reorder_group(rn_vk_venc_session_t *s, uint8_t *anchor_yuv, int
         const int64_t bpts = s->reorder_buf[i].pts;
         s->reorder_buf[i].yuv_data = NULL;
         if (enqueue_pending_frame(s, &plans[1u + i], byuv, bpts,
-                                  next_reordered_dts(s, bpts)) != 0)
+                                  next_reordered_dts(s, bpts)) != 0) {
+            for (uint32_t j = i + 1u; j < b_cnt; j++) {
+                release_yuv_buf(s, s->reorder_buf[j].yuv_data);
+                s->reorder_buf[j].yuv_data = NULL;
+            }
+            s->reorder_count = 0u;
             return -ENOSPC;
+        }
     }
     s->reorder_count = 0u;
     return 0;

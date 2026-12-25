@@ -1143,6 +1143,11 @@ static u32 gMappedQueue = 3;           // queue index (ME 1, pipe 0) of the mapp
 static const u32 kMappedDoorbellDword = 8;
 static u32 gMappedDoorbell = kMappedDoorbellDword;   // doorbell dword of the mapped queue: 8 through the KIQ, in the user queue range (26..276) for a MES process queue
 static IOLock *gSubmitLock;             // one writer at a time on the compute ring, its wptr and the doorbell (user clients, the watch timer)
+static IOLock *gGfxSubmitLock;          // one writer at a time on the graphics ring, its wptr, last VMID and doorbell
+static IOLock *gSdmaSubmitLock;         // one writer at a time on the SDMA ring, its wptr, fence seq and doorbell
+static IOLock *gMesLock;                // leaf lock serializing mesSendLate() access to gMesCtx and the scheduler ring
+static IOLock *gSafeModeLock;           // leaf lock guarding refcounted RLC safe-mode transitions
+static u32 gSafeModeDepth;
 static u32 gComputeWptr;                // running write pointer of the compute queue, in dwords
 static bool gNavi33IrqOwned = false;     // the driver owns the interrupt of the compute queue: the fence of a job asks for it
 static volatile u8 *gDoorbellBase;      // mapped doorbell BAR, or null for plain register submission
@@ -1906,12 +1911,20 @@ u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ring, u64 shaderVa) {
 
 int rn_compute_lock_init(void) {
     if (!gSubmitLock) gSubmitLock = IOLockAlloc();
+    if (!gGfxSubmitLock) gGfxSubmitLock = IOLockAlloc();
+    if (!gSdmaSubmitLock) gSdmaSubmitLock = IOLockAlloc();
+    if (!gMesLock) gMesLock = IOLockAlloc();
+    if (!gSafeModeLock) gSafeModeLock = IOLockAlloc();
     if (!gFlushLock) gFlushLock = IOLockAlloc();
-    return gSubmitLock && gFlushLock ? 0 : -ENOMEM;
+    return gSubmitLock && gGfxSubmitLock && gSdmaSubmitLock && gMesLock && gSafeModeLock && gFlushLock ? 0 : -ENOMEM;
 }
 
 void rn_compute_lock_free(void) {
     if (gSubmitLock) { IOLockFree(gSubmitLock); gSubmitLock = nullptr; }
+    if (gGfxSubmitLock) { IOLockFree(gGfxSubmitLock); gGfxSubmitLock = nullptr; }
+    if (gSdmaSubmitLock) { IOLockFree(gSdmaSubmitLock); gSdmaSubmitLock = nullptr; }
+    if (gMesLock) { IOLockFree(gMesLock); gMesLock = nullptr; }
+    if (gSafeModeLock) { IOLockFree(gSafeModeLock); gSafeModeLock = nullptr; }
     if (gFlushLock) { IOLockFree(gFlushLock); gFlushLock = nullptr; }
 }
 
@@ -1971,7 +1984,7 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
         u32 spins = 0, rptr = read(ringOff + 0x1000);
         if (gMappedUsesMes && gMesMemoryError != rn_mes::Error::Ok) return -EIO;
         while (n > mmask - ((w - rptr) & mmask)) {
-            if (spins++ == 0) gRingFullWaits++;
+            if (spins++ == 0) __atomic_fetch_add(&gRingFullWaits, 1u, __ATOMIC_RELAXED);
             if (spins > 200000) return -EAGAIN;                                 // about 2 s without the read position moving: the queue is not draining; nothing was written
             udelay(10);
             const u32 now = read(ringOff + 0x1000);
@@ -2009,12 +2022,21 @@ int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ri
 }
 
 void rn_gc_safe_mode(struct rn_device *adev, int enter) {
-    if (!enter) { WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK); return; }
-    WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK | (1u << RLC_SAFE_MODE__MESSAGE__SHIFT));
-    for (int i = 0; i < 100000; i++) {                                       // the RLC clears CMD when the GC is awake
-        if (!(RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK)) break;
-        udelay(1);
+    if (gSafeModeLock) IOLockLock(gSafeModeLock);
+    if (!enter) {
+        if (gSafeModeDepth > 0) gSafeModeDepth--;
+        if (gSafeModeDepth == 0) WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK);
+        if (gSafeModeLock) IOLockUnlock(gSafeModeLock);
+        return;
     }
+    if (gSafeModeDepth++ == 0) {
+        WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK | (1u << RLC_SAFE_MODE__MESSAGE__SHIFT));
+        for (int i = 0; i < 100000; i++) {                                       // the RLC clears CMD when the GC is awake
+            if (!(RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK)) break;
+            udelay(1);
+        }
+    }
+    if (gSafeModeLock) IOLockUnlock(gSafeModeLock);
 }
 
 void rn_compute_diag(struct rn_device *adev, u32 out[11]) {
@@ -2038,7 +2060,7 @@ void rn_compute_ring_state(struct rn_device *adev, u32 out[4]) {
     out[0] = gMapped ? (gMappedUsesMes ? mesRd32(adev, gMappedRingOff + 0x1000) : rn_vram_rd32(adev, gMappedRingOff + 0x1000)) : 0;       // rptr write-back word of the mapped queue
     out[1] = gMapped ? (gMappedUsesMes ? mesRd32(adev, gMappedRingOff + 0x1008) : rn_vram_rd32(adev, gMappedRingOff + 0x1008)) : 0;       // wptr word
     out[2] = gMappedWptr;
-    out[3] = gRingFullWaits;
+    out[3] = __atomic_load_n(&gRingFullWaits, __ATOMIC_RELAXED);
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
 }
 
@@ -2507,51 +2529,60 @@ struct MesSendDetail {
 // One scheduler frame after boot, as the sendFrame of rn_mes_start does it: the frame, then QUERY_SCHEDULER_STATUS whose fence proves the scheduler got through it.
 static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff, u32 *apiStatus, MesSendDetail *detail = nullptr) {
     if (apiStatus) *apiStatus = 0;
+    if (detail) memset(detail, 0, sizeof(*detail));
+    // Leaf lock: callers arrive holding different outer locks (boLock, queueLock,
+    // per-engine submit locks, or none). Protect gMesCtx.seq/schedWptr and the
+    // shared apiStatusOff/ringFenceOff mailbox words from interleaved updates.
+    if (gMesLock) IOLockLock(gMesLock);
+    bool ok = false;
     if (detail) {
-        memset(detail, 0, sizeof(*detail));
         detail->ctxValid = gMesCtx.valid ? 1u : 0u;
         detail->memValid = gMesMemory.valid() ? 1u : 0u;
     }
-    if (!gMesCtx.valid || !frame || !apiStatus || statusDwordOff > API_FRAME_SIZE_IN_DWORDS - 4 ||
-        !gDoorbellBase || gMesMemoryError != rn_mes::Error::Ok || !gMesMemory.valid()) return false;
-    u32 *f = static_cast<u32 *>(frame);
-    const u64 stAddr = mesGpuAddress(gMesCtx.apiStatusOff, 8, 8);
-    f[statusDwordOff] = lower_32_bits(stAddr); f[statusDwordOff + 1] = upper_32_bits(stAddr);
-    f[statusDwordOff + 2] = 1; f[statusDwordOff + 3] = 0;
-    mesWr32(adev, gMesCtx.apiStatusOff, 0); mesWr32(adev, gMesCtx.apiStatusOff + 4, 0);
-    if (detail) detail->fenceBefore = mesRd32(adev, gMesCtx.ringFenceOff);
-    const u32 seq = ++gMesCtx.seq;
-    if (detail) detail->seq = seq;
-    union MESAPI__QUERY_MES_STATUS q;
-    memset(&q, 0, sizeof(q));
-    q.header.type = MES_API_TYPE_SCHEDULER;
-    q.header.opcode = MES_SCH_API_QUERY_SCHEDULER_STATUS;
-    q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
-    q.api_status.api_completion_fence_addr = mesGpuAddress(gMesCtx.ringFenceOff, 8, 8);
-    q.api_status.api_completion_fence_value = seq;
-    const bool frameSent = mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, f, API_FRAME_SIZE_IN_DWORDS);
-    const bool querySent = frameSent && mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, reinterpret_cast<const u32 *>(&q), API_FRAME_SIZE_IN_DWORDS);
-    if (detail) {
-        detail->frameSubmitted = frameSent ? 1u : 0u;
-        detail->querySubmitted = querySent ? 1u : 0u;
+    if (gMesCtx.valid && frame && apiStatus && statusDwordOff <= API_FRAME_SIZE_IN_DWORDS - 4 &&
+        gDoorbellBase && gMesMemoryError == rn_mes::Error::Ok && gMesMemory.valid()) {
+        u32 *f = static_cast<u32 *>(frame);
+        const u64 stAddr = mesGpuAddress(gMesCtx.apiStatusOff, 8, 8);
+        f[statusDwordOff] = lower_32_bits(stAddr); f[statusDwordOff + 1] = upper_32_bits(stAddr);
+        f[statusDwordOff + 2] = 1; f[statusDwordOff + 3] = 0;
+        mesWr32(adev, gMesCtx.apiStatusOff, 0); mesWr32(adev, gMesCtx.apiStatusOff + 4, 0);
+        if (detail) detail->fenceBefore = mesRd32(adev, gMesCtx.ringFenceOff);
+        const u32 seq = ++gMesCtx.seq;
+        if (detail) detail->seq = seq;
+        union MESAPI__QUERY_MES_STATUS q;
+        memset(&q, 0, sizeof(q));
+        q.header.type = MES_API_TYPE_SCHEDULER;
+        q.header.opcode = MES_SCH_API_QUERY_SCHEDULER_STATUS;
+        q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        q.api_status.api_completion_fence_addr = mesGpuAddress(gMesCtx.ringFenceOff, 8, 8);
+        q.api_status.api_completion_fence_value = seq;
+        const bool frameSent = mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, f, API_FRAME_SIZE_IN_DWORDS);
+        const bool querySent = frameSent && mesRingSubmit(adev, gMesCtx.schedOff, kSchedRingBytes, 1, 0, gMesCtx.schedOff + 0x1008, kMesSchedDoorbell, &gMesCtx.schedWptr, reinterpret_cast<const u32 *>(&q), API_FRAME_SIZE_IN_DWORDS);
+        if (detail) {
+            detail->frameSubmitted = frameSent ? 1u : 0u;
+            detail->querySubmitted = querySent ? 1u : 0u;
+        }
+        if (frameSent && querySent) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            // Poll at 2 us for the first 200 us, then 10 us up to 2 ms, then 1 ms up to 2 s
+            // so routine MES VM invalidations complete in single-digit microseconds.
+            for (int i = 0; i < 2278; i++) {
+                const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
+                if (gMesMemoryError != rn_mes::Error::Ok) break;
+                if (fence >= seq) break;
+                if (i < 100) udelay(2);
+                else if (i < 280) udelay(10);
+                else msleep(1);
+                if (detail) detail->polls = (u32)(i + 1);
+            }
+            *apiStatus = mesRd32(adev, gMesCtx.apiStatusOff);
+            const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
+            if (detail) detail->fenceAfter = fence;
+            ok = gMesMemoryError == rn_mes::Error::Ok && fence >= seq && *apiStatus != 0;
+        }
     }
-    if (!frameSent || !querySent) return false;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    // Poll at 2 us for the first 200 us, then 10 us up to 2 ms, then 1 ms up to 2 s
-    // so routine MES VM invalidations complete in single-digit microseconds.
-    for (int i = 0; i < 2278; i++) {
-        const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
-        if (gMesMemoryError != rn_mes::Error::Ok) return false;
-        if (fence >= seq) break;
-        if (i < 100) udelay(2);
-        else if (i < 280) udelay(10);
-        else msleep(1);
-        if (detail) detail->polls = (u32)(i + 1);
-    }
-    *apiStatus = mesRd32(adev, gMesCtx.apiStatusOff);
-    const u32 fence = mesRd32(adev, gMesCtx.ringFenceOff);
-    if (detail) detail->fenceAfter = fence;
-    return gMesMemoryError == rn_mes::Error::Ok && fence >= seq && *apiStatus != 0;
+    if (gMesLock) IOLockUnlock(gMesLock);
+    return ok;
 }
 
 // Asks the GFX firmware to invalidate the TLB of one VMID, the way Linux
@@ -4039,7 +4070,7 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
     if (!gGfxBlk || !gDoorbellBase) return -ENODEV;
     if (!gMesMemory.valid() || gMesMemoryError != rn_mes::Error::Ok) return -EIO;
     if (!count || count > 8) return -EINVAL;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockLock(gGfxSubmitLock);
     u32 pk[64];                                    // the chain: one INDIRECT_BUFFER packet (3 dwords) per IB
     u32 n = 0;
     // What amdgpu_ib_schedule sends for a job on the graphics ring: FRAME_CONTROL start, CONTEXT_CONTROL (load enable, plus the load flags when the context changed since the
@@ -4070,7 +4101,7 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
     u32 spins = 0, rptr = mesRd32(adev, gGfxBlk + 0x1000);
     if (gMesMemoryError != rn_mes::Error::Ok) rc = -EIO;
     while (rc == 0 && n > mask - ((gGfxWptr - rptr) & mask)) {             // the ring is never filled completely, a full ring would look empty
-        if (spins++ == 0) gRingFullWaits++;
+        if (spins++ == 0) __atomic_fetch_add(&gRingFullWaits, 1u, __ATOMIC_RELAXED);
         if (spins > 200000) { rc = -EAGAIN; break; }
         udelay(10);
         const u32 now = mesRd32(adev, gGfxBlk + 0x1000);
@@ -4079,14 +4110,14 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
     }
     if (rc == 0 && !gfxRingEmit(adev, pk, n)) rc = gDoorbellBase ? -EIO : -ENODEV;
     if (rc == 0) gGfxLastVmid = vmid;
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockUnlock(gGfxSubmitLock);
     return rc;
 }
 
 void rn_gfx_invalidate_vmid_ctx(u32 vmid) {
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockLock(gGfxSubmitLock);
     if (gGfxLastVmid == vmid) gGfxLastVmid = 0xffffffffu;
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockUnlock(gGfxSubmitLock);
 }
 
 // Does the graphics queue run what it is given? The scratch register ring test of Linux.
@@ -4167,9 +4198,9 @@ out:
 }
 
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockLock(gGfxSubmitLock);
     const int rc = rn_gfx_queue_reset_locked(adev, info);
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gGfxSubmitLock) IOLockUnlock(gGfxSubmitLock);
     return rc;
 }
 
@@ -4279,7 +4310,8 @@ static int sdmaRingEmit(struct rn_device *adev, struct rn_navi33_sdma_queue *q, 
     u32 spins = 0;
     u32 rptrDw = static_cast<u32>(rptrFromBytes(*rptrMem));
     while (total > mask - ((q->wptr_dwords - rptrDw) & mask)) {
-        if (++spins > 200000u) return -EAGAIN;
+        if (spins++ == 0) __atomic_fetch_add(&gRingFullWaits, 1u, __ATOMIC_RELAXED);
+        if (spins > 200000u) return -EAGAIN;
         udelay(10);
         const u32 now = static_cast<u32>(rptrFromBytes(*rptrMem));
         if (now != rptrDw) { rptrDw = now; spins = 1u; }
@@ -4312,7 +4344,7 @@ int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue
     q->fence_seq = 0;
     memset(const_cast<u32 *>(q->workspace_cpu), 0, kTotalWorkspaceBytes);
 
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockLock(gSdmaSubmitLock);
     int rc = -EIO;
     rn_gc_safe_mode(adev, 1);
 
@@ -4396,14 +4428,14 @@ int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue
     rc = 0;
 out:
     rn_gc_safe_mode(adev, 0);
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock);
     return rc;
 }
 
 void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_queue *q) {
     using namespace rn_navi33::sdma;
     if (!adev || !q || !q->active) return;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockLock(gSdmaSubmitLock);
     if (gMesCtx.valid && gMesMemory.valid() && gMesMemoryError == rn_mes::Error::Ok) {
         rn_gc_safe_mode(adev, 1);
         union MESAPI__REMOVE_QUEUE r;
@@ -4421,7 +4453,7 @@ void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_qu
         rn_gc_safe_mode(adev, 0);
     }
     q->active = 0;
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock);
 }
 
 int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
@@ -4432,7 +4464,7 @@ int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue
     u32 seq = 0;
     volatile u32 *fenceCpu = nullptr;
     int rc = 0;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockLock(gSdmaSubmitLock);
     {
         u32 pk[64];
         const u32 nFill = buildConstFill(pk, 56u, RN_VRAM_MC_BASE + vram_offset, value, bytes);
@@ -4445,9 +4477,9 @@ int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue
         rc = sdmaRingEmit(adev, q, pk, nFill + nFence);
     }
 out_unlock:
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock);
     if (rc == 0 && fenceCpu) {
-        // Wait for the SDMA fence OUTSIDE gSubmitLock so GFX/Compute submissions
+        // Wait for the SDMA fence OUTSIDE gSdmaSubmitLock so GFX/Compute submissions
         // (especially WindowServer 100 Hz compositing) never stall behind VRAM clears.
         const u64 startNs = rn_now_ns();
         const u64 limitNs = 2000ull * 1000000ull; // up to 2 s for 2 GiB VRAM zeroing
@@ -4469,29 +4501,29 @@ int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue
     if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
     if (!ib_va || (ib_va & 31ull) || !ib_dwords || !fence_va || (fence_va & 3ull) || vmid > 15u)
         return -EINVAL;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockLock(gSdmaSubmitLock);
     u32 pk[24];
     u32 n = 0;
     const u32 alignNops = ibAlignNops(q->wptr_dwords);
     for (u32 i = 0; i < alignNops; i++) pk[n++] = kOpNop;
     const u32 ibN = buildIndirectBuffer(pk + n, 24u - n, vmid, ib_va, ib_dwords,
                                         q->workspace_gpu_va + kCsaOffset);
-    if (!ibN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    if (!ibN) { if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock); return -EINVAL; }
     n += ibN;
     const u32 fnN = buildFence(pk + n, 24u - n, fence_va, fence_value, interrupt != 0);
-    if (!fnN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    if (!fnN) { if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock); return -EINVAL; }
     n += fnN;
     const int rc = sdmaRingEmit(adev, q, pk, n);
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (gSdmaSubmitLock) IOLockUnlock(gSdmaSubmitLock);
     return rc;
 }
 
-int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
-                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
-                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq) {
+int rn_navi33_cp_dma_fill_vram_submit(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                                      u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                                      u64 fence_va, u32 *fence_seq, u32 *submitted_seq) {
     using namespace rn_navi33::sdma;
     if (!adev || !scratch_ib_va || !scratch_ib_cpu || scratch_ib_bytes < 512u ||
-        !fence_va || !fence_cpu || !fence_seq)
+        !fence_va || !fence_seq || !submitted_seq)
         return -EINVAL;
     if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
     const u32 maxDw = scratch_ib_bytes / 4u;
@@ -4503,14 +4535,33 @@ int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 valu
     const u32 seq = (++(*fence_seq) ? *fence_seq : ++(*fence_seq));
     const int rc = rn_compute_submit_ib(adev, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes,
                                         scratch_ib_va, ibDw, fence_va, seq, 0u);
-    if (rc != 0) return rc;
+    if (rc == 0) *submitted_seq = seq;
+    return rc;
+}
+
+int rn_navi33_cp_dma_fill_vram_wait(volatile u32 *fence_cpu, u32 seq) {
+    if (!fence_cpu) return -EINVAL;
     const u64 startNs = rn_now_ns();
     const u64 limitNs = 2000ull * 1000000ull;
+    const u64 spinCutoffNs = 500000ull;
     while (static_cast<int32_t>(*fence_cpu - seq) < 0) {
-        if (rn_now_ns() - startNs >= limitNs) return -ETIMEDOUT;
-        udelay(50);
+        const u64 elapsed = rn_now_ns() - startNs;
+        if (elapsed >= limitNs) return -ETIMEDOUT;
+        if (elapsed < spinCutoffNs) udelay(10);
+        else msleep(1);
     }
     return 0;
+}
+
+int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq) {
+    u32 seq = 0;
+    const int rc = rn_navi33_cp_dma_fill_vram_submit(adev, vram_offset, value, bytes,
+                                                     scratch_ib_va, scratch_ib_cpu, scratch_ib_bytes,
+                                                     fence_va, fence_seq, &seq);
+    if (rc != 0) return rc;
+    return rn_navi33_cp_dma_fill_vram_wait(fence_cpu, seq);
 }
 
 int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
@@ -4521,9 +4572,10 @@ int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
     if (gfx && !gGfxBlk) return -ENODEV;
     if (!gfx && (!gMapped || !gMappedUsesMes)) return -ENODEV;
 
-    // Hold gSubmitLock continuously across MES_SCH_API_RESET and queue teardown/remap
+    // Hold the target engine's submit lock continuously across MES_SCH_API_RESET and queue teardown/remap
     // so no concurrent submission can race into the half-reset ring.
-    if (gSubmitLock) IOLockLock(gSubmitLock);
+    IOLock *engLock = gfx ? gGfxSubmitLock : gSubmitLock;
+    if (engLock) IOLockLock(engLock);
     {
         rn_gc_safe_mode(adev, 1);
         union MESAPI__RESET rst;
@@ -4556,9 +4608,9 @@ int rn_navi33_mes_reset_queue(struct rn_device *adev, int gfx, u32 info[4]) {
     }
 
     // Complete dequeue, REMOVE_QUEUE (remove_queue_after_reset), MQD/ring rebuild,
-    // ADD_QUEUE, clear state (for GFX), and liveness verification while still holding gSubmitLock.
+    // ADD_QUEUE, clear state (for GFX), and liveness verification while still holding engLock.
     const int rc = gfx ? rn_gfx_queue_reset_locked(adev, info) : rn_compute_queue_reset_locked(adev, info);
-    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (engLock) IOLockUnlock(engLock);
     return rc;
 }
 

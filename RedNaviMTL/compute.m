@@ -6765,7 +6765,8 @@ static void rn_hang_read_state(rn_hang *h) {
         CFRelease(key);
         if (!value) { rn_hang_state(h, props[i], "not published"); continue; }
         if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
-            CFIndex count = CFDictionaryGetCount((CFDictionaryRef)value);
+            CFIndex totalCount = CFDictionaryGetCount((CFDictionaryRef)value);
+            CFIndex count = totalCount;
             if (count > 64) count = 64;                 // the arrays below hold 64 entries: a bigger dictionary would write over them
             const void *keys[64], *values[64];
             CFDictionaryGetKeysAndValues((CFDictionaryRef)value, keys, values);
@@ -6783,6 +6784,12 @@ static void rn_hang_read_state(rn_hang *h) {
                     snprintf(text, sizeof(text), "?");
                 }
                 snprintf(line, sizeof(line), "%s.%s", props[i], name);
+                rn_hang_state(h, line, text);
+            }
+            if (totalCount > count) {
+                char line[192], text[64];
+                snprintf(line, sizeof(line), "%s.truncated", props[i]);
+                snprintf(text, sizeof(text), "%ld", (long)(totalCount - count));
                 rn_hang_state(h, line, text);
             }
         } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
@@ -9558,8 +9565,10 @@ static BOOL rn_quarantine_retain_object(id obj, BOOL isTexture, size_t bytes) {
         }
     }
     if (g_quarantinedObjects.count >= kRNQuarantineMaxObjects) {
-        g_quarantineStats.droppedOverCap++;
+        const size_t dropped = ++g_quarantineStats.droppedOverCap;
         os_unfair_lock_unlock(&g_quarantineLock);
+        if (dropped <= 8 || (dropped & (dropped - 1)) == 0)
+            rn_log("quarantine ledger full (%zu objects); dropped retention #%zu", kRNQuarantineMaxObjects, dropped);
         return NO;
     }
     [g_quarantinedObjects addObject:obj];
@@ -14246,6 +14255,8 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     }
     return YES;
 }
+static _Thread_local BOOL g_rn_hang_deferred;
+
 - (BOOL)commitBodyWithFrame:(RNFrameResources *)frame {
     if (compositeSample.start) {
         compositeSample.preBody = rn_comp_now() - compositeSample.start;
@@ -14255,14 +14266,19 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     gpuStartTime_ = kernelStartTime_;
     // The recorder holds the records of the command buffer that is in flight: they are alive while the commit waits for the GPU, so the
     // description of the command buffer that hung can be written at the moment the wait gives up.
-    rn_hang_set_current(g_hang, (__bridge void *)self->records);
+    void *hangRecords = (__bridge void *)self->records;
+    rn_hang_set_current(g_hang, hangRecords);
     // The digest of the command buffer is written before the body runs: the body is where the wait for the GPU happens, and the file of the
     // hang is written while that wait gives up. A digest written after the body came back would be missing from the file.
     char digest[RN_HANG_TEXT];
     if (frame && !frame->hasRenderPass) digest[0] = 0;
     else rn_digest_records(self->records, digest, sizeof(digest));
     rn_hang_submit(g_hang, digest);
+    const BOOL prevDeferred = g_rn_hang_deferred;
+    g_rn_hang_deferred = NO;
     const BOOL ok = [self rn_commit_body:frame];
+    const BOOL deferred = g_rn_hang_deferred;
+    g_rn_hang_deferred = prevDeferred;
     if (!ok) {
         kernelEndTime_ = rn_now_sec();
         gpuEndTime_ = kernelEndTime_;
@@ -14272,7 +14288,9 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
             gpuStartTime_ = (gpuEndTime_ - gpuDur >= kernelStartTime_) ? (gpuEndTime_ - gpuDur) : kernelStartTime_;
         }
     }
-    rn_hang_clear_current(g_hang);
+    // Keep current records visible while a deferred async frame is retiring on
+    // frameRetirement; its retirement block clears them via CAS on completion.
+    if (!deferred) rn_hang_clear_current_if(g_hang, hangRecords);
     return ok;
 }
 - (BOOL)rn_commit_body:(RNFrameResources *)frame {
@@ -14283,7 +14301,11 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
     rn_vk *vk = rn_vk_shared();
     execPhase = 1;
     if (vk && (rn_vk_device_failed(vk) || rn_vk_device_quarantined(vk))) {
-        (void)rn_vk_try_recover(vk);
+        const BOOL wasQuarantined = rn_vk_device_quarantined(vk);
+        if (rn_vk_try_recover(vk) && wasQuarantined) {
+            const size_t reclaimed = rn_quarantine_reclaim_if_safe(vk);
+            if (reclaimed) rn_log("quarantine: reclaimed %zu objects after confirmed queue recovery", reclaimed);
+        }
     }
     if (!vk || rn_vk_device_failed(vk) || rn_vk_device_quarantined(vk)) {
         [self fail:vk && rn_vk_device_quarantined(vk) ? @"RADV device is quarantined" : @"RADV is not available"];
@@ -15523,10 +15545,12 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                             frame->gpuPredecessors = nil;
                             self->kernelEndTime_ = rn_now_sec();
                             self->gpuEndTime_ = self->kernelEndTime_;
+                            rn_hang_clear_current_if(g_hang, (__bridge void *)self->records);
                             [self publishCompletion];
                             rn_frame_leave(frame);
                         }
                     };
+                    g_rn_hang_deferred = YES;
                     [self scheduleDeferredRetirement:runRetire frame:frame];
                     return YES;
                 }
@@ -15603,10 +15627,12 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                         frame->gpuPredecessors = nil;
                         self->kernelEndTime_ = rn_now_sec();
                         self->gpuEndTime_ = self->kernelEndTime_;
+                        rn_hang_clear_current_if(g_hang, (__bridge void *)self->records);
                         [self publishCompletion];
                         rn_frame_leave(frame);
                     }
                 };
+                g_rn_hang_deferred = YES;
                 [self scheduleDeferredRetirement:runRetire frame:frame];
                 return YES;
             }

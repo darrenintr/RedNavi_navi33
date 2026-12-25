@@ -849,6 +849,7 @@ NS_ASSUME_NONNULL_BEGIN
     dispatch_queue_t _feedbackQueue;
     NSMutableSet<RNMetal4ResidencySet *> *_residencySets;
     BOOL _failed; // Only touched by the queue worker.
+    NSError *_failureError; // Only touched by the queue worker.
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label feedbackQueue:(nullable dispatch_queue_t)feedbackQueue {
     if ((self = [super init])) {
@@ -856,19 +857,28 @@ NS_ASSUME_NONNULL_BEGIN
         _label = [label copy];
         _feedbackQueue = feedbackQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         _residencySets = [NSMutableSet new];
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
-            DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            dispatch_queue_attr_make_with_autorelease_frequency(
+                DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM),
+            QOS_CLASS_USER_INTERACTIVE, 0);
         _worker = dispatch_queue_create("org.rednavi.metal4.queue", attr);
     }
     return self;
 }
 - (void)execute:(RedNaviMTLCommandBuffer *)commands {
-    if (_failed) return;
+    if (_failed) {
+        NSString *reason = _failureError.localizedDescription ?: @"Metal 4 queue aborted after an earlier command buffer error";
+        [commands fail:reason];
+        return;
+    }
     // Keep the backend on its synchronous retirement path while this worker
     // provides asynchronous submission to callers of the Metal 4 queue.
     commands->completionHandlers = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     [commands commit];
-    _failed = commands.status == MTLCommandBufferStatusError;
+    if (commands.status == MTLCommandBufferStatusError) {
+        _failed = YES;
+        _failureError = commands.error;
+    }
 }
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull [_Nonnull])commandBuffers count:(NSUInteger)count {
     if (!count) return;

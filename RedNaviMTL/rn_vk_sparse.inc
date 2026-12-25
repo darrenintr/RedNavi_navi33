@@ -637,10 +637,15 @@ int rn_vk_sparse_bind_batch(rn_vk *vk, rn_vk_image *im, const rn_vk_sparse_regio
             .imageBindCount = nbinds ? 1u : 0u,
             .pImageBinds = nbinds ? &imgInfo : NULL,
         };
-        vr = rn_sparse_submit_and_wait(vk, &bsi);
+        if (map && !rn_sparse_tbl_reserve(tbl, nbinds + ntailBinds)) {
+            for (uint32_t i = 0; i < nbinds; i++) rn_sparse_free_pages(heap, tileRecs[i].pageIdx, 1);
+            for (uint32_t i = 0; i < ntailBinds; i++) rn_sparse_free_pages(heap, tailRecs[i].pageIdx, tailRecs[i].pageCount);
+            vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            vr = rn_sparse_submit_and_wait(vk, &bsi);
+        }
         if (vr == VK_SUCCESS) {
             if (map) {
-                rn_sparse_tbl_reserve(tbl, nbinds + ntailBinds);
                 for (uint32_t i = 0; i < ntailBinds; i++) {
                     const rn_sparse_tile_entry e = {
                         .mip = tailRecs[i].mip, .slice = tailRecs[i].slice,

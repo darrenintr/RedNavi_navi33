@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,3228 @@
+@@ -0,0 +1,3284 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -328,16 +328,18 @@ new file mode 100644
 +      return;
 +   }
 +   const uint64_t seen = dev->notify_gen;
-+   struct timespec ts;
-+   clock_gettime(CLOCK_REALTIME, &ts);
-+   ts.tv_sec += timeout_ms / 1000u;
-+   ts.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
-+   if (ts.tv_nsec >= 1000000000L) {
-+      ts.tv_sec++;
-+      ts.tv_nsec -= 1000000000L;
-+   }
++   const uint64_t start = now_ns();
++   const uint64_t limit = (uint64_t)timeout_ms * 1000000ull;
 +   while (dev->notify_gen == seen) {
-+      if (pthread_cond_timedwait(&dev->notify_cond, &dev->notify_lock, &ts) == ETIMEDOUT)
++      const uint64_t elapsed = now_ns() - start;
++      if (elapsed >= limit)
++         break;
++      const uint64_t rem = limit - elapsed;
++      struct timespec rel = {
++         .tv_sec = (time_t)(rem / 1000000000ull),
++         .tv_nsec = (long)(rem % 1000000000ull),
++      };
++      if (pthread_cond_timedwait_relative_np(&dev->notify_cond, &dev->notify_lock, &rel) == ETIMEDOUT)
 +         break;
 +   }
 +   pthread_mutex_unlock(&dev->notify_lock);
@@ -1523,7 +1525,7 @@ new file mode 100644
 +         dev->fence_page_len = flen;
 +      }
 +   }
-+   last_dev = dev;
++   __atomic_store_n(&last_dev, dev, __ATOMIC_RELEASE);
 +   display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
 +   dev->sync = (struct util_sync_provider) {
 +      .create = sp_create, .destroy = sp_destroy, .handle_to_fd = sp_handle_to_fd, .fd_to_handle = sp_fd_to_handle,
@@ -1551,8 +1553,8 @@ new file mode 100644
 +{
 +   if (__atomic_sub_fetch(&dev->refs, 1, __ATOMIC_ACQ_REL) != 0)
 +      return;
-+   if (last_dev == dev)
-+      last_dev = NULL;
++   if (__atomic_load_n(&last_dev, __ATOMIC_ACQUIRE) == dev)
++      __atomic_store_n(&last_dev, NULL, __ATOMIC_RELEASE);
 +   if (dev->fence_page_addr)
 +      IOConnectUnmapMemory64(dev->conn, RN_UC_MEMORY_FENCE_PAGE, mach_task_self(), dev->fence_page_addr);
 +   if (dev->notify_port != MACH_PORT_NULL) {
@@ -1907,26 +1909,42 @@ new file mode 100644
 +   struct amdgpu_bo *b = bo.abo;
 +   if (b->placement == RN_BO_VRAM)
 +      return -EINVAL;                                          /* device-local VRAM: only the GPU reaches it */
++   pthread_mutex_lock(&dev->lock);
 +   if (!b->cpu) {
++      const uint32_t handle = b->handle;
++      pthread_mutex_unlock(&dev->lock);
 +      mach_vm_address_t addr = 0;
 +      mach_vm_size_t len = 0;
-+      kern_return_t kr = IOConnectMapMemory64(dev->conn, b->handle, mach_task_self(), &addr, &len, kIOMapAnywhere);
++      kern_return_t kr = IOConnectMapMemory64(dev->conn, handle, mach_task_self(), &addr, &len, kIOMapAnywhere);
 +      if (kr != KERN_SUCCESS)
 +         return errno_of(kr);
-+      b->cpu = (void *)(uintptr_t)addr;
-+      b->cpu_len = len;
++      pthread_mutex_lock(&dev->lock);
++      if (!b->cpu) {
++         b->cpu = (void *)(uintptr_t)addr;
++         b->cpu_len = len;
++      } else {
++         pthread_mutex_unlock(&dev->lock);
++         IOConnectUnmapMemory64(dev->conn, handle, mach_task_self(), addr);
++         pthread_mutex_lock(&dev->lock);
++      }
 +   }
 +   *cpu = b->cpu;
++   pthread_mutex_unlock(&dev->lock);
 +   return 0;
 +}
 +
 +int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
 +{
 +   struct amdgpu_bo *b = bo.abo;
-+   if (!b->cpu)
-+      return 0;
-+   kern_return_t kr = IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)b->cpu);
++   pthread_mutex_lock(&dev->lock);
++   void *cpu = b->cpu;
++   const uint32_t handle = b->handle;
 +   b->cpu = NULL;
++   b->cpu_len = 0;
++   pthread_mutex_unlock(&dev->lock);
++   if (!cpu)
++      return 0;
++   kern_return_t kr = IOConnectUnmapMemory64(dev->conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)cpu);
 +   return errno_of(kr);
 +}
 +
@@ -2048,10 +2066,14 @@ new file mode 100644
 +__attribute__((visibility("default")))
 +int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 +{
-+   struct ac_drm_device *dev = last_dev;
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
 +   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces || surface >= ARRAY_SIZE(dev->scan_cpu))
 +      return -ENODEV;
-+   if (!dev->scan_cpu[surface]) {
++   pthread_mutex_lock(&dev->lock);
++   void *cached_cpu = dev->scan_cpu[surface];
++   size_t cached_len = dev->scan_len[surface];
++   pthread_mutex_unlock(&dev->lock);
++   if (!cached_cpu) {
 +      struct amdgpu_bo *b;
 +      int r = scanout_bo_new(dev, surface, &b);
 +      if (r)
@@ -2063,14 +2085,24 @@ new file mode 100644
 +         ac_drm_bo_free(dev, bo);
 +         return r;
 +      }
-+      dev->scan_cpu[surface] = p;
-+      dev->scan_len[surface] = b->size;
++      pthread_mutex_lock(&dev->lock);
++      bool won = false;
++      if (!dev->scan_cpu[surface]) {
++         dev->scan_cpu[surface] = p;
++         dev->scan_len[surface] = b->size;
++         won = true;
++      }
++      cached_cpu = dev->scan_cpu[surface];
++      cached_len = dev->scan_len[surface];
++      pthread_mutex_unlock(&dev->lock);
++      if (!won)
++         ac_drm_bo_free(dev, bo);
 +   }
 +   *width = dev->info.fb_width;
 +   *height = dev->info.fb_height;
 +   *pitch_bytes = dev->info.fb_pitch;
-+   *cpu = dev->scan_cpu[surface];
-+   *len = dev->scan_len[surface];
++   *cpu = cached_cpu;
++   *len = cached_len;
 +   return 0;
 +}
 +
@@ -2551,34 +2583,48 @@ new file mode 100644
 + * reads. */
 +static void dump_maps(struct ac_drm_device *dev, const char *dir, const char *suffix)
 +{
++   struct rn_dump_entry {
++      uint64_t va;
++      uint64_t offset;
++      uint64_t size;
++      uint32_t handle;
++   };
 +   pthread_mutex_lock(&dev->lock);
-+   for (uint32_t i = 0; i < dev->nmaps; i++) {
-+      if (dev->maps[i].size > (16u << 20) || dev->maps[i].handle >= dev->nbos || !dev->bos[dev->maps[i].handle])
-+         continue;
-+      struct amdgpu_bo *b = dev->bos[dev->maps[i].handle];
-+      mach_vm_address_t addr = 0;
-+      mach_vm_size_t len = 0;
-+      int mapped_here = 0;
-+      void *cpu = b->cpu;
-+      if (!cpu) {
-+         if (IOConnectMapMemory64(dev->conn, b->handle, mach_task_self(), &addr, &len, kIOMapAnywhere) != KERN_SUCCESS)
++   uint32_t snap_n = 0;
++   struct rn_dump_entry *snap = dev->nmaps ? malloc((size_t)dev->nmaps * sizeof(*snap)) : NULL;
++   if (snap) {
++      for (uint32_t i = 0; i < dev->nmaps; i++) {
++         if (dev->maps[i].size > (16u << 20) || dev->maps[i].handle >= dev->nbos || !dev->bos[dev->maps[i].handle])
 +            continue;
-+         cpu = (void *)(uintptr_t)addr;
-+         mapped_here = 1;
++         snap[snap_n].va = dev->maps[i].va;
++         snap[snap_n].offset = dev->maps[i].offset;
++         snap[snap_n].size = dev->maps[i].size;
++         snap[snap_n].handle = dev->maps[i].handle;
++         snap_n++;
 +      }
-+      char path[512];
-+      snprintf(path, sizeof(path), "%s/va_%llx%s.bin", dir, (unsigned long long)dev->maps[i].va, suffix);
-+      FILE *f = fopen(path, "wb");
-+      if (f) {
-+         fwrite((char *)cpu + dev->maps[i].offset, 1, dev->maps[i].size, f);
-+         fclose(f);
-+      }
-+      if (bridge_debug_enabled())
-+         fprintf(stderr, "rn-bridge: dump va 0x%llx, %llu bytes, bo %u, offset 0x%llx (%s)\n", (unsigned long long)dev->maps[i].va, (unsigned long long)dev->maps[i].size, dev->maps[i].handle, (unsigned long long)dev->maps[i].offset, suffix[0] ? suffix : "before");
-+      if (mapped_here)
-+         IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), addr);
 +   }
 +   pthread_mutex_unlock(&dev->lock);
++   if (!snap)
++      return;
++   for (uint32_t i = 0; i < snap_n; i++) {
++      mach_vm_address_t addr = 0;
++      mach_vm_size_t len = 0;
++      if (IOConnectMapMemory64(dev->conn, snap[i].handle, mach_task_self(), &addr, &len, kIOMapAnywhere) != KERN_SUCCESS)
++         continue;
++      if (snap[i].offset <= len && snap[i].size <= len - snap[i].offset) {
++         char path[512];
++         snprintf(path, sizeof(path), "%s/va_%llx%s.bin", dir, (unsigned long long)snap[i].va, suffix);
++         FILE *f = fopen(path, "wb");
++         if (f) {
++            fwrite((char *)(uintptr_t)addr + snap[i].offset, 1, snap[i].size, f);
++            fclose(f);
++         }
++         if (bridge_debug_enabled())
++            fprintf(stderr, "rn-bridge: dump va 0x%llx, %llu bytes, bo %u, offset 0x%llx (%s)\n", (unsigned long long)snap[i].va, (unsigned long long)snap[i].size, snap[i].handle, (unsigned long long)snap[i].offset, suffix[0] ? suffix : "before");
++      }
++      IOConnectUnmapMemory64(dev->conn, snap[i].handle, mach_task_self(), addr);
++   }
++   free(snap);
 +}
 +
 +int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t bo_handle, uint64_t offset, uint64_t size, uint64_t addr, uint64_t flags, uint32_t ops)
@@ -2751,7 +2797,8 @@ new file mode 100644
 +   *flags = 0;
 +   struct rn_uc_reset_state st;
 +   memset(&st, 0, sizeof(st));
-+   if (ac_drm_query_info(dev, RN_INFO_QUERY_RESET_STATE, sizeof(st), &st) == 0) {
++   int r1 = ac_drm_query_info(dev, RN_INFO_QUERY_RESET_STATE, sizeof(st), &st);
++   if (r1 == 0) {
 +      if (st.flags != 0) {
 +         *flags |= AMDGPU_CTX_QUERY2_FLAGS_RESET;
 +         if (st.flags == 1u)
@@ -2762,12 +2809,15 @@ new file mode 100644
 +      return 0;
 +   }
 +   uint32_t vram_lost = 0;
-+   if (dev->vram_lost_known &&
-+       ac_drm_query_info(dev, AMDGPU_INFO_VRAM_LOST_COUNTER, sizeof(vram_lost), &vram_lost) == 0 &&
-+       vram_lost != dev->initial_vram_lost) {
-+      *flags |= AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST;
++   if (dev->vram_lost_known) {
++      int r2 = ac_drm_query_info(dev, AMDGPU_INFO_VRAM_LOST_COUNTER, sizeof(vram_lost), &vram_lost);
++      if (r2 == 0) {
++         if (vram_lost != dev->initial_vram_lost)
++            *flags |= AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST;
++         return 0;
++      }
 +   }
-+   return 0;
++   return r1;
 +}
 +
 +int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t ip_type, uint32_t ip_instance, uint32_t ring, uint64_t fence_seq_no,
@@ -3078,13 +3128,19 @@ new file mode 100644
 +      n_out = RN_UC_SUBMIT_SYNC_MAX;
 +#define RN_BRIDGE_EXTRA_OUT(seq_) do { \
 +      const bool src_local_ = n_out > 0 && out[0].point == 0 && !sync_shadow_is_exported(dev, out[0].handle); \
++      int extra_err_ = 0; \
 +      for (unsigned e_ = n_out; e_ < n_out_all; e_++) { \
 +         const uint64_t exp_ = sync_shadow_invalidate(dev, out[e_].handle); \
 +         struct rn_uc_syncobj_transfer t_ = {out[0].handle, out[e_].handle, out[0].point, out[e_].point, 0, 0}; \
 +         int tr_ = call(dev, RN_UC_SYNCOBJ_TRANSFER, &t_, sizeof(t_), NULL, 0); \
-+         if (tr_) return tr_; \
++         if (tr_) { if (!extra_err_) extra_err_ = tr_; continue; } \
 +         if (src_local_ && out[e_].point == 0 && !sync_shadow_is_exported(dev, out[0].handle)) \
 +            sync_shadow_bind_seq_if(dev, out[e_].handle, (seq_), exp_); \
++      } \
++      if (extra_err_) { \
++         record_submit_out_syncs(dev, out, n_out); \
++         *seq_no = (seq_); \
++         return extra_err_; \
 +      } \
 +   } while (0)
 +

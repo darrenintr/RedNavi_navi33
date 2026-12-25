@@ -1396,6 +1396,7 @@ private:
     struct rn_navi33_sdma_queue navi33SdmaQueue {};
     struct rn_navi33_sdma_result navi33SdmaRes {};
     bool navi33VramZeroEnabled {false};
+    IOLock *navi33VramZeroLock {nullptr};
     int navi33VramZeroScratchIdx {-1};
     volatile uint32_t *navi33VramZeroScratchCpu {nullptr};
     uint32_t navi33VramZeroSeq {0};
@@ -4080,7 +4081,8 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     bool gotGovMetrics = false;
     rn_navi33::smu_telemetry::MetricsSnapshot govMetrics{};
     IOLockLock(smuTableLock);
-    if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
+    const bool govCanTrySmu = !navi33SmuTelemetryQuarantined || navi33SmuBackoff.mayRetry(nowNs);
+    if (!govStopping && navi33Gov.enabled && govCanTrySmu) {
         const uint32_t curMhz = (navi33Gov.tierCount > 0u && navi33Gov.currentTier < navi33Gov.tierCount)
             ? navi33Gov.tiers[navi33Gov.currentTier] : 0u;
         const uint32_t pollStride = (navi33Gov.thermalOnlyCap || curMhz >= rn_navi33::smu_governor::kHotTierMhz ||
@@ -4101,18 +4103,21 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
                 return self->vramRead(kRNSmuDrvTableVramOff + byteOffset);
             };
             if (rn_navi33::smu_telemetry::queryGovernorMetrics(ttx, govMetrics)) {
+                navi33SmuBackoff.recordSuccess();
+                navi33SmuTelemetryQuarantined = false;
                 govLastHotspotC = govMetrics.avgTempC[rn_navi33::smu_telemetry::kTempHotspot];
                 gotGovMetrics = true;
             } else if (govMetrics.smuTimedOut) {
+                navi33SmuBackoff.recordTimeout(nowNs);
                 navi33SmuTelemetryQuarantined = true;
-                navi33Gov.enabled = false;
+                if (navi33SmuBackoff.hardQuarantined) navi33Gov.enabled = false;
                 rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, false);
                 changed = true;
             }
         }
         sample.hotspotTempC = govLastHotspotC;
     }
-    if (!govStopping && navi33Gov.enabled && !navi33SmuTelemetryQuarantined) {
+    if (!govStopping && navi33Gov.enabled && (!navi33SmuTelemetryQuarantined || navi33SmuBackoff.mayRetry(nowNs))) {
         const auto decision = rn_navi33::smu_governor::step(navi33Gov, sample);
         if (decision.shouldApply) {
             rn_navi33::smu_dpm::Transport tx{};
@@ -4128,11 +4133,14 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
                 ? rn_navi33::smu_dpm::setGfxclkSoftRange(tx, decision.targetMinMhz, decision.targetMaxMhz, hwMin, hwMax)
                 : rn_navi33::smu_dpm::setGfxclkSoftMaxOnly(tx, decision.targetMaxMhz, hwMin, hwMax);
             if (res.smuTimedOut) {
+                navi33SmuBackoff.recordTimeout(nowNs);
                 navi33SmuTelemetryQuarantined = true;
-                navi33Gov.enabled = false;
+                if (navi33SmuBackoff.hardQuarantined) navi33Gov.enabled = false;
                 rn_navi33::smu_governor::recordApplyResult(navi33Gov, false, 0u, decision.syncSoftMin, 0u);
                 changed = true;
             } else {
+                navi33SmuBackoff.recordSuccess();
+                navi33SmuTelemetryQuarantined = false;
                 const bool ok = (res.softMaxRc == 0 && (!decision.syncSoftMin || res.softMinRc == 0));
                 if (res.softMaxRc == 0) navi33GfxSoftMaxMhz = res.appliedMaxMhz;
                 if (decision.syncSoftMin && res.softMinRc == 0) navi33GfxSoftMinMhz = res.appliedMinMhz;
@@ -4141,7 +4149,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
                 changed = ok;
             }
         }
-        stillEnabled = navi33Gov.enabled && !navi33SmuTelemetryQuarantined;
+        stillEnabled = navi33Gov.enabled && !navi33SmuBackoff.hardQuarantined;
         __atomic_store_n(&govNeedsWake, stillEnabled && rn_navi33::smu_governor::needsSubmitWake(navi33Gov), __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&govNeedsWake, false, __ATOMIC_RELEASE);
@@ -5695,11 +5703,15 @@ bool RedNaviProbe::zeroNavi33VramRange(uint64_t vramOff, uint64_t bytes) {
         const uint64_t ibVa = bos[navi33VramZeroScratchIdx].gpuVa;
         const uint64_t fenceVa = ibVa + 4096ull;
         volatile uint32_t *fenceCpu = navi33VramZeroScratchCpu + 1024u;
+        uint32_t seq = 0;
+        if (navi33VramZeroLock) IOLockLock(navi33VramZeroLock);
         IOLockLock(queueLock);
-        rc = rn_navi33_cp_dma_fill_vram(&gpu, vramOff, 0u, bytes,
-                                        ibVa, navi33VramZeroScratchCpu, 4096u,
-                                        fenceVa, fenceCpu, &navi33VramZeroSeq);
+        rc = rn_navi33_cp_dma_fill_vram_submit(&gpu, vramOff, 0u, bytes,
+                                               ibVa, navi33VramZeroScratchCpu, 4096u,
+                                               fenceVa, &navi33VramZeroSeq, &seq);
         IOLockUnlock(queueLock);
+        if (rc == 0) rc = rn_navi33_cp_dma_fill_vram_wait(fenceCpu, seq);
+        if (navi33VramZeroLock) IOLockUnlock(navi33VramZeroLock);
     }
     if (rc == 0) {
         __atomic_add_fetch(&navi33VramZeroCount, 1u, __ATOMIC_RELAXED);
@@ -6303,6 +6315,20 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (point == 0) return true;
         tlNow(s);
         return s.npend < Syncobj::kPendCap;
+    }
+    bool canAttachBatch(const rn_uc_sync_ref *pts, uint32_t count) {
+        for (uint32_t i = 0; i < count; i++) {
+            Syncobj *o = findSync(pts[i].handle);
+            if (!o) return false;
+            if (pts[i].point == 0) continue;
+            tlNow(*o);
+            uint32_t extra = 0;
+            for (uint32_t j = 0; j <= i; j++) {
+                if (pts[j].point != 0 && findSync(pts[j].handle) == o) extra++;
+            }
+            if (o->npend + extra > Syncobj::kPendCap) return false;
+        }
+        return true;
     }
     void attachWork(Syncobj &s, uint64_t point, uint32_t seq, uint32_t owner) {
         if (!owner) owner = ownerTag;      // work always belongs to a connection's fence; an owner of 0 would read as "done"
@@ -7516,7 +7542,7 @@ public:
                 if (in->in_count > RN_UC_SUBMIT_SYNC_MAX || in->out_count > RN_UC_SUBMIT_SYNC_MAX) break;
                 bool badSync = false;
                 for (uint32_t i = 0; i < in->in_count; i++) if (!findSync(in->in[i].handle)) badSync = true;
-                for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                if (!canAttachBatch(in->out, in->out_count)) badSync = true;
                 if (badSync) break;
                 const uint32_t targetRing = sdma ? rn_sync_order::kRingSdma
                                           : vcn ? rn_sync_order::kRingVcn
@@ -7581,10 +7607,7 @@ public:
                         if (!(useVm ? (vmSlot > 0 && inMap(chain[i].va, chain[i].dwords * 4ull))
                                     : inGartBuffer(chain[i].va, chain[i].dwords * 4ull))) { badSync = true; break; }
                     }
-                    for (uint32_t i = 0; i < in->out_count && !badSync; i++) {
-                        Syncobj *o = findSync(in->out[i].handle);
-                        if (!o || !canAttach(*o, in->out[i].point)) badSync = true;
-                    }
+                    if (!canAttachBatch(in->out, in->out_count)) badSync = true;
                     if (badSync) break;
                 }
                 if (!ensureFencePage()) { rc = kIOReturnNoResources; break; }
@@ -7649,10 +7672,7 @@ public:
                             break;
                         }
                     }
-                    for (uint32_t i = 0; i < in->out_count && stillValid; i++) {
-                        Syncobj *o = findSync(in->out[i].handle);
-                        if (!o || !canAttach(*o, in->out[i].point)) stillValid = false;
-                    }
+                    if (!canAttachBatch(in->out, in->out_count)) stillValid = false;
                     if (!stillValid) {
                         bindRc = kIOReturnBadArgument;
                         break;
@@ -10177,6 +10197,7 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         "host_import_mib", "host_import_budget_mib",
         "host_alloc_fails", "host_import_fails", "vm_unmap_inv_fails",
         "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages",
+        "dev_pool_dropped_ranges", "vis_pool_dropped_pages", "gart_pool_dropped_pages",
         "dev_pool_largest_mib", "shared_vram_mib"
     };
     const uint32_t v[] = {
@@ -10192,6 +10213,9 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         devPool.n,
         static_cast<uint32_t>(devPool.freePages >> 8),
         devPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(devPool.droppedPages),
+        devPool.droppedRanges,
+        visPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(visPool.droppedPages),
+        navi33GartPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(navi33GartPool.droppedPages),
         static_cast<uint32_t>(devPool.largestPages() >> 8),
         static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20)
     };
@@ -15829,6 +15853,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_host_import_mb", &mb, sizeof(mb)) && mb >= 64 && mb <= 4096) hostImportBudget = static_cast<uint64_t>(mb) << 20; }
     if (hostImportBudget > boBudget) hostImportBudget = boBudget;
     queueLock = IOLockAlloc();
+    navi33VramZeroLock = IOLockAlloc();
     // Cross-connection sharing defaults on for admitted Navi 33 (rednavi_share=0 disables); Navi 32 stays opt-in.
     { uint32_t v = navi33Card ? 1u : 0u; PE_parse_boot_argn("rednavi_share", &v, sizeof(v)); shareEnabled = (v == 1u); }
     if (shareEnabled) {
@@ -25259,6 +25284,7 @@ void RedNaviProbe::stop(IOService *provider) {
     if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
     if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }
+    if (navi33VramZeroLock) { IOLockFree(navi33VramZeroLock); navi33VramZeroLock = nullptr; }
     // The shared tables go last of the locks and memory they guard: the user clients are already gone when the provider stops.
     if (shareLock) { IOLockFree(shareLock); shareLock = nullptr; }
     if (syncShare) { IOFree(syncShare, sizeof(RNSyncShare) * kMaxSyncShare); syncShare = nullptr; }

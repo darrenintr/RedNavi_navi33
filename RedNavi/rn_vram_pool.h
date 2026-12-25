@@ -16,7 +16,7 @@ struct Pool {
         uint64_t first;
         uint64_t pages;
     };
-    static constexpr uint32_t kMax = 4096;
+    static constexpr uint32_t kMax = 8192;
     Seg seg[kMax]{};
     uint32_t n {0};
     uint64_t totalPages {0};

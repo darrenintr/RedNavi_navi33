@@ -1301,6 +1301,7 @@ static void pipecache_flush_now(rn_vk *vk) {
         if (gr == VK_SUCCESS && len) break;
         if (gr != VK_INCOMPLETE) { free(data); data = NULL; break; }
     }
+    int flushed = 0;
     if (data && len && (gr == VK_SUCCESS || gr == VK_INCOMPLETE) && vk->pcachePath[0]) {
         char tmp[1088];
         const unsigned seq = atomic_fetch_add_explicit(&g_pcache_tmp_seq, 1, memory_order_relaxed);
@@ -1322,11 +1323,13 @@ static void pipecache_flush_now(rn_vk *vk) {
             if (close(fd) != 0) ok = 0;
             if (ok && rename(tmp, vk->pcachePath) == 0) {
                 if (lstat(vk->pcachePath, &st) == 0) vk->pcacheMtime = pipecache_mtime(&st);
+                flushed = 1;
             } else {
                 unlink(tmp);
             }
         }
     }
+    if (!flushed) atomic_store_explicit(&vk->pcacheDirty, 1, memory_order_release);
     free(data);
     pthread_mutex_unlock(&vk->pcacheLock);
 }
@@ -1684,6 +1687,7 @@ static uint32_t rn_vk_probe_video_decode_ops(rn_vk *vk, uint32_t apiVersion) {
     return rn_vk_video_queues_ex(vk, vidOps, &decodeFamily, &encodeFamily, &transferFamily);
 }
 
+static rn_vk *g_readback_vk;                                    // the device for lazy readback; accessed atomically
 static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_vk **vkOut, char *err, size_t errlen) {
     rn_vk_prepare_env();
     rn_vk *vk = calloc(1, sizeof(*vk));
@@ -3205,7 +3209,11 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     r = vk->CreateCommandPool(vk->dev, &cpci, NULL, &vk->pool);
     if (r != VK_SUCCESS) { seterr(err, errlen, "vkCreateCommandPool", r); goto fail; }
     if (!getenv("RN_VK_DISABLE_PIPELINE_CACHE")) pipecache_load(vk);
-    if (vkOut) *vkOut = vk;
+    if (vkOut) {
+        rn_vk *expected = NULL;
+        (void)__atomic_compare_exchange_n(&g_readback_vk, &expected, vk, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        *vkOut = vk;
+    }
     return 0;
 probe_or_inst_fail:
     if (vk->inst && vk->DestroyInstance) vk->DestroyInstance(vk->inst, NULL);
@@ -3240,6 +3248,10 @@ void rn_vk_close(rn_vk *vk) {
     const unsigned activeSlots = vk->frameSlots;
     pthread_mutex_unlock(&vk->renderPoolLock);
     if (atomic_load_explicit(&vk->quarantined, memory_order_acquire) || activeSlots) return;
+    {
+        rn_vk *expected = vk;
+        (void)__atomic_compare_exchange_n(&g_readback_vk, &expected, NULL, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&vk->closing, 1, __ATOMIC_RELEASE);
 #ifdef __APPLE__
     if (vk->reclaimTimer) {
@@ -3757,6 +3769,14 @@ static void slab_destroy_now(rn_vk *vk, rn_vk_slab *slab) {
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
 static void heap_destroy_now(rn_vk *vk, rn_vk_heap *heap);
 
+static _Atomic uint64_t g_retire_oom_leaks;
+static void note_retire_oom_leak(const char *kind) {
+    const uint64_t n = atomic_fetch_add_explicit(&g_retire_oom_leaks, 1u, memory_order_relaxed) + 1u;
+    if (n <= 4u || (n & (n - 1u)) == 0u)
+        fprintf(stderr, "rednavi: deferred retire allocation failed for %s; retaining in-flight object (leak #%llu)\n",
+                kind, (unsigned long long)n);
+}
+
 static int retire_try_defer_heap(rn_vk *vk, rn_vk_heap *heap) {
     if (!vk || !heap || !vk->retireInit) return 0;
     pthread_mutex_lock(&vk->retireLock);
@@ -3777,6 +3797,8 @@ static int retire_try_defer_heap(rn_vk *vk, rn_vk_heap *heap) {
         if (vk->retiredTail) vk->retiredTail->next = node;
         else __atomic_store_n(&vk->retiredHead, node, __ATOMIC_RELEASE);
         vk->retiredTail = node;
+    } else {
+        note_retire_oom_leak("heap");
     }
     pthread_mutex_unlock(&vk->retireLock);
     return 1;
@@ -3820,6 +3842,8 @@ static int retire_try_defer(rn_vk *vk, rn_vk_buffer *buffer, rn_vk_image *image,
         if (vk->retiredTail) vk->retiredTail->next = node;
         else __atomic_store_n(&vk->retiredHead, node, __ATOMIC_RELEASE);
         vk->retiredTail = node;
+    } else {
+        note_retire_oom_leak(buffer ? "buffer" : (image ? "image" : "slab"));
     }
     pthread_mutex_unlock(&vk->retireLock);
     return 1;
@@ -3994,7 +4018,12 @@ static rn_vk_buffer *create_host_buffer(rn_vk *vk, size_t bytes, int initialize,
     ensure_vk_env();
     const size_t requested = bytes;
     rn_vk_buffer *hit = NULL;
-    if (bytes > RN_BUF_CACHE_MAX_BYTES) { __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED); if (bytes > rn_vk_bufstat[5]) rn_vk_bufstat[5] = bytes; }
+    if (bytes > RN_BUF_CACHE_MAX_BYTES) {
+        __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED);
+        uint64_t prevMax = __atomic_load_n(&rn_vk_bufstat[5], __ATOMIC_RELAXED);
+        while (bytes > prevMax &&
+               !__atomic_compare_exchange_n(&rn_vk_bufstat[5], &prevMax, bytes, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
     if (bytes <= RN_BUF_CACHE_MAX_BYTES) {                       // size classes (powers of two from 256 bytes): sizes of setBytes data vary, an exact match almost never hit
         bytes = small_buf_size_class(bytes);
         const unsigned bucket = small_buf_bucket(bytes);
@@ -5839,6 +5868,8 @@ static void retire_defer_framebuffer(rn_vk *vk, VkFramebuffer fb) {
         if (vk->retiredTail) vk->retiredTail->next = node;
         else __atomic_store_n(&vk->retiredHead, node, __ATOMIC_RELEASE);
         vk->retiredTail = node;
+    } else {
+        note_retire_oom_leak("framebuffer");
     }
     pthread_mutex_unlock(&vk->retireLock);
 }
@@ -6978,32 +7009,62 @@ static rn_vk_buffer *stage_take_recycled(rn_vk *vk, size_t bytes) {
     if (!alive || !recycle_idle(vk)) return NULL;
     rn_vk_image *donor = NULL;
     slot = -1;
-    unsigned lookups = 0;
+    struct {
+        int slot;
+        rn_vk_image *idle;
+        rn_vk_buffer *stage;
+        uint32_t surfId;
+        size_t have;
+        uint64_t age;
+    } cands[RN_VK_RECYCLE_LOOKUPS];
+    unsigned ncands = 0;
     pthread_mutex_lock(&vk->renderPoolLock);
     for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
         rn_vk_image *idle = vk->imageCache[i];
         if (!idle || !idle->stage || !image_recyclable_candidate(idle)) continue;
         const size_t have = buffer_capacity(idle->stage);
         if (have < bytes || have - bytes > bytes / 2) continue;
-        if (stage && (have > buffer_capacity(stage) || (have == buffer_capacity(stage) && idle->cacheAge >= donor->cacheAge))) continue;
-        if (lookups >= RN_VK_RECYCLE_LOOKUPS) continue;
-        lookups++;
-        if (alive(idle->surfId)) continue;
-        stage = idle->stage;
-        donor = idle;
-        slot = (int)i;
-    }
-    if (donor) {
-        vk->imageCache[slot] = NULL;
-        vk->imageCacheBytes -= image_cache_bytes(donor);
-        vk->imageCacheStageBytes -= buffer_capacity(stage);
-        image_cache_host_leave_locked(vk, donor);
-        atomic_store_explicit(&donor->stage, NULL, memory_order_release);
-        atomic_store_explicit(&donor->stageNeedsZero, 0, memory_order_release);
-        donor->allocationBytes -= buffer_capacity(stage);
-        atomic_fetch_add(&vk->recycledStages, 1);
+        // Keep the RN_VK_RECYCLE_LOOKUPS best-fitting (oldest tie-break) candidates,
+        // then probe kernel liveness outside renderPoolLock.
+        unsigned pos = ncands;
+        while (pos > 0 && (have < cands[pos - 1].have ||
+               (have == cands[pos - 1].have && idle->cacheAge < cands[pos - 1].age))) {
+            pos--;
+        }
+        if (pos >= RN_VK_RECYCLE_LOOKUPS) continue;
+        const unsigned end = ncands < RN_VK_RECYCLE_LOOKUPS ? ncands : RN_VK_RECYCLE_LOOKUPS - 1u;
+        for (unsigned k = end; k > pos; k--) cands[k] = cands[k - 1];
+        cands[pos].slot = (int)i;
+        cands[pos].idle = idle;
+        cands[pos].stage = idle->stage;
+        cands[pos].surfId = idle->surfId;
+        cands[pos].have = have;
+        cands[pos].age = idle->cacheAge;
+        if (ncands < RN_VK_RECYCLE_LOOKUPS) ncands++;
     }
     pthread_mutex_unlock(&vk->renderPoolLock);
+    for (unsigned k = 0; k < ncands; k++) {
+        if (alive(cands[k].surfId)) continue;
+        pthread_mutex_lock(&vk->renderPoolLock);
+        rn_vk_image *cur = vk->imageCache[cands[k].slot];
+        if (cur == cands[k].idle && cur->stage == cands[k].stage &&
+            cur->surfId == cands[k].surfId && image_recyclable_candidate(cur)) {
+            stage = cur->stage;
+            donor = cur;
+            slot = cands[k].slot;
+            vk->imageCache[slot] = NULL;
+            vk->imageCacheBytes -= image_cache_bytes(donor);
+            vk->imageCacheStageBytes -= buffer_capacity(stage);
+            image_cache_host_leave_locked(vk, donor);
+            atomic_store_explicit(&donor->stage, NULL, memory_order_release);
+            atomic_store_explicit(&donor->stageNeedsZero, 0, memory_order_release);
+            donor->allocationBytes -= buffer_capacity(stage);
+            atomic_fetch_add(&vk->recycledStages, 1);
+            pthread_mutex_unlock(&vk->renderPoolLock);
+            break;
+        }
+        pthread_mutex_unlock(&vk->renderPoolLock);
+    }
     if (donor) image_destroy(vk, donor);
     if (stage) stage->size = bytes;
     return stage;
@@ -7067,9 +7128,14 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
     rn_vk_image *recycled = NULL;
     const rn_vk_surface_alive_fn alive = surface_recycle_alive();
     if (!im && surfId && !vk_disable_image_cache && alive && recycle_idle(vk)) {
+        struct {
+            int slot;
+            rn_vk_image *idle;
+            uint32_t surfId;
+            uint64_t age;
+        } cands[RN_VK_RECYCLE_LOOKUPS];
+        unsigned ncands = 0;
         pthread_mutex_lock(&vk->renderPoolLock);
-        int slot = -1;
-        unsigned lookups = 0;
         for (unsigned i = 0; i < RN_VK_IMAGE_CACHE_COUNT; i++) {
             rn_vk_image *idle = vk->imageCache[i];
             if (!idle || idle->surfId == surfId || !image_recyclable_candidate(idle)) continue;
@@ -7078,22 +7144,41 @@ static rn_vk_image *create_image_layout(rn_vk *vk, int format, uint32_t w, uint3
                 idle->surfPlane != plane || idle->surfPitch != pitch ||
                 idle->mtlUsage != mtl_usage ||
                 idle->hasSwizzle != hasSwizzle || memcmp(idle->swizzle, canonical, sizeof(canonical)) != 0) continue;
-            if (recycled && idle->cacheAge >= recycled->cacheAge) continue;
-            if (lookups >= RN_VK_RECYCLE_LOOKUPS) continue;
-            lookups++;
-            if (alive(idle->surfId)) continue;
-            recycled = idle;
-            slot = (int)i;
-        }
-        if (recycled) {
-            recycled->cacheParkNs = 0;
-            vk->imageCache[slot] = NULL;
-            vk->imageCacheBytes -= image_cache_bytes(recycled);
-            if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
-            image_cache_host_leave_locked(vk, recycled);
-            atomic_fetch_add(&vk->recycledImages, 1);
+            unsigned pos = ncands;
+            while (pos > 0 && idle->cacheAge < cands[pos - 1].age) pos--;
+            if (pos >= RN_VK_RECYCLE_LOOKUPS) continue;
+            const unsigned end = ncands < RN_VK_RECYCLE_LOOKUPS ? ncands : RN_VK_RECYCLE_LOOKUPS - 1u;
+            for (unsigned k = end; k > pos; k--) cands[k] = cands[k - 1];
+            cands[pos].slot = (int)i;
+            cands[pos].idle = idle;
+            cands[pos].surfId = idle->surfId;
+            cands[pos].age = idle->cacheAge;
+            if (ncands < RN_VK_RECYCLE_LOOKUPS) ncands++;
         }
         pthread_mutex_unlock(&vk->renderPoolLock);
+        for (unsigned k = 0; k < ncands; k++) {
+            if (alive(cands[k].surfId)) continue;
+            pthread_mutex_lock(&vk->renderPoolLock);
+            rn_vk_image *cur = vk->imageCache[cands[k].slot];
+            if (cur == cands[k].idle && cur->surfId == cands[k].surfId &&
+                image_recyclable_candidate(cur) &&
+                cur->format == format && cur->w == w && cur->h == h && cur->d == d &&
+                cur->samples == samples && cur->levels == levels && cur->layers == layers &&
+                cur->viewType == type && cur->lazySurface == lazy_staging &&
+                cur->surfPlane == plane && cur->surfPitch == pitch && cur->mtlUsage == mtl_usage &&
+                cur->hasSwizzle == hasSwizzle && memcmp(cur->swizzle, canonical, sizeof(canonical)) == 0) {
+                recycled = cur;
+                recycled->cacheParkNs = 0;
+                vk->imageCache[cands[k].slot] = NULL;
+                vk->imageCacheBytes -= image_cache_bytes(recycled);
+                if (recycled->stage) vk->imageCacheStageBytes -= buffer_capacity(recycled->stage);
+                image_cache_host_leave_locked(vk, recycled);
+                atomic_fetch_add(&vk->recycledImages, 1);
+                pthread_mutex_unlock(&vk->renderPoolLock);
+                break;
+            }
+            pthread_mutex_unlock(&vk->renderPoolLock);
+        }
     }
     if (recycled) {
         if (recycled->sharedExported && recycled->surfId)
@@ -9306,18 +9391,18 @@ fail:
 }
 int rn_vk_image_is_host(rn_vk_image *im) { return (im->base ? im->base : im)->hostmem; }
 size_t rn_vk_image_row_bytes(rn_vk_image *im) { rn_vk_image *r = im->base ? im->base : im; return r->hostmem ? r->hostpitch : (size_t)im->w * im->texel; }
-static rn_vk *g_readback_vk;                                    // the device of the last render pass, for the lazy readback below
 static void image_readback_now(rn_vk *vk, rn_vk_image *r);
 void *rn_vk_image_staging(rn_vk_image *im) {
     rn_vk_image *r = im->base ? im->base : im;
     // The readback uses the shared recording scratch and queue: acquire recordLock before submitLock
     // so readbacks from other threads (replaceRegion, getBytes) serialize against async recording.
-    if (r->gpudirty && !r->hostmem && g_readback_vk) {
-        lock_record(g_readback_vk);
-        lock_submit(g_readback_vk);
-        if (r->gpudirty) image_readback_now(g_readback_vk, r);
-        unlock_submit(g_readback_vk);
-        unlock_record(g_readback_vk);
+    rn_vk *rbvk = __atomic_load_n(&g_readback_vk, __ATOMIC_ACQUIRE);
+    if (r->gpudirty && !r->hostmem && rbvk) {
+        lock_record(rbvk);
+        lock_submit(rbvk);
+        if (r->gpudirty) image_readback_now(rbvk, r);
+        unlock_submit(rbvk);
+        unlock_record(rbvk);
     }
     return r->hostmem ? r->hostptr : rn_vk_image_subresource(im, 0, 0, NULL);
 }
@@ -10006,22 +10091,38 @@ static void images_out(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *const *im, un
 static void images_mark_gpu(rn_vk_image *const *im, unsigned n) {
     for (unsigned i = 0; i < n; i++) { rn_vk_image *r = im[i]->base ? im[i]->base : im[i]; if (!r->hostmem) r->gpudirty = 1; }
 }
+static int resolve_fence_wait(rn_vk *vk, const char *path, VkFence fence, uint64_t serial,
+                              VkResult wait, uint64_t start, uint64_t elapsed, int *executed);
+
 static void image_readback_now(rn_vk *vk, rn_vk_image *r) {
+    if (!vk || vk->deviceFailed || vk->quarantined) return;
     VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return;
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     rn_vk_image *one[1] = {r};
+    int unconfirmed = 0;
     if (vk->BeginCommandBuffer(cb, &cbb) == VK_SUCCESS) {
         images_out(vk, cb, one, 1);                                  // clears gpudirty
         if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
             VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-            if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+            if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) {
+                const uint64_t serial = __atomic_add_fetch(&vk->submitted, 1, __ATOMIC_ACQ_REL);
+                const uint64_t start = rn_profile_start();
+                const VkResult wr = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+                const uint64_t elapsed = start ? rn_profile_now() - start : 0;
+                int executed = 0;
+                if (resolve_fence_wait(vk, "image_readback", fence, serial, wr, start, elapsed, &executed) == RN_VK_UNCONFIRMED)
+                    unconfirmed = 1;
+                if (!executed && !r->hostmem) r->gpudirty = 1;
+            }
         }
     }
-    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
-    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    if (!unconfirmed) {
+        if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    }
 }
 // Debug aid for a pass capture: reads the image back from the card into a scratch buffer and compares it with the host copy it was uploaded from. 0 when compared (ndiff = bytes that differ,
 // first = offset of the first), 1 when not (a view, an image over host memory, a host copy not uploaded yet, or the card's own newer data).
@@ -10037,10 +10138,11 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
     int rc = 1;
     lock_record(vk);
     lock_submit(vk);
-    if (!im->dirty && !im->gpudirty && im->initialized) {
+    if (!im->dirty && !im->gpudirty && im->initialized && !vk->deviceFailed && !vk->quarantined) {
         const size_t bytes = (size_t)im->w * im->h * im->d * im->texel;
         rn_vk_buffer *tmp = rn_vk_buffer_create(vk, bytes);
         VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
+        int unconfirmed = 0;
         VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -10053,22 +10155,33 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
                 vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
                 if (vk->EndCommandBuffer(cb) == VK_SUCCESS && vk->CreateFence(vk->dev, &fci, NULL, &fence) == VK_SUCCESS) {
                     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-                    if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS && vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS) {
-                        const uint8_t *a = rn_vk_buffer_contents(im->stage), *b = rn_vk_buffer_contents(tmp);
-                        size_t n = 0, f = 0;
-                        for (size_t k = 0; k < bytes; k++) if (a[k] != b[k]) { if (!n) f = k; n++; }
-                        *ndiff = n; *first = f; rc = 0;
-                        if (n && host && card) {        // copies of both, for the caller to look at (and free)
-                            *host = malloc(bytes); *card = malloc(bytes);
-                            if (*host && *card) { memcpy(*host, a, bytes); memcpy(*card, b, bytes); } else { free(*host); free(*card); *host = *card = NULL; }
+                    if (vk->QueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) {
+                        const uint64_t serial = __atomic_add_fetch(&vk->submitted, 1, __ATOMIC_ACQ_REL);
+                        const uint64_t start = rn_profile_start();
+                        const VkResult wr = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+                        const uint64_t elapsed = start ? rn_profile_now() - start : 0;
+                        int executed = 0;
+                        if (resolve_fence_wait(vk, "image_verify", fence, serial, wr, start, elapsed, &executed) == RN_VK_UNCONFIRMED)
+                            unconfirmed = 1;
+                        if (executed) {
+                            const uint8_t *a = rn_vk_buffer_contents(im->stage), *b = rn_vk_buffer_contents(tmp);
+                            size_t n = 0, f = 0;
+                            for (size_t k = 0; k < bytes; k++) if (a[k] != b[k]) { if (!n) f = k; n++; }
+                            *ndiff = n; *first = f; rc = 0;
+                            if (n && host && card) {        // copies of both, for the caller to look at (and free)
+                                *host = malloc(bytes); *card = malloc(bytes);
+                                if (*host && *card) { memcpy(*host, a, bytes); memcpy(*card, b, bytes); } else { free(*host); free(*card); *host = *card = NULL; }
+                            }
                         }
                     }
                 }
             }
-            if (fence) vk->DestroyFence(vk->dev, fence, NULL);
-            vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+            if (!unconfirmed) {
+                if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+                vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+            }
         }
-        if (tmp) rn_vk_buffer_destroy(vk, tmp);
+        if (tmp && !unconfirmed) rn_vk_buffer_destroy(vk, tmp);
     }
     unlock_submit(vk);
     unlock_record(vk);
@@ -15428,6 +15541,10 @@ static void resolve_visibility(rn_vk *vk, VkCommandBuffer cb, const rn_vk_pass_e
         const uint32_t push[] = {slots, count};
         vk->CmdPushConstants(cb, shader->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
         const uint32_t groups = (slots + 63u) / 64u;
+        if (groups > vk->maxComputeGroupCount[0]) {
+            fprintf(stderr, "rednavi: visibility reduction clamped from %u to %u workgroups\n",
+                    groups, vk->maxComputeGroupCount[0]);
+        }
         vk->CmdDispatch(cb, groups < vk->maxComputeGroupCount[0] ? groups : vk->maxComputeGroupCount[0], 1, 1);
         const VkMemoryBarrier fromCompute = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
@@ -16977,10 +17094,11 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     if (vk->CreateFramebuffer(vk->dev, &nfbi, NULL, &nfb) == VK_SUCCESS) {
                         if (!fb_cache_insert(vk, nfb, nextRp, W, H, layers, rnviews, rviews, rimgs)) {
                             if (!fbOwned && !fb) { fb = nfb; fbOwned = 1; }
-                            else { vk->DestroyFramebuffer(vk->dev, nfb, NULL); nfb = activeFb; }
+                            else { vk->DestroyFramebuffer(vk->dev, nfb, NULL); rc = 2; goto done; }
                         }
                     } else {
-                        nfb = activeFb;
+                        rc = 2;
+                        goto done;
                     }
                 }
                 activeFb = nfb;
@@ -17940,8 +18058,9 @@ int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt) return 6;
     lock_record(vk);
     lock_submit(vk);                             // the command pool and the queue are single: also when the caller is not the committing thread
-    g_readback_vk = vk;                          // a copy can be the first thing a process does on the card: the destination must be readable afterwards
-    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
+    if (vk->deviceFailed || vk->quarantined) { unlock_submit(vk); unlock_record(vk); return 3; }
+    __atomic_store_n(&g_readback_vk, vk, __ATOMIC_RELEASE); // a copy can be the first thing a process does on the card: the destination must be readable afterwards
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2; int unconfirmed = 0;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); unlock_record(vk); return 2; }
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -17952,10 +18071,20 @@ int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
     if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) goto done;
-    rc = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS ? 0 : 3;
+    {
+        const uint64_t serial = __atomic_add_fetch(&vk->submitted, 1, __ATOMIC_ACQ_REL);
+        const uint64_t start = rn_profile_start();
+        const VkResult wr = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+        const uint64_t elapsed = start ? rn_profile_now() - start : 0;
+        int executed = 0;
+        rc = resolve_fence_wait(vk, "image_copy", fence, serial, wr, start, elapsed, &executed);
+        if (rc == RN_VK_UNCONFIRMED) unconfirmed = 1;
+    }
 done:
-    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
-    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    if (!unconfirmed) {
+        if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    }
     unlock_submit(vk);
     unlock_record(vk);
     return rc;
@@ -17982,7 +18111,8 @@ int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint3
     if (!src || !dst || src->fmt != dst->fmt || sx + w > src->w || sy + h > src->h || dx + w > dst->w || dy + h > dst->h) return 6;
     lock_record(vk);
     lock_submit(vk);
-    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2;
+    if (vk->deviceFailed || vk->quarantined) { unlock_submit(vk); unlock_record(vk); return 3; }
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; int rc = 2; int unconfirmed = 0;
     VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) { unlock_submit(vk); unlock_record(vk); return 2; }
     VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -17993,10 +18123,20 @@ int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint3
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
     if (vk->QueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) goto done;
-    rc = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull) == VK_SUCCESS ? 0 : 3;
+    {
+        const uint64_t serial = __atomic_add_fetch(&vk->submitted, 1, __ATOMIC_ACQ_REL);
+        const uint64_t start = rn_profile_start();
+        const VkResult wr = vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, 8000000000ull);
+        const uint64_t elapsed = start ? rn_profile_now() - start : 0;
+        int executed = 0;
+        rc = resolve_fence_wait(vk, "image_copy_region", fence, serial, wr, start, elapsed, &executed);
+        if (rc == RN_VK_UNCONFIRMED) unconfirmed = 1;
+    }
 done:
-    if (fence) vk->DestroyFence(vk->dev, fence, NULL);
-    vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    if (!unconfirmed) {
+        if (fence) vk->DestroyFence(vk->dev, fence, NULL);
+        vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
+    }
     unlock_submit(vk);
     unlock_record(vk);
     return rc;

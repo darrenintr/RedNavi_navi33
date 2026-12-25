@@ -145,7 +145,8 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
                 if (!src) {
                     if (g->instance_offset >= g->instance_buf->size) goto fail;
                     const size_t avail = g->instance_buf->size - (size_t)g->instance_offset;
-                    const size_t copyLen = readBytes < avail ? readBytes : avail;
+                    if (readBytes > avail) goto fail;
+                    const size_t copyLen = readBytes;
                     stagingSrc = rn_vk_upload_acquire(vk, copyLen);
                     if (!stagingSrc || !rn_vk_buffer_copy(vk, g->instance_buf, g->instance_offset, stagingSrc, 0, copyLen)) {
                         if (stagingSrc) rn_vk_upload_release(vk, stagingSrc);
@@ -157,6 +158,10 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
                     src += g->instance_offset;
                 }
                 const size_t srcAvail = stagingSrc ? stagingSrc->size : (g->instance_buf->size - (size_t)g->instance_offset);
+                if (g->prim_count > 0 && (((size_t)(g->prim_count - 1u) * stride + 64u) > srcAvail)) {
+                    if (stagingSrc) rn_vk_upload_release(vk, stagingSrc);
+                    goto fail;
+                }
                 const size_t needBytes = (size_t)g->prim_count * sizeof(VkAccelerationStructureInstanceKHR);
                 rn_vk_buffer *vkInst = rn_vk_buffer_create(vk, needBytes);
                 if (!vkInst || !vkInst->address) {
@@ -168,7 +173,6 @@ static int rn_accel_fill_geoms(rn_vk *vk, const rn_vk_accel_build_desc *desc, in
                 memset(dst, 0, needBytes);
                 for (uint32_t k = 0; k < g->prim_count; k++) {
                     const size_t off = (size_t)k * stride;
-                    if (off + 64u > srcAvail) break;
                     const float *m = (const float *)(src + off);
                     // Metal MTLPackedFloat4x3 is 4 columns x 3 rows -> transpose into Vulkan 3 rows x 4 columns.
                     for (int row = 0; row < 3; row++) {

@@ -30,6 +30,7 @@ void rn_hang_destroy(rn_hang *h);
 // buffer that hung can be written at the moment the wait gives up.
 void rn_hang_set_current(rn_hang *h, void *records);
 void rn_hang_clear_current(rn_hang *h);
+void rn_hang_clear_current_if(rn_hang *h, void *records);
 uint64_t rn_hang_current_number(const rn_hang *h);
 
 // Forgets the lines of the state of the card, so that a second hang in the same process does not keep the lines of the first one.

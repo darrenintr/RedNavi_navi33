@@ -659,6 +659,10 @@ int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue
                              u32 vmid, int interrupt);
 // Fallback kernel device-local VRAM constant fill via GFX11 PKT3_DMA_DATA on the active compute queue
 // (works even when SDMA is not mapped).
+int rn_navi33_cp_dma_fill_vram_submit(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                                      u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                                      u64 fence_va, u32 *fence_seq, u32 *submitted_seq);
+int rn_navi33_cp_dma_fill_vram_wait(volatile u32 *fence_cpu, u32 seq);
 int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
                                u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
                                u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq);

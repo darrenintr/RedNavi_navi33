@@ -178,6 +178,13 @@ void rn_hang_clear_current(rn_hang *h) {
     atomic_store_explicit(&h->current, NULL, memory_order_release);
 }
 
+void rn_hang_clear_current_if(rn_hang *h, void *records) {
+    if (!h || !records) return;
+    void *expected = records;
+    (void)atomic_compare_exchange_strong_explicit(&h->current, &expected, NULL,
+                                                  memory_order_acq_rel, memory_order_acquire);
+}
+
 uint64_t rn_hang_current_number(const rn_hang *h) {
     if (!h) return 0;
     return atomic_load_explicit(&h->current_number, memory_order_acquire);

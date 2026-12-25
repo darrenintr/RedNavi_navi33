@@ -453,7 +453,8 @@ static int rn_vk_heap_ensure_locked(rn_vk *vk, rn_vk_bindless *bh) {
             .offset = 0,
             .range = 64,
         };
-        vk->CreateBufferView(vk->dev, &bvi, NULL, &bh->neutralTexelViews[t]);
+        if (vk->CreateBufferView(vk->dev, &bvi, NULL, &bh->neutralTexelViews[t]) != VK_SUCCESS)
+            bh->neutralTexelViews[t] = VK_NULL_HANDLE;
     }
 
     /* Create neutral 1x1 images and write element 0 of all 71 canonical Set 2 bindings. */
@@ -636,6 +637,12 @@ static void rn_vk_heap_track_buffer(rn_vk *vk, rn_vk_buffer *b) {
     if (bh->resCount < bh->resCap) {
         bh->resBufs[bh->resCount++] = b;
         bh->resDirty = 1;
+    } else {
+        static _Atomic unsigned resDropSaid = 0;
+        const unsigned n = atomic_fetch_add_explicit(&resDropSaid, 1u, memory_order_relaxed);
+        if (n < 4u || (n & (n - 1u)) == 0u)
+            fprintf(stderr, "rednavi: bindless resident buffer table full (%u); dropped tracking #%u\n",
+                    RN_HEAP_MAX_RESIDENT_BUFS, n + 1u);
     }
     pthread_mutex_unlock(&bh->lock);
 }
