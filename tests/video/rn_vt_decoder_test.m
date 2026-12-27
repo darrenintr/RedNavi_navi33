@@ -9,7 +9,9 @@
 // VideoToolbox finish the delayed frames each time; its output has to be identical as well.
 //
 //   make test-vt-decoder
-//   build/rn_vt_decoder_test [path/to/RedNaviMTLDriver.bundle]
+//   build/rn_vt_decoder_test [--standalone|--expect-unavailable] [path/to/RedNaviMTLDriver.bundle]
+// --standalone tests the independent decoder, without instantiating a Metal device.
+// --expect-unavailable checks the same library in a disabled or empty bundle.
 //
 // The VideoToolbox entry points are looked up with dlsym: the driver that Metal loads into this process rebinds
 // the GOT of non-system images, and the test is about the path that does not go through that rebinding.
@@ -94,7 +96,8 @@ typedef struct {
 
 static void decoded(void *refCon, void *frameRefCon, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
                     CMTime pts, CMTime duration) {
-    (void)frameRefCon; (void)duration;
+    (void)duration;
+    if (frameRefCon) pts = CMSampleBufferGetPresentationTimeStamp((CMSampleBufferRef)frameRefCon);
     Collector *c = refCon;
     if (status || !image) {
         if (status || !(flags & kVTDecodeInfo_FrameDropped)) c->errors++;
@@ -115,7 +118,18 @@ static void decoded(void *refCon, void *frameRefCon, OSStatus status, VTDecodeIn
     }
 }
 
-// mode 0: asynchronous with temporal processing, one wait at the end. mode 1: a wait after every sample.
+// A client may be waiting for callbacks without ever requesting a VT drain.
+static BOOL received(NSMutableDictionary *frames, NSUInteger target) {
+    for (int i = 0; i < 400; ++i) {
+        @synchronized (frames) { if (frames.count == target) return YES; }
+        [NSThread sleepForTimeInterval:0.005];
+    }
+    return NO;
+}
+
+// Mode 0 uses temporal processing, mode 1 waits after every sample. Mode 2
+// mimics a browser. It supplies no timing or NotSync attachments, pauses
+// inside a GOP and expects the last callback before it asks VT to wait.
 static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, int *errors) {
     NSMutableDictionary *frames = [NSMutableDictionary dictionary];   // keeps the dictionary the callbacks fill alive
     Collector c = {.frames = frames, .errors = 0};
@@ -138,10 +152,27 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
     const VTDecodeFrameFlags flags = mode == 0
         ? (kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing)
         : kVTDecodeFrame_EnableAsynchronousDecompression;
+    NSUInteger submitted = 0;
     for (id sample in g_samples) {
-        st = p_decode(dec, (__bridge CMSampleBufferRef)sample, flags, NULL, NULL);
+        CMSampleBufferRef original = (__bridge CMSampleBufferRef)sample;
+        CMSampleBufferRef bare = NULL;
+        if (mode == 2) {
+            size_t size = CMSampleBufferGetTotalSampleSize(original);
+            if (CMSampleBufferCreateReady(NULL, CMSampleBufferGetDataBuffer(original), g_format,
+                                          1, 0, NULL, 1, &size, &bare) != noErr) {
+                ++c.errors;
+                break;
+            }
+        }
+        st = p_decode(dec, bare ? bare : original, flags, bare ? (void *)original : NULL, NULL);
+        if (bare) CFRelease(bare);
         if (st) c.errors++;
+        ++submitted;
         if (mode == 1) p_wait(dec);
+        if (mode == 2 && (submitted == 17 || submitted == g_samples.count) && !received(frames, submitted)) {
+            printf("  callback timeout after %lu samples before explicit drain\n", (unsigned long)submitted);
+            ++c.errors;
+        }
     }
     p_wait(dec);
     p_invalidate(dec);
@@ -212,6 +243,13 @@ static int run_codec(CMVideoCodecType codec, const char *name, BOOL reorder) {
     if (errRef || err0 || err1) { printf("  decode errors: reference %d, hardware %d, hardware with waits %d\n", errRef, err0, err1); fail = 1; }
     fail |= compare("hardware, temporal processing", ref, got0, g_samples.count);
     fail |= compare("hardware, wait after every sample", ref, got1, g_samples.count);
+    BOOL hw2 = NO;
+    int err2 = 0;
+    NSDictionary *got2 = decode_stream(YES, 2, &hw2, &err2);
+    const uint64_t extra = vcn_submits() - after;
+    printf("  VCN submissions for browser pause and resume: %llu\n", (unsigned long long)extra);
+    if (!hw2 || err2 || !extra || extra > 2 * g_samples.count) fail = 1;
+    fail |= compare("hardware, callbacks without VT drain", ref, got2, g_samples.count);
     if (after == before) { printf("  no VCN submission was counted\n"); fail = 1; }
     printf("%s: %s\n", name, fail ? "FAIL" : "ok");
     return fail;
@@ -220,8 +258,12 @@ static int run_codec(CMVideoCodecType codec, const char *name, BOOL reorder) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
+        BOOL disabled = argc > 1 && !strcmp(argv[1], "--expect-unavailable");
+        BOOL standalone = disabled || (argc > 1 && !strcmp(argv[1], "--standalone"));
+        if (standalone) { argc--; argv++; }
         const char *bundle = argc > 1 ? argv[1] : "build/Release/RedNaviMTLDriver.bundle";
-        NSString *exe = [@(bundle) stringByAppendingPathComponent:@"Contents/MacOS/RedNaviMTLDriver"];
+        NSString *exe = [@(bundle) stringByAppendingPathComponent:standalone ?
+            @"Contents/MacOS/librn_vcn.dylib" : @"Contents/MacOS/RedNaviMTLDriver"];
         void *driver = dlopen(exe.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
         if (!driver) { printf("cannot load %s: %s\n", exe.UTF8String, dlerror()); return 2; }
         uint32_t (*registerDecoders)(void) = (uint32_t (*)(void))dlsym(driver, "RedNaviVTRegisterDecoders");
@@ -237,6 +279,8 @@ int main(int argc, char **argv) {
         }
         const uint32_t mask = registerDecoders();
         printf("registered codec mask 0x%x\n", mask);
+        if (registerDecoders() != mask) { printf("FAIL: unstable codec registration\n"); return 1; }
+        if (disabled) { printf("%s\n", mask ? "FAIL: decoder should be unavailable" : "PASS"); return mask != 0; }
         if (!(mask & 1u)) { printf("FAIL: no H.264 decoder was registered\n"); return 1; }
         CFArrayRef list = NULL;
         if (copyList && copyList(NULL, &list) == noErr && list) {

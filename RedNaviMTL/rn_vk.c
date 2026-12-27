@@ -6,6 +6,7 @@
 #define _GNU_SOURCE // glibc exposes Dl_info and dladdr under this feature macro
 #endif
 #include "rn_vk.h"
+#include "rn_video_client.h"
 #include "../RedNavi/rn_uapi.h"
 #include "rn_shared_direct.h"
 #include "rn_host_import_share.h"
@@ -1562,9 +1563,7 @@ static void *rn_vk_dlopen_cached(const char *dir, int *outOwned, char *err, size
 }
 
 int rn_vk_video_client_allowed(void) {
-    const char *prog = rn_progname();
-    const int isWS = prog && strcmp(prog, "WindowServer") == 0;
-    return !isWS && !getenv("RN_VIDEO_DISABLE");
+    return rn_video_client_allowed_by_name(rn_progname()) && !getenv("RN_VIDEO_DISABLE");
 }
 
 static int rn_vk_video_device_supported(rn_vk *vk, uint32_t apiVersion) {

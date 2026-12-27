@@ -687,6 +687,8 @@ endif
 	./build/rn_surface_rows_test
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviVideo tests/host/rn_video_shared_surface_test.c -o build/rn_video_shared_surface_test
 	./build/rn_video_shared_surface_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_video_client_test.c -o build/rn_video_client_test
+	./build/rn_video_client_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
 	./build/navi33_p1_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi -Imesa-bridge/include tests/host/navi33_p2_test.cpp -o build/navi33_p2_test

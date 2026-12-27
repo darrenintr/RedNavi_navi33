@@ -23,7 +23,7 @@
     },
     {
       "id": "PI-005",
-      "path": "RedNaviMTL/rn_vk.c",
+      "path": "RedNaviMTL/rn_video_client.h",
       "pattern": "const int isWS = prog && strcmp\\(prog, \\\"WindowServer\\\"\\) == 0",
       "processes": [
         "WindowServer"
@@ -33,8 +33,8 @@
       "correctness_impact": true,
       "owner": "ADA-19 video owner",
       "rationale": "The shared Vulkan and VideoToolbox admission policy keeps decode queues out of WindowServer while cross-process video ownership is incomplete.",
-      "tests": [],
-      "evidence": "E0; no dedicated probe regression covers the WindowServer exclusion",
+      "tests": ["tests/host/rn_video_client_test.c"],
+      "evidence": "E1: the shared video eligibility check excludes WindowServer and unknown clients",
       "match_expected": true,
       "removal_criterion": "Use explicit client capability and queue isolation admission after ADA-17/ADA-19 evidence exists."
     },

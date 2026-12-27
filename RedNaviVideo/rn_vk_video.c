@@ -482,11 +482,14 @@ static void rn_self_vk_dir(char *out, size_t out_cap) {
     Dl_info info;
     if (!dladdr((const void *)rn_self_vk_dir, &info) || !info.dli_fname) return;
     char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", info.dli_fname);
+    if (snprintf(buf, sizeof(buf), "%s", info.dli_fname) >= (int)sizeof(buf)) return;
     char *macos = strstr(buf, "/Contents/MacOS/");
+#ifdef RN_VT_DECODE_ONLY
+    if (!macos || buf[0] != '/') return;
+#endif
     if (macos) {
         *macos = '\0';
-        snprintf(out, out_cap, "%s/Contents/Resources/vk", buf);
+        if (snprintf(out, out_cap, "%s/Contents/Resources/vk", buf) >= (int)out_cap) out[0] = '\0';
         return;
     }
     char *slash = strrchr(buf, '/');
@@ -503,12 +506,17 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
 
     const char *candidates[6];
     int n = 0;
+#ifdef RN_VT_DECODE_ONLY
+    (void)av_dir_override;
+    if (bundle_vk[0]) candidates[n++] = bundle_vk;
+#else
     if (av_dir_override && av_dir_override[0]) candidates[n++] = av_dir_override;
     const char *env_vk = getenv("RN_VK_DIR");
     if (env_vk && env_vk[0]) candidates[n++] = env_vk;
     if (bundle_vk[0]) candidates[n++] = bundle_vk;
     candidates[n++] = "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk";
     candidates[n++] = "/Users/Shared/rednavi-video/lgpl-shared/lib";
+#endif
 
     bool opened = false;
     for (int i = 0; i < n; i++) {
@@ -916,17 +924,25 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
     if (!ctx) return NULL;
     ctx->owns_vk = true;
 
-    const char *dir = vk_dir_override;
-    if (!dir || !dir[0]) dir = getenv("RN_VK_DIR");
     char bundle_vk[1024];
     rn_self_vk_dir(bundle_vk, sizeof(bundle_vk));
 
     const char *dirs[4];
     int nd = 0;
+#ifdef RN_VT_DECODE_ONLY
+    // A decoder loaded in a client process may only open its own signed
+    // resources. Missing files leave the platform decoder in charge.
+    (void)vk_dir_override;
+    const char *dir = bundle_vk;
+    if (bundle_vk[0]) dirs[nd++] = bundle_vk;
+#else
+    const char *dir = vk_dir_override;
+    if (!dir || !dir[0]) dir = getenv("RN_VK_DIR");
     if (dir && dir[0]) dirs[nd++] = dir;
     if (bundle_vk[0]) dirs[nd++] = bundle_vk;
     dirs[nd++] = "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk";
     dirs[nd++] = "/Library/Application Support/RedNavi/vk";
+#endif
 
     for (int i = 0; i < nd; i++) {
         char path[1024];
@@ -956,8 +972,17 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
         rn_vk_video_close(ctx);
         return NULL;
     }
-    uint32_t ver = 5;
-    if (neg) neg(&ver);
+    // RADV remembers the lowest interface version negotiated in this process.
+    // Asking for v5 here disables VK_LUNARG_direct_driver_loading for every
+    // later Metal instance. Older ICDs may still negotiate a lower version.
+    uint32_t ver = 7;
+    if (neg && neg(&ver) != VK_SUCCESS) {
+        snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason),
+                 "Vulkan ICD interface negotiation failed");
+        if (caps_out) *caps_out = ctx->caps;
+        rn_vk_video_close(ctx);
+        return NULL;
+    }
     ctx->caps.icd_loaded = true;
 
     PFN_vkCreateInstance createInst = (PFN_vkCreateInstance)ctx->gipa(NULL, "vkCreateInstance");
@@ -1192,12 +1217,15 @@ rn_vk_video_ctx_t *rn_vk_video_open(const char *vk_dir_override, rn_vk_video_cap
 
     ctx->caps.device_opened = true;
     ctx->caps.has_video_queue = true;
+#ifndef RN_VT_DECODE_ONLY
     if (ctx->vk_lib) {
         rn_video_init_shared_surface(ctx,
                                      dlsym(ctx->vk_lib, "rn_bridge_caps"),
                                      dlsym(ctx->vk_lib, "rn_bridge_shared_surface_v2"),
                                      dlsym(ctx->vk_lib, "rn_bridge_read_only_host_import"));
     }
+#endif
+
     rn_probe_video_caps(ctx, ctx->vk_inst, ctx->vk_pd, ctx->gipa, vid_ops, ctx->owned_dev_exts, ctx->owned_dev_ext_count);
     snprintf(ctx->caps.status_reason, sizeof(ctx->caps.status_reason), "ok");
     if (caps_out) *caps_out = ctx->caps;
