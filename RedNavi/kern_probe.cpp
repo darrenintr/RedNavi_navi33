@@ -3822,6 +3822,7 @@ void RedNaviProbe::publishNavi33SmuGov() {
         "early_eops", "idle_corrections",
         "enabled", "tier", "busy_pct", "smooth_busy_pct", "osc_pct", "osc_hold_boost",
         "target_mhz", "floor_mhz", "ceil_mhz", "transitions", "smu_errors",
+        "desktop_trim_mhz", "pacing_boosts", "pacing_fresh_pct",
         "thermal_hot_block_c", "thermal_step_down_c", "thermal_emergency_c", "thermal_from_pptable"
     };
     const uint32_t values[] = {
@@ -3837,6 +3838,9 @@ void RedNaviProbe::publishNavi33SmuGov() {
         st.ceilMhz,
         st.transitions,
         st.smuErrors,
+        st.desktop.trimMhz,
+        st.pacingBoosts,
+        st.desktop.freshPct,
         st.thermal.hotBlockC,
         st.thermal.stepDownC,
         st.thermal.emergencyC,
@@ -4068,6 +4072,8 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
     }
     const uint64_t nowNs = rn_now_ns();
     auto sample = govActivity.sample(nowNs);
+    const uint64_t lastVideoNs = govActivity.usage.lastVcnSubmitNs;
+    sample.videoActive = lastVideoNs && nowNs >= lastVideoNs && nowNs - lastVideoNs < 250000000ull;
     sample.wakeBurst = __atomic_exchange_n(&govWakeBurstPending, false, __ATOMIC_ACQ_REL);
     if (sample.submits > 0u && sample.eops == 0u && sample.busyNs == 0ull) {
         navi33UtilWindow.recordPct(sample.dtNs, rn_navi33::smu_governor::detail::computeBusyPct(sample), nowNs);
@@ -4075,6 +4081,11 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
         navi33UtilWindow.record(sample.dtNs, sample.busyNs, nowNs);
     }
     IOLockUnlock(govStatLock);
+
+    // Reuse IRQ accounting without taking the modeset/IRQ locks or reading DCN registers.
+    sample.periodNs = __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE);
+    sample.vblanks = __atomic_load_n(&presentPacingPub[0], __ATOMIC_RELAXED);
+    sample.newFrames = __atomic_load_n(&presentPacingPub[1], __ATOMIC_RELAXED);
 
     bool stillEnabled = false;
     bool changed = false;
@@ -4106,6 +4117,7 @@ void RedNaviProbe::tickNavi33SmuGovernor() {
                 navi33SmuBackoff.recordSuccess();
                 navi33SmuTelemetryQuarantined = false;
                 govLastHotspotC = govMetrics.avgTempC[rn_navi33::smu_telemetry::kTempHotspot];
+                sample.boardPowerW = govMetrics.avgBoardPowerW;
                 gotGovMetrics = true;
             } else if (govMetrics.smuTimedOut) {
                 navi33SmuBackoff.recordTimeout(nowNs);

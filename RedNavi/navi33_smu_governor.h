@@ -33,9 +33,18 @@ constexpr uint32_t kHotUpBusyPct = 60u;
 constexpr uint32_t kInteractiveDesktopMhz = 1500u;
 constexpr uint32_t kInteractiveBurstSubmits = 2u;
 constexpr uint32_t kInteractiveBurstBusyPct = 10u;
-constexpr uint32_t kHeavyBurstSubmits = 6u;
-constexpr uint32_t kHeavyBurstBusyPct = 15u;
 constexpr uint32_t kFloorWakeBusyPct = 20u;
+
+// RX 7600 desktop target, measured at the board (not the socket). Only
+// adjust the 1500 MHz tier, leaving its 1000 MHz interactive minimum intact.
+constexpr uint32_t kDesktopPowerW = 50u;
+constexpr uint32_t kDesktopTrimStepMhz = 100u;
+constexpr uint32_t kDesktopMaxTrimMhz = 200u;
+constexpr uint32_t kDesktopTrimHoldoffTicks = 2000u / kTickMs;
+constexpr uint32_t kDesktopRecoveryMaxMhz = 2100u;
+constexpr uint32_t kCadenceVblanks = 8u;
+constexpr uint32_t kProbeWindows = 5u;
+constexpr uint32_t kMinCadenceGainPct = 15u;
 
 // Downward anti-oscillation and hot-zone hysteresis thresholds
 // (scaled for 20 ms ticks to preserve 0.5-1.5 s wall-clock hysteresis
@@ -127,6 +136,30 @@ struct Sample {
     uint64_t submitDwords = 0u;
     uint32_t hotspotTempC = 0u; // 0 = unavailable / ignored
     bool wakeBurst = false;     // true when woken immediately on burst submit while capped
+    uint32_t boardPowerW = 0u;  // fresh governor poll only, 0 when not sampled
+    uint64_t periodNs = 0u;
+    uint64_t vblanks = 0u;
+    uint64_t newFrames = 0u;    // IRQ-sampled flip requests, not latch confirmations
+    bool videoActive = false;
+};
+
+struct DesktopFeedback {
+    uint64_t periodNs = 0u;
+    uint64_t startVblanks = 0u;
+    uint64_t startFrames = 0u;
+    uint64_t busyNs = 0u;
+    uint64_t elapsedNs = 0u;
+    uint32_t submits = 0u;
+    uint32_t freshPct = 0u;
+    uint32_t beforeBoostPct = 0u;
+    uint32_t boostWindows = 0u;
+    uint32_t boostSumPct = 0u;
+    uint32_t trimMhz = 0u;
+    uint32_t trimHoldoff = 0u;
+    bool primed = false;
+    bool rateValid = false;
+    bool triedBoost = false;
+    bool previousPressure = false;
 };
 
 struct State {
@@ -159,6 +192,8 @@ struct State {
     uint32_t thermalHoldCount = 0u;
     uint32_t transitions = 0u;
     uint32_t smuErrors = 0u;
+    DesktopFeedback desktop{};
+    uint32_t pacingBoosts = 0u;
 
     // Adaptive smoothing and ping-pong dwell state.
     bool smoothInitialized = false;
@@ -191,6 +226,105 @@ inline uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+// Work in refresh windows, not in submit counts. WindowServer can split a
+// frame into many cheap commands. Conversely, missing every second refresh
+// reduces both the number of submissions and the measured busy percentage.
+inline void updateDesktop(State &s, const Sample &sample, bool canBoost) {
+    DesktopFeedback &f = s.desktop;
+    // High refresh only. Re-prime on a mode change, sleep, or counter reset.
+    if (s.thermalOnlyCap || sample.periodNs < 4000000ull || sample.periodNs > 11111112ull ||
+        !f.primed || sample.periodNs != f.periodNs || sample.dtNs > 100000000ull ||
+        sample.vblanks < f.startVblanks || sample.newFrames < f.startFrames) {
+        f = DesktopFeedback{};
+        f.primed = true;
+        f.periodNs = sample.periodNs;
+        f.startVblanks = sample.vblanks;
+        f.startFrames = sample.newFrames;
+        return;
+    }
+    f.busyNs += sample.busyNs < sample.dtNs ? sample.busyNs : sample.dtNs;
+    f.elapsedNs += sample.dtNs;
+    f.submits += sample.submits;
+    const uint64_t blanks = sample.vblanks - f.startVblanks;
+    if (f.elapsedNs > 150000000ull || blanks > kCadenceVblanks * 2u) {
+        f = DesktopFeedback{};
+        return;
+    }
+    if (blanks < kCadenceVblanks) return;
+    const uint64_t frames = sample.newFrames - f.startFrames;
+    // The IRQ publishes independent atomics. Discard incoherent snapshots.
+    if (frames > blanks || !f.elapsedNs) {
+        f = DesktopFeedback{};
+        return;
+    }
+    const uint32_t previous = f.freshPct;
+    f.freshPct = static_cast<uint32_t>(100u * frames / blanks);
+    f.rateValid = true;
+    const uint32_t duty = static_cast<uint32_t>(100u * f.busyNs / f.elapsedNs);
+    const bool composing = frames >= 2u && f.submits >= 2u * frames;
+    const bool lostPace = composing && previous >= f.freshPct + 20u;
+    const bool pressure = composing && f.freshPct <= 75u && duty >= 30u &&
+        f.busyNs * 100u >= frames * f.periodNs * 55u;
+    // A single update after a quiet desktop need not wake the hot tier.
+    // Still react immediately to a loss of full-rate presentation.
+    const bool sustainedPressure = pressure && (f.previousPressure || previous >= 85u);
+    f.previousPressure = pressure;
+    f.startVblanks = sample.vblanks;
+    f.startFrames = sample.newFrames;
+    f.elapsedNs = f.busyNs = 0u;
+    f.submits = 0u;
+
+    // First undo a power trim. A low frame rate alone (e.g. video) does
+    // not justify a higher clock. Try 2100 only with real work per frame.
+    if (f.trimMhz && (lostPace || duty >= 70u)) {
+        f.trimMhz = 0u;
+        f.trimHoldoff = kDesktopTrimHoldoffTicks;
+        return;
+    }
+    if (f.boostWindows) {
+        // Require an improvement over the whole trial. A single good
+        // refresh window must not keep a capped client at the hot tier.
+        f.boostSumPct += f.freshPct;
+        if (!composing || duty < 20u) {
+            f.boostWindows = 0u;
+        } else if (--f.boostWindows == 0u &&
+                   f.boostSumPct >= (f.beforeBoostPct + kMinCadenceGainPct) * kProbeWindows) {
+            f.boostWindows = kProbeWindows;
+            f.boostSumPct = 0u;
+        }
+    } else if (canBoost && sustainedPressure && !f.triedBoost &&
+               (!sample.videoActive || previous >= 85u)) {
+        f.beforeBoostPct = f.freshPct;
+        f.boostWindows = kProbeWindows;
+        f.boostSumPct = 0u;
+        f.triedBoost = true;
+        ++s.pacingBoosts;
+    } else if ((!frames && !previous) || (canBoost && previous >= 85u && f.freshPct >= 85u)) {
+        f.triedBoost = false;
+    }
+}
+
+inline uint32_t desktopMax(State &s, const Sample &sample, uint32_t tierMhz,
+                           uint32_t targetMin, bool thermalBlocked) {
+    DesktopFeedback &f = s.desktop;
+    if (f.trimHoldoff) --f.trimHoldoff;
+    if (tierMhz != kInteractiveDesktopMhz || thermalBlocked || !f.rateValid ||
+        s.smoothBusyPct >= 57u || f.boostWindows) {
+        if (f.trimMhz) f.trimHoldoff = kDesktopTrimHoldoffTicks;
+        f.trimMhz = 0u;
+        return tierMhz;
+    }
+    // Reuse the once-a-second thermal poll. Never count an old reading
+    // at 50 Hz, and don't chase lower power by oscillating back up.
+    if (!f.trimHoldoff && sample.boardPowerW >= kDesktopPowerW && sample.boardPowerW <= 1000u &&
+        s.smoothBusyPct <= 53u && s.appliedMaxMhz == tierMhz - f.trimMhz) {
+        const uint32_t floor = targetMin > s.floorMhz ? targetMin : s.floorMhz;
+        const uint32_t trim = clampU32(f.trimMhz + kDesktopTrimStepMhz, 0u, kDesktopMaxTrimMhz);
+        f.trimMhz = tierMhz - clampU32(tierMhz - trim, floor, tierMhz);
+    }
+    return tierMhz - f.trimMhz;
 }
 
 inline void buildTierTable(State &s, uint32_t reqFloorMhz, uint32_t reqCeilMhz) {
@@ -351,6 +485,7 @@ inline void configure(State &s, bool enable, uint32_t reqFloorMhz, uint32_t reqC
         if (s.currentTier >= s.tierCount) s.currentTier = s.tierCount - 1u;
     }
     if (enable) {
+        s.desktop = DesktopFeedback{};
         s.downHoldCount = 0u;
         s.idleCount = 0u;
         s.hotUpHoldCount = 0u;
@@ -417,8 +552,6 @@ inline Decision step(State &s, const Sample &sample) {
     const bool interactiveBurst =
         (sample.submits >= kInteractiveBurstSubmits &&
          (busyPct >= kInteractiveBurstBusyPct || sample.wakeBurst));
-    const bool heavyBurst =
-        (sample.submits >= kHeavyBurstSubmits && busyPct >= kHeavyBurstBusyPct);
     const bool floorWake =
         (currTier == 0u && s.tiers[currTier] < kInteractiveDesktopMhz && busyPct >= kFloorWakeBusyPct);
 
@@ -426,6 +559,20 @@ inline Decision step(State &s, const Sample &sample) {
     const bool thermalEmergency = hotspotC >= s.thermal.emergencyC;
     const bool thermalStepDown = hotspotC >= s.thermal.stepDownC;
     const bool thermalHotBlocked = hotspotC >= s.thermal.hotBlockC;
+    detail::updateDesktop(s, sample, hasHotStepTier && s.tiers[hotStepTier] <= kDesktopRecoveryMaxMhz &&
+                          !thermalHotBlocked && busyPct < kHotUpBusyPct &&
+                          s.tiers[currTier] == kInteractiveDesktopMhz);
+    if (thermalHotBlocked) s.desktop.boostWindows = 0u;
+    // gov=2 retains its original uncapped policy and dynamic soft minimum.
+    const bool pacingBoost = s.thermalOnlyCap
+        ? (sample.submits >= 6u && busyPct >= 15u)
+        : (s.desktop.boostWindows != 0u && !thermalHotBlocked);
+    // Normal load bursts can reach 2900 without going through a 2100
+    // pacing trial. Don't hold either hot tier forever in the 46..59%
+    // band when the high-refresh desktop is still presenting slowly.
+    // Retain the normal down dwell, successful trial and full-rate guards.
+    const bool slowDesktop = s.desktop.rateValid && s.desktop.freshPct > 0u &&
+        s.desktop.freshPct <= 75u && busyPct < kHotUpBusyPct;
     bool voluntaryDown = false;
     bool idleStepDown = false;
 
@@ -460,19 +607,17 @@ inline Decision step(State &s, const Sample &sample) {
                 proposedTier < desktopTier) {
                 proposedTier = desktopTier;
             }
-            if (hasHotStepTier && !thermalHotBlocked && heavyBurst &&
+            if (hasHotStepTier && !thermalHotBlocked && pacingBoost &&
                 currTier < hotStepTier && proposedTier < hotStepTier) {
                 proposedTier = hotStepTier;
             }
         }
 
-        // Entering or climbing within hot tiers (>= kHotTierMhz) requires genuine
-        // sustained heavy load (>= kHotUpBusyPct, or sustained multi-client heavy
-        // compositing bursts for the first hot tier) and thermal headroom (below the hot block threshold).
-        const bool allowHeavyHotStep =
-            hasHotStepTier && heavyBurst && proposedTier == hotStepTier && !thermalHotBlocked;
+        // A pacing recovery can request only the first hot tier. Higher
+        // clocks still require sustained load and thermal headroom.
+        const bool allowPacingStep = hasHotStepTier && pacingBoost && proposedTier == hotStepTier;
         if (proposedTier > currTier && s.tiers[proposedTier] >= kHotTierMhz &&
-            ((busyPct < kHotUpBusyPct && !allowHeavyHotStep) || thermalHotBlocked)) {
+            ((busyPct < kHotUpBusyPct && !allowPacingStep) || thermalHotBlocked)) {
             if (hasCoolTier && s.tiers[currTier] < kHotTierMhz && highestCoolTier > currTier) {
                 proposedTier = highestCoolTier;
             } else {
@@ -504,12 +649,13 @@ inline Decision step(State &s, const Sample &sample) {
             } else {
                 s.idleCount = 0u;
                 if (currTier > 0u && s.tiers[currTier] >= kHotTierMhz) {
-                    // Hold the first hot tier steadily while sustained multi-client
-                    // 100 Hz compositing bursts persist with thermal headroom;
-                    // otherwise exit hot tiers quickly without projected-load blocking.
-                    if (hasHotStepTier && currTier == hotStepTier && heavyBurst && !thermalHotBlocked) {
+                    const bool recoveryTier = hasHotStepTier && currTier == hotStepTier;
+                    // Once a trial ends, release even inside the normal
+                    // 46..59% hysteresis band unless load warrants boost.
+                    const bool endTrial = recoveryTier && s.desktop.triedBoost && busyPct < kHotUpBusyPct;
+                    if (recoveryTier && pacingBoost && !thermalHotBlocked) {
                         s.downHoldCount = 0u;
-                    } else if (busyPct <= kHotDownThresholdPct) {
+                    } else if (busyPct <= kHotDownThresholdPct || endTrial || slowDesktop) {
                         s.downHoldCount++;
                     } else {
                         s.downHoldCount = 0u;
@@ -556,6 +702,11 @@ inline Decision step(State &s, const Sample &sample) {
         }
         s.steadyTicks = 0u;
     } else if (voluntaryDown) {
+        // The higher clock was just tried. Avoid immediately trying it
+        // again until the desktop goes quiet or recovers full cadence.
+        if (slowDesktop && s.tiers[currTier] >= kHotTierMhz &&
+            s.tiers[nextTier] == kInteractiveDesktopMhz)
+            s.desktop.triedBoost = true;
         s.lastDownFromTier = currTier;
         s.ticksSinceDown = 0u;
         s.steadyTicks = 0u;
@@ -594,7 +745,6 @@ inline Decision step(State &s, const Sample &sample) {
             targetMax = hasCoolTier ? s.tiers[highestCoolTier] : s.ceilMhz;
         }
     }
-    s.lastTargetMhz = targetMax;
     uint32_t targetMin = s.hwMinMhz;
     if (!thermalEmergency && !thermalStepDown && !thermalHotBlocked &&
         nextTier > 0u && tierMhz >= kInteractiveDesktopMhz) {
@@ -603,6 +753,9 @@ inline Decision step(State &s, const Sample &sample) {
         // returns immediately to hwMinMhz on idle/light tiers or thermal pressure.
         targetMin = detail::clampU32(s.tiers[nextTier - 1u], s.hwMinMhz, targetMax);
     }
+    if (!s.thermalOnlyCap)
+        targetMax = detail::desktopMax(s, sample, tierMhz, targetMin, thermalHotBlocked);
+    s.lastTargetMhz = targetMax;
 
     d.newTier = nextTier;
     d.busyPct = busyPct;

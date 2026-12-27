@@ -311,7 +311,7 @@ void testInteractiveDesktopWakeupAndHold() {
     init(s, cfg);
     recordApplyResult(s, true, 600u, true);
 
-    // 1. From idle floor (300 MHz), a 36% busy tick immediately wakes to 1500 MHz (soft-min 1000) in 1 tick (50 ms).
+    // 1. From idle floor (300 MHz), a 36% busy tick immediately wakes to 1500 MHz (soft-min 1000) in 1 tick (20 ms).
     s.currentTier = 0u;
     s.appliedMaxMhz = 300u;
     s.appliedMinMhz = 255u;
@@ -319,7 +319,7 @@ void testInteractiveDesktopWakeupAndHold() {
     assert(dWake.shouldApply && dWake.newTier == 3u && dWake.targetMaxMhz == 1500u && dWake.targetMinMhz == 1000u);
     recordApplyResult(s, true, dWake.targetMaxMhz, dWake.syncSoftMin, dWake.targetMinMhz);
 
-    // 2. From 600 MHz, a continuous 100 Hz burst (5 submits/50ms, 20% busy) boosts to 1500 MHz
+    // 2. From 600 MHz, a continuous 100 Hz burst (5 submits/20ms, 20% busy) boosts to 1500 MHz
     //    immediately (soft-min 1000) and holds 1500 MHz steadily without oscillating back to 1000 MHz.
     s.currentTier = 1u;
     s.appliedMaxMhz = 600u;
@@ -341,61 +341,170 @@ void testInteractiveDesktopWakeupAndHold() {
     assert(dDown.shouldApply && dDown.newTier == 2u && dDown.targetMaxMhz == 1000u && dDown.targetMinMhz == 255u);
 }
 
-void testHeavyMultiClientBurstToHotStepTier() {
+// The same 20 ms CP trace can represent two 100 Hz frames, a video
+// frame every other refresh, or a compositor missing half its deadlines.
+struct DesktopTrace {
     State s{};
-    Config cfg{};
-    cfg.startEnabled = true;
-    init(s, cfg);
-    recordApplyResult(s, true, 600u, true, 255u);
-
-    // 1. Sustained multi-client 100 Hz burst (20 submits/50ms, 22% busy, cool 60 C):
-    //    tick 1 immediately jumps to 1500 MHz (soft-min 1000), and after kHotUpHoldTicks
-    //    sustained ticks steps cleanly to the first hot tier (2100 MHz, soft-min 1500)
-    //    without jumping to 2900 MHz.
-    Decision d1 = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
-    assert(d1.shouldApply && d1.newTier == 3u && d1.targetMaxMhz == 1500u && d1.targetMinMhz == 1000u);
-    recordApplyResult(s, true, d1.targetMaxMhz, d1.syncSoftMin, d1.targetMinMhz);
-    for (uint32_t i = 1u; i + 1u < kHotUpHoldTicks; ++i) {
-        Decision dHold = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
-        assert(!dHold.shouldApply && s.currentTier == 3u);
-    }
-    Decision dBoost = step(s, makeSample(22u, 20u, 20u, 4000u, 60u));
-    assert(dBoost.shouldApply && dBoost.newTier == 4u && dBoost.targetMaxMhz == 2100u && dBoost.targetMinMhz == 1500u);
-    recordApplyResult(s, true, dBoost.targetMaxMhz, dBoost.syncSoftMin, dBoost.targetMinMhz);
-
-    // 2. Holds 2100 MHz steadily while the heavy burst continues and hotspot stays < 75 C.
-    for (uint32_t i = 0u; i < kHotDownHoldTicks + 10u; ++i) {
-        Decision dKeep = step(s, makeSample(22u, 20u, 20u, 4000u, 62u));
-        assert(!dKeep.shouldApply && s.currentTier == 4u && dKeep.targetMaxMhz == 2100u && dKeep.targetMinMhz == 1500u);
+    Sample sample{};
+    explicit DesktopTrace(uint32_t floor = 300u, uint32_t ceil = 2900u) {
+        Config cfg{};
+        cfg.startEnabled = true;
+        cfg.floorMhz = floor;
+        cfg.ceilMhz = ceil;
+        init(s, cfg);
+        sample.periodNs = 9995294u;
+        sample.dtNs = 20000000ull;
+        sample.hotspotTempC = 60u;
+        sample.submits = sample.eops = 8u;
     }
 
-    // 3. Thermal block (>= 75 C) immediately stops holding 2100 MHz and steps down to 1500 MHz
-    //    in kHotDownHoldTicks with soft-min dropped to hwMinMhz (255).
-    for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
-        Decision dWarm = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
-        assert(s.currentTier == 4u && dWarm.targetMinMhz == 255u);
-        if (dWarm.shouldApply) recordApplyResult(s, true, dWarm.targetMaxMhz, dWarm.syncSoftMin, dWarm.targetMinMhz);
+    Decision tick(uint32_t busy, uint32_t frames, uint32_t boardW = 0u) {
+        sample.busyNs = sample.dtNs * busy / 100u;
+        sample.vblanks += 2u;
+        sample.newFrames += frames;
+        sample.boardPowerW = boardW;
+        const Decision d = step(s, sample);
+        assert(d.targetMinMhz <= d.targetMaxMhz && d.targetMaxMhz <= s.ceilMhz);
+        assert(d.targetMaxMhz >= s.floorMhz);
+        if (d.shouldApply) recordApplyResult(s, true, d.targetMaxMhz, d.syncSoftMin, d.targetMinMhz);
+        return d;
     }
-    Decision dCool = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
-    assert(dCool.shouldApply && dCool.newTier == 3u && dCool.targetMaxMhz == 1500u && dCool.targetMinMhz == 255u);
-    recordApplyResult(s, true, dCool.targetMaxMhz, dCool.syncSoftMin, dCool.targetMinMhz);
+};
 
-    // 4. While warm (>= 75 C), heavyBurst cannot re-enter 2100 MHz.
-    for (uint32_t i = 0u; i < kHotUpHoldTicks + 4u; ++i) {
-        Decision dBlocked = step(s, makeSample(22u, 20u, 20u, 4000u, 76u));
-        assert(!dBlocked.shouldApply && s.currentTier == 3u);
-    }
+void testManySubmitsAndPowerTrim() {
+    DesktopTrace t;
+    t.sample.submits = t.sample.eops = 20u;
+    Decision d = t.tick(22u, 2u);
+    assert(d.targetMaxMhz == 1500u && d.targetMinMhz == 1000u);
+    // Many cheap submissions on a healthy desktop must not force 2100 MHz.
+    for (int i = 0; i < 100; ++i) assert(!t.tick(34u, 2u, 49u).shouldApply);
+    assert(t.s.pacingBoosts == 0u && t.s.desktop.freshPct == 100u);
+    d = t.tick(34u, 2u, 50u);
+    assert(d.shouldApply && !d.syncSoftMin && d.targetMaxMhz == 1400u);
+    for (int i = 0; i < 49; ++i) assert(!t.tick(34u, 2u).shouldApply);
+    // No repeated trim from stale telemetry. A second high reading can
+    // take another step, but never below 1300 MHz or the custom floor.
+    d = t.tick(34u, 2u, 51u);
+    assert(d.targetMaxMhz == 1300u && d.targetMinMhz == 1000u);
+    for (int i = 0; i < 100; ++i) assert(!t.tick(34u, 2u, i % 2 ? 48u : 50u).shouldApply);
+    DesktopTrace custom(1450u, 2100u);
+    for (int i = 0; i < 60; ++i) custom.tick(30u, 2u);
+    assert(custom.tick(30u, 2u, 55u).targetMaxMhz == 1450u);
+    // Sustained compute still has access to the highest tier.
+    for (int i = 0; i < 40; ++i) d = t.tick(95u, 2u, 61u);
+    assert(d.targetMaxMhz == 2900u && t.s.desktop.trimMhz == 0u);
+}
 
-    // 5. Once cooled back to 60 C and burst stops (submits drops to 4), 2100 MHz exits to 1500 MHz in kHotDownHoldTicks.
-    s.currentTier = 4u;
-    s.appliedMaxMhz = 2100u;
-    s.appliedMinMhz = 1500u;
-    for (uint32_t i = 0u; i + 1u < kHotDownHoldTicks; ++i) {
-        Decision dCalm = step(s, makeSample(22u, 4u, 4u, 1000u, 60u));
-        assert(!dCalm.shouldApply && s.currentTier == 4u);
+void testExitHotDesktopAfterBurst() {
+    // RX 7600 at 100 Hz: after a burst, about 31 changes/s and 51-54%
+    // smoothed busy were enough to keep 2900 MHz indefinitely. Model
+    // the cadence at tick resolution, not by treating 1 Hz polls as ticks.
+    for (uint32_t start = 4u; start <= 5u; ++start) {
+        DesktopTrace t;
+        t.s.currentTier = start;
+        recordApplyResult(t.s, true, t.s.tiers[start], true, t.s.tiers[start - 1u]);
+        t.sample.hotspotTempC = 89u;
+        setThermalLimits(t.s, deriveThermalLimits(110u, 89u));
+        seedSmooth(t.s, 53u);
+        for (int i = 0; i < 150; ++i) {
+            const uint32_t power = t.s.currentTier == 5u ? 161u : t.s.currentTier == 4u ? 63u : 49u;
+            const auto d = t.tick(i % 2 ? 73u : 33u, i % 3 ? 1u : 0u, i % 25 == 0 ? power : 0u);
+            if (i < 20) assert(d.newTier == start);
+            if (i >= 65) assert(d.targetMaxMhz == 1500u && d.targetMinMhz == 1000u);
+        }
+        assert(t.s.transitions == start - 3u && t.s.pacingBoosts == 0u);
+        // A real load step is still allowed to climb all the way back up.
+        for (int i = 0; i < 120; ++i) t.tick(96u, 1u);
+        assert(t.s.lastTargetMhz == 2900u);
+        for (int i = 0; i < 240; ++i) t.tick(53u, i % 3 ? 1u : 0u);
+        assert(t.s.lastTargetMhz == 1500u && t.s.appliedMinMhz == 1000u);
     }
-    Decision dStepDown = step(s, makeSample(22u, 4u, 4u, 1000u, 60u));
-    assert(dStepDown.shouldApply && dStepDown.newTier == 3u && dStepDown.targetMaxMhz == 1500u && dStepDown.targetMinMhz == 1000u);
+    // Preserve hot-tier hysteresis for full-rate output, invalid timing,
+    // non-presenting compute and a load still above the hot entry point.
+    for (int mode = 0; mode < 4; ++mode) {
+        DesktopTrace t;
+        t.s.currentTier = 5u;
+        recordApplyResult(t.s, true, 2900u, true, 2100u);
+        if (mode == 1) t.sample.periodNs = 0u;
+        for (int i = 0; i < 160; ++i) {
+            const auto d = t.tick(mode == 3 ? 70u : 53u, mode == 0 ? 2u : mode == 2 ? 0u : 1u, 161u);
+            assert(d.targetMaxMhz == 2900u);
+        }
+    }
+    // A sporadic burst followed by a quiet window is not sustained
+    // pressure. Repeated isolated updates must not continually re-probe.
+    DesktopTrace sparse;
+    sparse.tick(20u, 0u);
+    for (int w = 0; w < 30; ++w)
+        for (int i = 0; i < 4; ++i)
+            sparse.tick(w % 2 ? 0u : 40u, w % 2 ? 0u : 1u);
+    assert(sparse.s.pacingBoosts == 0u);
+}
+
+void testPacingRecovery() {
+    DesktopTrace t;
+    for (int i = 0; i < 52; ++i) t.tick(34u, 2u);
+    assert(t.tick(34u, 2u, 50u).targetMaxMhz == 1400u);
+    // First undo the trim at a cadence drop, then allow the first hot
+    // tier if each frame still costs most of the 10 ms budget.
+    for (int i = 0; i < 4; ++i) t.tick(34u, 1u);
+    assert(t.s.lastTargetMhz == 1500u && t.s.desktop.trimMhz == 0u);
+    for (int i = 0; i < 6; ++i) t.tick(34u, 1u);
+    assert(t.s.lastTargetMhz == 2100u && t.s.appliedMinMhz == 1500u && t.s.pacingBoosts == 1u);
+    for (int i = 0; i < 80; ++i) assert(!t.tick(34u, 2u).shouldApply);
+    // Thermal protection still overrides pacing recovery and soft min.
+    t.sample.hotspotTempC = kThermalHotBlockC;
+    assert(t.tick(34u, 2u).targetMinMhz == 255u);
+    for (uint32_t i = 1; i < kHotDownHoldTicks; ++i) t.tick(34u, 2u);
+    assert(t.s.lastTargetMhz == 1500u && t.s.appliedMinMhz == 255u);
+    for (int i = 0; i < 40; ++i) assert(!t.tick(34u, 1u, 55u).shouldApply);
+
+    // If more MHz do not improve cadence, return to the desktop tier
+    // despite ongoing submissions, with no repeated probes of the same load.
+    DesktopTrace capped;
+    for (int i = 0; i < 250; ++i) capped.tick(34u, 1u);
+    assert(capped.s.pacingBoosts == 1u && capped.s.lastTargetMhz == 1500u);
+    assert(capped.s.transitions == 2u);
+    // One better window out of five at 52% busy is not enough to keep
+    // 2100 MHz, even in the normal hot-tier hysteresis band.
+    DesktopTrace noisy;
+    noisy.tick(52u, 1u);
+    for (int i = 0; i < 60; ++i) {
+        for (int tick = 0; tick < 4; ++tick) noisy.tick(52u, i % 5 == 1 ? 2u : 1u);
+    }
+    assert(noisy.s.lastTargetMhz == 1500u && noisy.s.pacingBoosts == 1u);
+    DesktopTrace silent(300u, 1500u);
+    for (int i = 0; i < 150; ++i) silent.tick(34u, 1u);
+    assert(silent.s.pacingBoosts == 0u && silent.s.lastTargetMhz == 1500u);
+    // The six-entry custom table starting at 255 skips 2100 entirely.
+    // Cadence alone cannot justify jumping straight to 2900.
+    DesktopTrace custom(255u, 2900u);
+    for (int i = 0; i < 100; ++i) assert(custom.tick(34u, 1u).targetMaxMhz == 1500u);
+}
+
+void testVideoAndInvalidCadence() {
+    DesktopTrace video;
+    video.sample.videoActive = true;
+    for (int i = 0; i < 150; ++i) {
+        const auto d = video.tick(34u, 1u, i == 50 ? 51u : 0u);
+        assert(d.targetMaxMhz <= 1500u && d.targetMinMhz == 1000u);
+    }
+    assert(video.s.pacingBoosts == 0u && video.s.lastTargetMhz == 1400u);
+    // A mode change, missing IRQs or a reset cannot leave a trim behind.
+    video.sample.periodNs = 16666667ull;
+    assert(video.tick(34u, 1u, 51u).targetMaxMhz == 1500u);
+    assert(!video.s.desktop.rateValid);
+    video.sample.periodNs = 10000000ull;
+    for (int i = 0; i < 60; ++i) video.tick(34u, 2u);
+    assert(video.tick(34u, 2u, 51u).targetMaxMhz == 1400u);
+    video.sample.vblanks = video.sample.newFrames = 0u;
+    assert(video.tick(34u, 2u, 51u).targetMaxMhz == 1500u);
+    for (int i = 0; i < 60; ++i) {
+        video.sample.vblanks -= 2u;
+        assert(video.tick(34u, 0u, 55u).targetMaxMhz == 1500u);
+    }
+    configure(video.s, true, 300u, 2100u);
+    assert(!video.s.desktop.primed && !video.s.desktop.trimMhz && !video.s.desktop.boostWindows);
 }
 
 // The thermal thresholds follow the PPTable of the card when it was read: the upper clocks stay
@@ -641,7 +750,10 @@ int main() {
     testThermalProtection();
     testNonIrqFallbackAndLiveConfigure();
     testInteractiveDesktopWakeupAndHold();
-    testHeavyMultiClientBurstToHotStepTier();
+    testManySubmitsAndPowerTrim();
+    testExitHotDesktopAfterBurst();
+    testPacingRecovery();
+    testVideoAndInvalidCadence();
     testPptableThermalLimits();
     testSubmitWakeAndThermalOnlyCap();
     testAdaptiveSmoothingAndPingPongDwell();
