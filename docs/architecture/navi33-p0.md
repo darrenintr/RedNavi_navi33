@@ -41,3 +41,20 @@
 外置測試 `tests/native_output.m` 使用 RX 7600 真實 GPU、標準編碼器和 IOSurface，只有顯示連線使用測試替身。依序驗證槽忙碌、完整繪製、追加編碼、交付拒絕及恢復，逐像素檢查主機與下一個 GPU 讀者。這項測試無法驗證 DCN。
 
 重啟後先確認載入的 P4、Accel2 及 WindowServer 所用的 Metal 映像 UUID。以同一段動畫前後的 `navi33-render-targets` 計數差值判讀。`native_planes` 是 Accel2 確認過的平面，`native_requests` 是合成器要求的租約，`pin_misses` 記錄 VM 或實體頁驗證失敗。`native_ready` 代表 GPU 完成並解鎖，`native_presented` 代表提交翻頁。只有 `native_latched` 增加才證明 DCN 已鎖存這類目標。另核對 Accel2 的 `rednavi-accel2-dcn-flips`、`rednavi-accel2-cpu-flips` 和佇列停滯計數。
+
+## 2026-12-27 實機結果與後續工作
+
+RX 7600，macOS 26.7.4（25G429），1920×1080，100 Hz，BGRA8，每列 7680 位元組。驅動提交 `146cf72` 配合外置 [rn-m2v 0.0.54](https://github.com/Helemen7/rn-air2spirv/tree/ec8432350cc91ea351e1e028d99460e089de388f/rn-m2v)。外置倉庫的分支為 `translator(darren)`。並排放置兩個倉庫後，依外置 README 準備上游快照，在 macOS 的驅動目錄執行 `make test RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"`。沒有 macOS 或 GPU 的開發環境可先執行可攜式主機測試。
+
+| 項目 | 實測 |
+| --- | --- |
+| 離屏 | 使用已安裝的 runtime，10 幀主機與後續 GPU 讀取均符合預期。7 幀就緒，3 幀刻意回退，顯示端為測試替身 |
+| 重啟後 | P4 0.0.128 已載入，WindowServer 的日誌映像 UUID 符合 rn-m2v 0.0.54。Accel2 在磁碟上為 0.0.22，正式 AuxKC 與執行中版本均為 0.0.21 |
+| 12 秒 Core Animation | `rn_anim_pacing --mode ca --seconds 12 --size 1280x720`，24 層。每秒確認換頁 68.84 次，890 次 CPU 翻頁請求，每次寫入 7.91 MiB，原生目標鎖存為零 |
+| 測試後的普通桌面 | 16.84 秒內鎖存 1094 次，約 65 次／秒。1167 個提交間隔中，351 個落在 16.7 ms 以上的兩組。未見佇列停滯、重設或遺失。最近 16 筆 CPU 拷貝與排空抽樣中位數為 4.89 ms |
+
+此輪只驗證了混合版本的 CPU 回退。啟動以來曾有 27 次原生請求，已確認平面、取得租約及原生鎖存均為零。舊版 Accel2 未傳遞 `kPackedBgraPlane`。整體換頁率包含 CPU 輸出，不能據此判斷零拷貝效益。
+
+1. 主機端可先補強部署檢查，分開報告磁碟、正式 AuxKC 與實際載入的 UUID。新增舊集合與新版檔案並存的測例，避免把暫存集合或系統核准提示當成啟用成功。
+2. 實機續測先透過 macOS 正常核准流程更新 AuxKC，用 `kmutil inspect -V release --no-variant-extension -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc --show-kext-uuids` 核對 Accel2。此輪 0.0.22 的 UUID 為 `6AF196F2-865C-3348-8648-EF60619B6958`，重建後應改以該次產物為準。由使用者重啟，再用 `kmutil showloaded --list-only` 核對。不要在現用桌面熱換驅動。
+3. 重跑相同動畫。若 `native_planes` 有增量但 `native_requests` 未持續增加，檢查標準編碼器資格、目標池狀態及後續編碼的回退原因。若已有請求，沿著取得租約、GPU 完成、交付及 DCN 鎖存逐步判讀。保留平面身分、讀者一致性與不可重用槽位的檢查。
