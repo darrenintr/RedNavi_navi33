@@ -100,6 +100,24 @@ p50/p95 separately. It does not measure display presentation or game FPS.
 For Metal command submission and partial IOSurface updates, see the
 [checked A/B results and reproduction commands](docs/architecture/metal-performance.md).
 
+## RedNavi Panel and MetalFX research
+
+On Intel macOS 13 or later, build and open the standalone control panel with
+`make panel && open build/Release/RedNaviPanel.app`. It reads cached
+`RedNaviAccel2` statistics and saves per-app launch settings locally. The
+panel distinguishes the external `rn-m2v` layout from the in-tree plug-in.
+It leaves the installed driver, boot arguments and shared admission files alone.
+
+The [optional MetalFX builds](docs/architecture/panel-metalfx.md) route compatible
+games' existing MetalFX calls to AMD FSR 3.1.4 and frame interpolation.
+Select a game and mode under Applications. The game supplies depth and motion,
+requests interpolation and presents each output. `make mtl-fsr314` builds
+the in-tree Metal 4 offscreen variant. `make mtl-m2v-fsr314` builds a separate
+unsigned external variant for standard Metal command buffers. Both use a
+pinned external FidelityFX SDK 1.1.4 checkout. SwiftShader tests cover AMD
+pixel output with simulated M2V transfers. The default desktop driver is
+unchanged. RX 7600 execution and game performance remain unverified.
+
 ## Hardware video decode
 
 The optional external `rn-m2v` desktop bundle has its own admission rules.

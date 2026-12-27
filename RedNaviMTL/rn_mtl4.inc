@@ -1004,6 +1004,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 NS_ASSUME_NONNULL_END
 #include "rn_mtl4_compiler.inc"
+#if defined(RN_MTL_FSR314) && RN_MTL_FSR314
+#include "../RedNaviFX/RNFSR314Bridge.inc"
+#endif
 NS_ASSUME_NONNULL_BEGIN
 
 static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
@@ -1016,6 +1019,21 @@ static BOOL rn_mtl4_enabled(NSError * _Nullable * _Nullable error) {
 }
 
 static void rn_mtl4_install(Class cls) {
+#if defined(RN_MTL_FSR314) && RN_MTL_FSR314
+    RNFXRoutes modes = RNFXRequestedRoutes();
+    if (modes) RNFXInstallRoutes(cls, modes, ^BOOL(id<MTLDevice> device) {
+        (void)device;
+        return rn_mtl4_enabled(NULL);
+    });
+    class_addMethod(cls, @selector(rn_fsr314TemporalScalerWithDescriptor:),
+        imp_implementationWithBlock(^id(id device, MTLFXTemporalScalerDescriptor *descriptor) {
+            return rn_mtl4_enabled(NULL) ? RNFXCreate314(device, descriptor) : nil;
+        }), "@@:@");
+    class_addMethod(cls, @selector(rn_fsr314FrameInterpolatorWithDescriptor:),
+        imp_implementationWithBlock(^id(id device, MTLFXFrameInterpolatorDescriptor *descriptor) {
+            return rn_mtl4_enabled(NULL) ? RNFXCreateInterpolation(device, descriptor) : nil;
+        }), "@@:@");
+#endif
     // The Objective-C new method family hands the caller a retained result.
     class_addMethod(cls, @selector(newMTL4CommandQueue), imp_implementationWithBlock(^uintptr_t(id device) {
         return rn_mtl4_enabled(NULL) ?

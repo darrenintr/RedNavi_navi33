@@ -277,6 +277,15 @@ endif
 MTLBUNDLE := $(OUT)/CaretBench/RedNaviMTLDriver.bundle
 MTL_TEST_FLAGS := -DRN_VK_CARET_TRACE -DRN_MTL_CARET_BENCH
 endif
+# FSR uses the Metal 4 protocol and a separately staged preflight bundle.
+ifeq ($(RN_MTL_FSR314),1)
+ifneq ($(RN_MTL_OFFSCREEN_TEST),1)
+$(error RN_MTL_FSR314 requires an offscreen build, use make mtl-fsr314)
+endif
+MTLBUNDLE := build/fsr314/Offscreen/RedNaviMTLDriver.bundle
+MTL_TEST_FLAGS += -DRN_MTL_FSR314=1 -IRedNaviFX -mmacosx-version-min=26 -framework MetalFX -lc++ build/fsr314/libRNFSR314.a
+$(MTLBUNDLE): build/fsr314/libRNFSR314.a RedNaviFX/RNFSR314Bridge.inc
+endif
 # The RADV ICD the plug-in opens is built with Mesa (mesa-bridge/README.md), not here. A copy of it goes into the bundle, because the window server may only map
 # executable code under /Library/GPUBundles (System/Library/Sandbox/Profiles/com.apple.WindowServer.sb): the shared folder /Library/Application Support is readable
 # but not mappable, so the plug-in found no RADV there and the window server got no Metal device at all.
@@ -406,6 +415,10 @@ $(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plu
 	done
 	@sh tools/rn_ffmpeg_manifest.sh "$(RN_FFMPEG_DIR)" $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),1,0) "$(MTLBUNDLE)/Contents/Resources/vk/ffmpeg-manifest.txt"
 	@mkdir -p $(MTLBUNDLE)/Contents/Resources/licenses; cp RedNaviMTL/licenses/*.txt $(MTLBUNDLE)/Contents/Resources/licenses/; echo "the bundle has the licence of the translator"
+ifeq ($(RN_MTL_FSR314),1)
+	cp build/fsr314/FidelityFX-LICENSE.txt $(MTLBUNDLE)/Contents/Resources/licenses/
+	plutil -replace RNMetalFXVersion -string 3.1.4 $(MTLBUNDLE)/Contents/Info.plist
+endif
 	@cp RedNaviMTL/allowlist.txt $(MTLBUNDLE)/Contents/Resources/allowlist.txt
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
@@ -610,6 +623,125 @@ $(OUT)/rn_smu_metrics: tools/rn_smu_metrics.c RedNavi/rn_uapi.h RedNavi/rn_drm_u
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=12 -IRedNavi tools/rn_smu_metrics.c -framework IOKit -framework CoreFoundation -o $@
 
+# Standalone companion. No Metal plug-in build, kext, or installation.
+PANEL_APP := $(OUT)/RedNaviPanel.app
+PANEL_FLAGS := -target x86_64-apple-macos13 -warnings-as-errors
+.PHONY: panel test-panel
+panel: $(PANEL_APP)
+
+$(PANEL_APP): $(wildcard RedNaviPanel/*.swift) RedNaviPanel/Info.plist docs/images/logo.png Makefile
+	@mkdir -p $@/Contents/MacOS $@/Contents/Resources $(OUT)/RedNavi.iconset
+	swiftc $(PANEL_FLAGS) -O RedNaviPanel/*.swift -o $@/Contents/MacOS/RedNaviPanel
+	cp RedNaviPanel/Info.plist $@/Contents/
+	cp docs/images/logo.png $@/Contents/Resources/RedNavi.png
+	@set -e; for size in 16 32 128 256 512; do \
+	  sips -z $$size $$size docs/images/logo.png --out "$(OUT)/RedNavi.iconset/icon_$${size}x$${size}.png" >/dev/null; \
+	done
+	iconutil -c icns $(OUT)/RedNavi.iconset -o $@/Contents/Resources/RedNavi.icns
+	@$(call SIGN,$@)
+
+test-panel: build/rn_panel_test
+	./build/rn_panel_test
+
+build/rn_panel_test: tests/host/rn_panel_test.swift RedNaviPanel/PanelModel.swift Makefile
+	@mkdir -p build
+	swiftc -warnings-as-errors $(filter %.swift,$^) -o $@
+
+# Default MetalFX checks use descriptors and fixture objects only.
+FX_FLAGS := -Wall -Wextra -Werror -fobjc-arc -fobjc-arc-exceptions -mmacosx-version-min=26 -IRedNaviFX
+FX_FRAMEWORKS := -framework Foundation -framework MetalFX -framework Metal
+.PHONY: test-metal4fx test-metal4fx-fsr test-metal4fx-legacy
+build/RNTemporalScaler.o: RedNaviFX/RNTemporalScaler.m RedNaviFX/RNTemporalScaler.h RedNaviFX/RNFrameInterpolator.h Makefile
+	@mkdir -p build
+	clang $(FX_FLAGS) -c $< -o $@
+
+test-metal4fx: tests/host/rn_metal4fx_test.mm build/RNTemporalScaler.o
+	clang++ -std=c++17 $(FX_FLAGS) $^ $(FX_FRAMEWORKS) -o build/rn_metal4fx_test
+	./build/rn_metal4fx_test
+	clang $(FX_FLAGS) tests/host/rn_metal4fx_routing_test.m RedNaviFX/RNFXRouting.m \
+		build/RNTemporalScaler.o $(FX_FRAMEWORKS) -o build/rn_metal4fx_routing_test
+	./build/rn_metal4fx_routing_test
+
+# Optional offline recording against the in-tree Metal 4 encoder, independent of rn-m2v.
+test-metal4fx-legacy: tests/host/rn_metal4fx_legacy_test.m build/RNTemporalScaler.o
+	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -mmacosx-version-min=26 -IRedNaviFX \
+		-Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $^ \
+		RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c \
+		RedNaviMTL/rn_vk.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m \
+		RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c $(FX_FRAMEWORKS) -framework IOKit \
+		-framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox \
+		-framework CoreMedia -framework CoreVideo -lcompression -o build/rn_metal4fx_legacy_test
+	./build/rn_metal4fx_legacy_test
+
+# Historical FSR 4.1 descriptor test. No DLL is loaded.
+test-metal4fx-fsr: tests/host/rn_metal4fx_test.mm build/RNTemporalScaler.o
+	@test -f "$(FSR_SDK)/upscalers/include/ffx_upscale.h" || { echo "Set FSR_SDK to SDK 2.4.0 Kits/FidelityFX"; exit 1; }
+	clang++ -std=c++17 $(FX_FLAGS) -DRN_TEST_FSR_SDK -fdeclspec -isystem "$(FSR_SDK)" \
+		-isystem build/toolchain/vulkan-headers/include $^ $(FX_FRAMEWORKS) -o build/rn_metal4fx_fsr_test
+	./build/rn_metal4fx_fsr_test
+
+# Optional source build. No SDK fetch, GPU admission changes or new default dependencies.
+FSR314_SDK ?= build/fsr314/amd
+FSR314_GLSLANG ?= $(firstword $(wildcard build/toolchain/glslang/bin/glslangValidator build/fsr314/glslangValidator) glslangValidator)
+FSR314_FLAGS := -std=c++17 -O2 -fvisibility=hidden -isystem "$(FSR314_SDK)/sdk/include"
+.PHONY: mtl-fsr314 test-metal4fx-fsr314 fsr314
+mtl-fsr314:
+	$(MAKE) RN_MTL_BACKEND=legacy RN_MTL_OFFSCREEN_TEST=1 RN_MTL_FSR314=1 \
+		OUT=build/fsr314/driver RN_RADV_DYLIB="$(abspath $(RN_RADV_DYLIB))" \
+		build/fsr314/Offscreen/RedNaviMTLDriver.bundle
+
+# Recheck the pinned external sources even when the user changes SDK paths.
+fsr314: build/fsr314/libRNFSR314.a
+.PHONY: build/fsr314/libRNFSR314.a
+build/fsr314/libRNFSR314.a: build/RNTemporalScaler.o
+	@for effect in fsr3upscaler frameinterpolation opticalflow; do \
+		test -f "$(FSR314_SDK)/sdk/src/components/$$effect/ffx_$$effect.cpp" && \
+		test -d "$(FSR314_SDK)/sdk/src/backends/vk/shaders/$$effect" || \
+		{ echo "FSR314_SDK needs SDK v1.1.4 sources and Vulkan shaders for $$effect"; exit 1; }; \
+	done
+	python3 tools/rn_fsr314_shaders.py "$(FSR314_SDK)" "$(FSR314_GLSLANG)" build/fsr314
+	@set -e; for file in components/fsr3upscaler/ffx_fsr3upscaler components/opticalflow/ffx_opticalflow \
+		components/frameinterpolation/ffx_frameinterpolation shared/ffx_object_management shared/ffx_message; do \
+		clang++ $(FSR314_FLAGS) -mmacosx-version-min=26 -I"$(FSR314_SDK)/sdk/src/shared" -include RedNaviFX/RNFSR314Port.hpp \
+			-c "$(FSR314_SDK)/sdk/src/$$file.cpp" -o "build/fsr314/$${file##*/}.o"; \
+	done
+	clang++ $(FSR314_FLAGS) $(FX_FLAGS) -Ibuild/fsr314 -c RedNaviFX/RNFSR314.mm -o build/fsr314/RNFSR314.o
+	clang $(FX_FLAGS) -fvisibility=hidden -c RedNaviFX/RNFXRouting.m -o build/fsr314/RNFXRouting.o
+	libtool -static -o $@ $< build/fsr314/RNFSR314.o build/fsr314/ffx_fsr3upscaler.o \
+		build/fsr314/RNFXRouting.o build/fsr314/ffx_opticalflow.o build/fsr314/ffx_frameinterpolation.o \
+		build/fsr314/ffx_object_management.o build/fsr314/ffx_message.o
+
+test-metal4fx-fsr314: tests/host/rn_fsr314_test.m build/fsr314/libRNFSR314.a
+	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -mmacosx-version-min=26 -IRedNaviFX -DRN_MTL_FSR314=1 \
+		-Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $^ \
+		RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c \
+		RedNaviMTL/rn_vk.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m \
+		RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c $(FX_FRAMEWORKS) -framework IOKit \
+		-framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox \
+		-framework CoreMedia -framework CoreVideo -lcompression -lc++ -o build/fsr314/rn_fsr314_test
+	python3 -I tools/rn_fx_cpu.py "$(RN_SWIFTSHADER_ICD)" rn_fsr314_test
+
+# Same AMD source library, with the external runtime's Vulkan adapter.
+.PHONY: mtl-m2v-fsr314 test-metal4fx-m2v test-panel-fx-launch
+build/fsr314/RNFXVulkan.o: RedNaviFX/RNFXVulkan.mm $(wildcard RedNaviFX/*.h) Makefile
+	@mkdir -p build/fsr314
+	clang++ $(FX_FLAGS) -std=c++17 -O2 -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include -c $< -o $@
+
+mtl-m2v-fsr314: build/fsr314/RNFXVulkan.o build/fsr314/libRNFSR314.a
+	bash tools/rn_m2v_fx.sh "$(RN_M2V_DIR)"
+
+# Optional GUI-session check of the local candidate. No installation or GPU commands.
+test-panel-fx-launch: RedNaviPanel/PanelModel.swift tests/host/rn_panel_fx_launch.swift
+	@mkdir -p build/fsr314
+	swiftc -warnings-as-errors $^ -o build/fsr314/rn_panel_fx_launch
+	./build/fsr314/rn_panel_fx_launch
+
+test-metal4fx-m2v: tests/host/rn_fsr314_vulkan_test.m build/fsr314/RNFXVulkan.o build/fsr314/libRNFSR314.a
+	clang $(MTL_OBJCFLAGS) -mmacosx-version-min=26 -IRedNaviFX -Ibuild/toolchain/vulkan-headers/include \
+		-IRedNaviMTL -IRedNaviVideo $^ RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/rn_hang.c \
+		$(FX_FRAMEWORKS) -framework IOKit -framework IOSurface -lcompression -lc++ -o build/fsr314/rn_fsr314_vulkan_test
+	python3 -I tools/rn_fx_cpu.py "$(RN_SWIFTSHADER_ICD)" rn_fsr314_vulkan_test
+
 # Keep external LGPL artifacts separate from the in-tree AIR ABI and test bundles.
 RN_M2V_DIR ?= $(abspath ../rn-m2v)
 RN_M2V_SIGN ?= 0
@@ -658,11 +790,16 @@ clean:
 test:
 	@mkdir -p build
 ifeq ($(shell uname -s),Darwin)
+	$(MAKE) test-panel
 	clang -Wall -Wextra -Werror -IRedNavi tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
 	./build/rn_target_transport_test
 ifeq ($(RN_MTL_BACKEND),m2v)
 	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
 endif
+	@if test "$$(sw_vers -productVersion | cut -d. -f1)" -ge 26 && \
+	    test -f "$$(xcrun --show-sdk-path)/System/Library/Frameworks/MetalFX.framework/Headers/MTL4FXTemporalScaler.h"; then \
+		$(MAKE) test-metal4fx; \
+	fi
 	$(MAKE) build/rn_surface_writers_test
 	./build/rn_surface_writers_test
 endif

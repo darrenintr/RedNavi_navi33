@@ -1,0 +1,20 @@
+#version 450
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
+// Clear one subresource at a time in command order, including every SPD mip.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, RN_FORMAT) writeonly uniform RN_IMAGE rw_clear;
+layout(binding = 1, std140) uniform Values { vec4 color; } cbClear;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(p, imageSize(rw_clear)))) {
+#ifdef RN_UINT
+        imageStore(rw_clear, p, floatBitsToUint(cbClear.color));
+#elif defined(RN_INT)
+        imageStore(rw_clear, p, floatBitsToInt(cbClear.color));
+#else
+        imageStore(rw_clear, p, cbClear.color);
+#endif
+    }
+}
