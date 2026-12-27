@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Compare two RedNavi IORegistry plists or JSON snapshots. Replay is offline."""
+
+import argparse
+import json
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import time
+from xml.parsers.expat import ExpatError
+
+TARGETS = "navi33-render-targets"
+PACING = "navi33-present-pacing"
+SCAN = "navi33-scan-takeover"
+FIELDS = {
+    TARGETS: ("native_planes", "native_requests", "pin_misses", "acquired", "native_acquired",
+              "aborted", "refused", "native_ready", "native_presented", "native_latched"),
+    PACING: ("cpu_flips", "cpu_written_bytes", "cpu_skipped_bytes", "cpu_repeats",
+             "cpu_slot_waits", "new_frames", "repeat_2", "repeat_3_plus", "idle_gaps"),
+    SCAN: ("requests", "latched", "superseded", "present_misses", "lease_misses", "async_fallbacks"),
+}
+IDENTITY = ("boot_session", "IORegistryEntryID", "fb-width", "fb-height", "fb-pitch",
+            "fb-refresh", "fb-depth-index", "fb-current-mode")
+ACCEL = ("rednavi-accel2-dcn-flips", "rednavi-accel2-cpu-flips")
+
+
+def one_entry(value):
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, dict):
+        raise ValueError("expected one IORegistry entry")
+    return value
+
+
+def read_snapshot(path):
+    raw = path.read_bytes()
+    value = json.loads(raw) if raw.lstrip().startswith((b"{", b"[")) else plistlib.loads(raw)
+    value = one_entry(value)
+    if not any(key in value for key in FIELDS):
+        raise ValueError(f"no RedNavi display counters in {path}")
+    return value
+
+
+def capture():
+    """Explicit Mac-only option. Retain the counter subset, never the registry dump."""
+    if sys.platform != "darwin":
+        raise ValueError("--capture requires macOS")
+
+    def registry(option, name):
+        data = subprocess.check_output(["/usr/sbin/ioreg", "-a", "-r", "-d", "1", option, name],
+                                       timeout=10)
+        return one_entry(plistlib.loads(data))
+
+    p4 = registry("-n", "RedNaviProbe")
+    if SCAN not in p4:
+        raise ValueError("missing scanout service")
+    result = {key: p4[key] for key in IDENTITY if key in p4}
+    result["host_ns"] = time.monotonic_ns()
+    result["boot_session"] = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=10).strip()
+    for group, fields in FIELDS.items():
+        if group in p4:
+            names = fields + (("epoch",) if group == TARGETS else ())
+            result[group] = {k: p4[group][k] for k in names if k in p4[group]}
+    try:
+        accel = registry("-c", "RedNaviAccel2")
+    except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError) as exc:
+        print(f"Accel2 counters unavailable ({exc})", file=sys.stderr)
+    else:
+        result.update({key: accel[key] for key in ACCEL if key in accel})
+    return result
+
+
+def unsigned(value, bits=64):
+    return type(value) is int and 0 <= value < (1 << bits)
+
+
+def compare(before, after):
+    """Never subtract across an observed reset, mode switch or counter wrap."""
+    missing, invalid, resets = [], [], []
+    changes = {}
+    for key in IDENTITY:
+        if key not in before and key not in after:
+            continue
+        a, b = before.get(key), after.get(key)
+        if key == "boot_session":
+            valid = isinstance(a, str) and bool(a.strip()) and isinstance(b, str) and bool(b.strip())
+        else:
+            valid = unsigned(a) and unsigned(b)
+        if not valid or a != b:
+            resets.append(key)
+    elapsed = None
+    if "host_ns" in before or "host_ns" in after:
+        a, b = before.get("host_ns"), after.get("host_ns")
+        if not unsigned(a) or not unsigned(b) or b <= a:
+            resets.append("host_ns")
+        else:
+            elapsed = b - a
+
+    def delta(a, b, key, bits, reset_list):
+        changes[key] = None
+        if key not in a or key not in b:
+            missing.append(key)
+        elif not unsigned(a[key], bits) or not unsigned(b[key], bits):
+            invalid.append(key)
+        elif b[key] < a[key]:
+            reset_list.append(key)
+        else:
+            changes[key] = b[key] - a[key]
+
+    for group, fields in FIELDS.items():
+        a, b = before.get(group, {}), after.get(group, {})
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            invalid.append(group)
+            a = b = {}
+        if group == TARGETS:
+            if "epoch" in a or "epoch" in b:
+                if (not unsigned(a.get("epoch"), 32) or not unsigned(b.get("epoch"), 32)
+                        or not a["epoch"] or a["epoch"] != b["epoch"]):
+                    resets.append("epoch")
+        for key in fields:
+            delta(a, b, key, 64 if group == PACING else 32, resets)
+    if resets:
+        # Even an increasing value could be from a restarted instance.
+        changes = dict.fromkeys(changes)
+    accel_resets = []
+    for key in ACCEL:
+        delta(before, after, key, 32, accel_resets)
+    if resets or accel_resets:
+        changes.update(dict.fromkeys(ACCEL))
+
+    latched = changes["native_latched"]
+    native = "unknown" if latched is None else "confirmed" if latched > 0 else "none"
+    check = None
+    written, skipped, flips = (changes[k] for k in ("cpu_written_bytes", "cpu_skipped_bytes", "cpu_flips"))
+    if (before.get("fb-width"), before.get("fb-height"), before.get("fb-pitch")) == (1920, 1080, 7680):
+        if None not in (written, skipped, flips):
+            check = written + skipped == flips * 8294400
+    return {
+        "native_latch": native,
+        "delta": changes,
+        "interval_ns": elapsed if not resets else None,
+        "cpu_1080p_accounting_ok": check,
+        "missing": missing,
+        "invalid": invalid,
+        "reset_or_change": resets + accel_resets,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshots", type=Path, nargs="*", metavar="SNAPSHOT")
+    parser.add_argument("--capture", action="store_true", help="read one counter snapshot on macOS")
+    parser.add_argument("--require-native", action="store_true",
+                        help="exit 1 unless native_latched increased in a comparable window")
+    args = parser.parse_args(argv)
+    if args.capture:
+        if args.snapshots or args.require_native:
+            parser.error("--capture takes no replay options")
+    elif len(args.snapshots) != 2:
+        parser.error("supply BEFORE and AFTER, or --capture")
+    try:
+        report = capture() if args.capture else compare(*(read_snapshot(p) for p in args.snapshots))
+    except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError) as exc:
+        print(f"cannot read display evidence: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True, indent=2))
+    return int(args.require_native and report["native_latch"] != "confirmed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

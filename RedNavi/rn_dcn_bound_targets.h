@@ -41,7 +41,7 @@ struct BoundTargets {
     // Native render slots always have an independent, synchronized host
     // image. Only these completed slots may be displaced before consumption.
     uint32_t nativePlanes = 0, nativeRequests = 0, pinMisses = 0;
-    uint32_t coherent = 0, nativeReady = 0, nativePresented = 0, nativeLatched = 0;
+    uint32_t coherent = 0, nativeAcquired = 0, nativeReady = 0, nativePresented = 0, nativeLatched = 0;
     bool native(uint32_t s) const { return (coherent & bit(s)) != 0; }
 
     static bool target(uint32_t s) { return s >= first && s < first + 3; }
@@ -129,8 +129,10 @@ struct BoundTargets {
         auto lease = pool.begin(pass, busy);
         if (!lease) { ++refused; return false; }
         const uint32_t mask = 1u << lease.slot;
-        if (host) coherent |= mask;
-        else {
+        if (host) {
+            coherent |= mask;
+            ++nativeAcquired;
+        } else {
             coherent &= ~mask;
             state->id = req.iosurface_id;
         }

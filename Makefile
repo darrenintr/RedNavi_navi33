@@ -981,6 +981,7 @@ endif
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
+	python3 -m unittest discover -s tests/host -p rn_display_replay_test.py
 	python3 -m unittest discover -s tests/host -p rn_m2v_build_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py

@@ -113,6 +113,7 @@ static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets re
     assert(targets.plan(id + 1,6,true).repeat);
     targets.latched(a.surface);
     assert(targets.nativeLatched == 1); // exclusive is counted separately
+    assert(targets.acquired == 5 && targets.nativeAcquired == 4);
     assert(targets.plan(id + 1,7,true).hostValid);
 }
 

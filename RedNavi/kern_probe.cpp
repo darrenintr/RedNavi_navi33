@@ -12090,6 +12090,9 @@ void RedNaviProbe::publishScanoutGeometry() {
     setProperty("fb-width", liveSurface.width, 32);
     setProperty("fb-height", liveSurface.height, 32);
     setProperty("fb-pitch", liveSurface.pitchBytes, 32);
+    // The initial 8-bit mode need not receive a set-depth transaction.
+    // Give Accel2 an explicit value to attest before the first native lease.
+    setProperty("fb-depth-index", navi33DepthIndex, 32);
     setProperty("fb-scanout-phys", phys, 64);
     if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
         setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
@@ -12214,12 +12217,14 @@ void RedNaviProbe::publishNavi33Scan() {
     if (renderEnabled) {
         const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked",
                                      "native_ready", "native_presented", "native_latched", "exclusive_enabled",
-                                     "native_planes", "native_requests", "pin_misses"};
+                                     "native_planes", "native_requests", "pin_misses",
+                                     "native_acquired", "epoch"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
                                    renderExclusive ? 1u : 0u, rendered.nativePlanes,
-                                   rendered.nativeRequests, rendered.pinMisses};
+                                   rendered.nativeRequests, rendered.pinMisses,
+                                   rendered.nativeAcquired, rendered.epoch};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));
