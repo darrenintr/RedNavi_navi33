@@ -18,7 +18,29 @@ Native macOS graphics driver for AMD **Navi 33 (Radeon RX 7600, `1002:7480`)** a
 sh scripts/bootstrap.sh && make && make navi33-p4 && make test
 ```
 
-## Metal admission (global by default)
+## Metal builds
+
+On macOS, `make mtl` selects the external LGPL adapter when
+`../rn-m2v/tools/build-display.sh` exists. Use `RN_M2V_DIR` to select a different
+checkout. The in-tree AIR backend remains available with `make mtl-legacy`.
+The offscreen and caret test flags select that backend by default.
+
+| Target | Release output or check |
+| --- | --- |
+| `make test-m2v` | External CPU tests, shader translation and Metal ABI inventory |
+| `make mtl-m2v` | `build/Release/m2v/unsigned/RedNaviMTLDriver.bundle` |
+| `make mtl-m2v-signed` | `build/Release/m2v/signed/RedNaviMTLDriver.bundle` |
+| `make mtl-legacy` | `build/Release/RedNaviMTLDriver.bundle` |
+
+Each external build also stages a side probe, checksums, `metal-coverage.json`,
+`encoder-boundaries.json` and a runtime entry report for each bundle.
+Use `RN_M2V_COVERAGE=1 make test-m2v` for an LLVM host coverage report.
+The targets leave the running driver alone. External desktop admission is limited
+to WindowServer and the eligible Chrome GPU helper with the decoder build.
+See [Metal2Vulkan integration and verification](docs/architecture/metal2vulkan.md)
+for dependencies, coverage boundaries and signing.
+
+## In-tree AIR admission (global by default)
 
 Global Metal admission is enabled by default (`rednavi_mtl_gate=2` or unset).
 Boot/auth daemons (`loginwindow`, `SecurityAgent`, `efilogin-helper`,
@@ -80,7 +102,18 @@ For Metal command submission and partial IOSurface updates, see the
 
 ## Hardware video decode
 
-Every process that loads the Metal plug-in (WindowServer excepted) registers
+The optional external `rn-m2v` desktop bundle has its own admission rules.
+Build it with `--vcn-root` pointing at this checkout to include
+`Contents/MacOS/librn_vcn.dylib` and the FFmpeg runtime. Its decoder uses
+in-process VideoToolbox registration in the admitted Chrome GPU helper.
+It leaves WindowServer without video queues. It does not replace a system
+framework or expose the legacy Metal entry points. Test the signed bundle
+with `build/rn_vt_decoder_test --standalone /path/to/RedNaviMTLDriver.bundle`
+and with the external adapter's `video_and_metal` in both load orders.
+On RADV, requesting loader interface v5 in the decoder prevents the
+adapter's exclusive direct driver loading in the same process.
+
+With the in-tree Metal plug-in, each admitted process except WindowServer registers
 the VCN 4.0 decoders for H.264, HEVC, VP9 and AV1 with VideoToolbox itself,
 flagged as hardware and rated above the software decoders. A
 `VTDecompressionSession` created in that process then gets VCN from

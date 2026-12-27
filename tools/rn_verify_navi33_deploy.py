@@ -3,10 +3,12 @@
 """Fail-closed verifier for Navi 33 P4 kext, Metal bundle, and OpenCore config.plist."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 
@@ -72,8 +74,9 @@ def verify_kext(path: Path, allow_no_rlc_autoload: bool = False, skip_codesign: 
         if isinstance(manifest, dict):
             if manifest.get("schema") != 1:
                 errors.append(f"unexpected firmware manifest schema: {manifest.get('schema')!r}")
-            if manifest.get("firmware_asic") != "navi33":
-                errors.append(f"unexpected firmware_asic: {manifest.get('firmware_asic')!r}")
+            asic = manifest.get("firmware_asic")
+            if not isinstance(asic, str) or asic.strip().lower().replace(" ", "") != "navi33":
+                errors.append(f"unexpected firmware_asic: {asic!r}")
             rlc_ok = manifest.get("rlc_autoload_compiled") is True
             if not rlc_ok and not allow_no_rlc_autoload:
                 errors.append(
@@ -107,6 +110,8 @@ def verify_bundle(
 ):
     errors = []
     warnings = []
+    if require_anchor_ca and skip_codesign:
+        errors.append("cannot require AMFIAnchor while skipping codesign")
     if not path.is_dir():
         return [f"bundle not found: {path}"], warnings
 
@@ -132,22 +137,80 @@ def verify_bundle(
         errors.append(f"missing bundle executable: {exe}")
 
     vk_dir = path / "Contents" / "Resources" / "vk"
-    for req in ("libvulkan_radeon.dylib", "librn_air2spirv.dylib"):
-        p = vk_dir / req
-        if not p.is_file():
-            errors.append(f"missing required Vulkan/translator library: {p}")
-
+    mac = exe.parent
+    external = mac / "librn_m2v.dylib"
+    backend = info.get("RNMetalBackend")
+    if backend not in (None, "rn-m2v"):
+        errors.append(f"unknown Metal backend: {backend!r}")
+    m2v = backend == "rn-m2v" or external.is_file()
+    required = [vk_dir / "libvulkan_radeon.dylib"]
+    translator = vk_dir / "librn_air2spirv.dylib"
     air_manifest = vk_dir / "air-manifest.txt"
-    if not air_manifest.is_file():
-        errors.append(f"missing AIR translator manifest: {air_manifest}")
+    if m2v:
+        if translator.exists() or air_manifest.exists():
+            errors.append("mixed AIR and rn-m2v runtimes")
+        if backend is None and info.get("CFBundleVersion") == "0.0.49":
+            warnings.append("pre-manifest rn-m2v build, revision unavailable")
+        elif not backend or not re.fullmatch("[0-9a-f]{40}", str(info.get("RNMetal2VulkanRevision", ""))):
+            errors.append("missing or invalid rn-m2v backend or upstream revision")
+        required += [external, vk_dir / "libvulkan.1.dylib"]
+        decoder = mac / "librn_vcn.dylib"
+        transport = mac / "librn_targets.dylib"
+        if info.get("RNMetalDCNTargets", False) is not transport.is_file():
+            errors.append("rn-m2v display transport does not match the bundle")
+        if info.get("RNMetalDCNTargets"):
+            required.append(transport)
+        if backend == "rn-m2v":
+            if info.get("CFBundleExecutable") != exe.name:
+                errors.append("unexpected rn-m2v executable name")
+            if info.get("RNVideoDecoder") is not decoder.is_file():
+                errors.append("rn-m2v decoder manifest does not match the bundle")
+            source_hash = info.get("RNMetalSourceSHA256")
+            sources = path.parent / "source-manifest.json"
+            if not re.fullmatch("[0-9a-f]{64}", str(source_hash)):
+                errors.append("missing or invalid rn-m2v source digest")
+            elif sources.is_file() and hashlib.sha256(sources.read_bytes()).hexdigest() != source_hash:
+                errors.append("rn-m2v source manifest SHA256 mismatch")
+            runtime_hash = info.get("RNMetalRuntimeSHA256")
+            if external.is_file() and not external.is_symlink():
+                if runtime_hash != hashlib.sha256(external.read_bytes()).hexdigest():
+                    errors.append("rn-m2v runtime SHA256 mismatch")
+            if type(info.get("RNMetalRuntimeExports")) is not int or info["RNMetalRuntimeExports"] < 1:
+                errors.append("missing rn-m2v export count")
+        if info.get("RNVideoDecoder") or decoder.is_file():
+            required += [decoder, vk_dir / "libavcodec.62.dylib", vk_dir / "libavutil.60.dylib"]
+    else:
+        required += [translator, air_manifest]
+    for required_file in required:
+        if not required_file.is_file() or required_file.is_symlink() or not required_file.stat().st_size:
+            errors.append(f"missing or invalid bundle dependency: {required_file}")
 
-    dylibs = sorted(vk_dir.glob("*.dylib")) if vk_dir.is_dir() else []
+    dylibs = sorted(vk_dir.glob("*.dylib")) + sorted(mac.glob("*.dylib"))
     if not skip_otool:
-        for dylib in dylibs:
+        if m2v and external.is_file() and exe.is_file():
+            imports = run_cmd(["nm", "-guj", str(exe)])
+            exports = run_cmd(["nm", "-gjU", str(external)])
+            needed = {s for s in imports.stdout.splitlines() if s.startswith("_rn_m2v_")}
+            provided = {s for s in exports.stdout.splitlines() if s.startswith("_rn_m2v_")}
+            if imports.returncode or exports.returncode or not needed or not needed <= provided:
+                errors.append(f"rn-m2v entry points missing or unreadable: {sorted(needed - provided)}")
+            if backend and len(provided) != info.get("RNMetalRuntimeExports"):
+                errors.append("rn-m2v export count mismatch")
+        for dylib in [exe] + dylibs:
             res = run_cmd(["otool", "-L", str(dylib)])
             if res.returncode != 0:
                 errors.append(f"otool -L failed for {dylib.name}: {(res.stderr or res.stdout).strip()}")
                 continue
+            if m2v and dylib == exe and not any(
+                line.strip().startswith("@loader_path/librn_m2v.dylib ")
+                for line in res.stdout.splitlines()[1:]
+            ):
+                errors.append("Metal executable does not link the bundled rn-m2v runtime")
+            if m2v and dylib == exe and bool(info.get("RNMetalDCNTargets")) != any(
+                line.strip().startswith("@loader_path/librn_targets.dylib ")
+                for line in res.stdout.splitlines()[1:]
+            ):
+                errors.append("Metal executable display transport link does not match its manifest")
             for line in res.stdout.splitlines()[1:]:
                 if "/opt/local/" in line or "/Users/" in line:
                     errors.append(f"{dylib.name} links external path: {line.strip()}")
@@ -161,7 +224,10 @@ def verify_bundle(
             for target in targets:
                 res = run_cmd(["codesign", "-dvvv", str(target)])
                 combined = (res.stdout or "") + "\n" + (res.stderr or "")
-                if res.returncode != 0 or ROOT_CA_AUTHORITY not in combined:
+                chain = [l for l in combined.splitlines() if l.startswith("Authority=")]
+                expected = ["Authority=RedNavi Local Software Signing",
+                            "Authority=RedNavi Local Code Signing CA", ROOT_CA_AUTHORITY]
+                if res.returncode != 0 or chain != expected:
                     errors.append(f"{target.name} missing full AMFIAnchor chain ({ROOT_CA_AUTHORITY})")
 
     return errors, warnings

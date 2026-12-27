@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Unit tests for tools/rn_verify_navi33_deploy.py."""
 
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -68,6 +69,13 @@ def make_config(base: Path, boot_args: str, kexts=None) -> Path:
 
 
 class VerifyNavi33DeployTest(unittest.TestCase):
+    def test_valid_navi33_title_case_asic(self):
+        with tempfile.TemporaryDirectory() as td:
+            kext = make_kext(Path(td), asic="Navi 33")
+            errs, warns = verifier.verify_kext(kext, skip_codesign=True)
+            self.assertEqual(errs, [])
+            self.assertEqual(warns, [])
+
     def test_valid_kext_passes(self):
         with tempfile.TemporaryDirectory() as td:
             kext = make_kext(Path(td))
@@ -113,6 +121,78 @@ class VerifyNavi33DeployTest(unittest.TestCase):
             self.assertTrue(any("librn_air2spirv.dylib" in e for e in errs))
             self.assertTrue(any("air-manifest.txt" in e for e in errs))
             self.assertTrue(any("private key" in e for e in errs))
+
+    def test_external_metal_dependencies(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = make_bundle(Path(td), False, False)
+            contents = bundle / "Contents"
+            plist = contents / "Info.plist"
+            vk = contents / "Resources/vk"
+            mac = contents / "MacOS"
+            info = plistlib.loads(plist.read_bytes())
+            info.update(RNMetalBackend="rn-m2v", RNMetal2VulkanRevision="b" * 40, RNVideoDecoder=True,
+                        CFBundleExecutable="RedNaviMTLDriver", RNMetalRuntimeExports=1,
+                        RNMetalSourceSHA256=hashlib.sha256(b"{}").hexdigest(),
+                        RNMetalRuntimeSHA256=hashlib.sha256(b"library").hexdigest())
+            plist.write_bytes(plistlib.dumps(info))
+            def errors():
+                return verifier.verify_bundle(bundle, skip_codesign=True, skip_otool=True)[0]
+            files = [mac / "librn_m2v.dylib", mac / "librn_vcn.dylib", vk / "libvulkan.1.dylib",
+                     vk / "libavcodec.62.dylib", vk / "libavutil.60.dylib"]
+            for dep in files:
+                self.assertTrue(any(dep.name in e for e in errors()))
+                dep.write_bytes(b"library")
+            self.assertEqual(errors(), [])
+            sources = bundle.parent / "source-manifest.json"
+            sources.write_bytes(b"changed")
+            self.assertTrue(any("source manifest SHA256" in e for e in errors()))
+            sources.write_bytes(b"{}")
+            self.assertEqual(errors(), [])
+            transport = mac / "librn_targets.dylib"
+            transport.write_bytes(b"transport")
+            self.assertTrue(any("display transport" in e for e in errors()))
+            info["RNMetalDCNTargets"] = True
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertEqual(errors(), [])
+            transport.unlink()
+            self.assertTrue(any("display transport" in e for e in errors()))
+            del info["RNMetalDCNTargets"]
+            plist.write_bytes(plistlib.dumps(info))
+            files[0].write_bytes(b"wrong runtime")
+            self.assertTrue(any("SHA256" in e for e in errors()))
+            files[0].write_bytes(b"library")
+            info["RNVideoDecoder"] = False
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertTrue(any("decoder manifest" in e for e in errors()))
+            (vk / "librn_air2spirv.dylib").write_bytes(b"old")
+            self.assertTrue(any("mixed" in e for e in errors()))
+            info["RNMetal2VulkanRevision"] = "invalid"
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertTrue(any("revision" in e for e in errors()))
+
+    def test_pre_manifest_external_bundle(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = make_bundle(Path(td), False, False)
+            contents = bundle / "Contents"
+            (contents / "MacOS/librn_m2v.dylib").write_bytes(b"runtime")
+            (contents / "Resources/vk/libvulkan.1.dylib").write_bytes(b"loader")
+            plist = contents / "Info.plist"
+            info = plistlib.loads(plist.read_bytes())
+            info["CFBundleVersion"] = "0.0.49"
+            plist.write_bytes(plistlib.dumps(info))
+            errs, warns = verifier.verify_bundle(bundle, skip_codesign=True, skip_otool=True)
+            self.assertEqual(errs, [])
+            self.assertTrue(any("pre-manifest" in w for w in warns))
+            info["CFBundleVersion"] = "0.0.50"
+            plist.write_bytes(plistlib.dumps(info))
+            errs, _ = verifier.verify_bundle(bundle, skip_codesign=True, skip_otool=True)
+            self.assertTrue(any("revision" in e for e in errs))
+
+    def test_anchor_check_cannot_be_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            errs, _ = verifier.verify_bundle(make_bundle(Path(td)), require_anchor_ca=True,
+                                             skip_codesign=True, skip_otool=True)
+            self.assertTrue(any("AMFIAnchor" in e for e in errs))
 
     def test_config_plist_checks(self):
         with tempfile.TemporaryDirectory() as td:

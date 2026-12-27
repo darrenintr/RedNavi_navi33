@@ -610,7 +610,45 @@ $(OUT)/rn_smu_metrics: tools/rn_smu_metrics.c RedNavi/rn_uapi.h RedNavi/rn_drm_u
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=12 -IRedNavi tools/rn_smu_metrics.c -framework IOKit -framework CoreFoundation -o $@
 
-mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
+# Keep external LGPL artifacts separate from the in-tree AIR ABI and test bundles.
+RN_M2V_DIR ?= $(abspath ../rn-m2v)
+RN_M2V_SIGN ?= 0
+RN_M2V_AVAILABLE := $(wildcard $(RN_M2V_DIR)/tools/build-display.sh)
+RN_MTL_BACKEND ?= $(if $(MTL_TEST_FLAGS),legacy,$(if $(RN_M2V_AVAILABLE),m2v,legacy))
+.PHONY: mtl-legacy mtl-m2v mtl-m2v-signed test-m2v
+ifeq ($(RN_MTL_BACKEND),m2v)
+mtl: mtl-m2v
+else ifeq ($(RN_MTL_BACKEND),legacy)
+mtl: mtl-legacy
+else
+$(error RN_MTL_BACKEND must be m2v or legacy)
+endif
+mtl-legacy: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_mtl_selftest
+	@sh tools/rn_mtl_legacy_output.sh record "$(MTLBUNDLE)"
+	@echo "Selected legacy AIR bundle $(MTLBUNDLE)"
+
+test-m2v:
+	@test -f "$(RN_M2V_DIR)/tools/check.sh" || { echo "Set RN_M2V_DIR to the external rn-m2v checkout"; exit 1; }
+	bash "$(RN_M2V_DIR)/tools/check.sh"
+
+# Explicit RX 7600 bench only. This is never a dependency of test or mtl.
+.PHONY: test-scanout-offscreen
+test-scanout-offscreen:
+	@test -f "$(RN_M2V_DIR)/tools/test-scanout.sh" || { echo "Set RN_M2V_DIR to an adapter with the offscreen target probe"; exit 1; }
+	bash "$(RN_M2V_DIR)/tools/test-scanout.sh" "$(CURDIR)" --rx7600
+
+.PHONY: mtl-m2v-p0 test-m2v-p0
+test-m2v-p0: test-m2v
+	bash "$(RN_M2V_DIR)/tools/test-target-output.sh" "$(CURDIR)"
+
+mtl-m2v-p0: test-m2v-p0
+	RN_M2V_DCN_TARGETS=1 bash tools/rn_m2v_build.sh "$(RN_M2V_DIR)" "$(OUT)/m2v-p0" 0
+
+mtl-m2v: test-m2v
+	RN_M2V_DCN_TARGETS=0 bash tools/rn_m2v_build.sh "$(RN_M2V_DIR)" "$(OUT)/m2v" "$(RN_M2V_SIGN)"
+
+mtl-m2v-signed:
+	$(MAKE) mtl-m2v RN_M2V_SIGN=1
 
 clean:
 	rm -rf build
@@ -622,6 +660,9 @@ test:
 ifeq ($(shell uname -s),Darwin)
 	clang -Wall -Wextra -Werror -IRedNavi tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
 	./build/rn_target_transport_test
+ifeq ($(RN_MTL_BACKEND),m2v)
+	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
+endif
 	$(MAKE) build/rn_surface_writers_test
 	./build/rn_surface_writers_test
 endif
@@ -794,6 +835,7 @@ endif
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
+	python3 -m unittest discover -s tests/host -p rn_m2v_build_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test

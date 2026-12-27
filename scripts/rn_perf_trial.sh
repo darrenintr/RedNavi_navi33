@@ -2,6 +2,7 @@
 # The live trial of the performance work: the new plug-in on the desktop of the card, with no automatic
 # rollback and no reboot of the machine.
 #
+#   Legacy AIR only. Build with make mtl-legacy before this trial.
 #   sudo sh scripts/rn_perf_trial.sh
 #
 # The steps, in this order, because each one needs the one before it:
@@ -29,6 +30,15 @@ LOG=/Users/Shared/rednavi-live/perf-trial.log
 
 [ "$(id -u)" = 0 ] || { echo 'run with sudo' >&2; exit 1; }
 [ -d "$BUNDLE" ] || { echo "the bundle is not built: $BUNDLE" >&2; exit 1; }
+
+if [ -f "$BUNDLE/Contents/MacOS/librn_m2v.dylib" ] || [ -f /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/librn_m2v.dylib ]; then
+    echo "Legacy AIR performance trial cannot stage or replace an rn-m2v installation." >&2
+    exit 1
+fi
+if ! sh "$HERE/tools/rn_mtl_legacy_output.sh" check "$BUNDLE"; then
+    echo "Select the legacy output explicitly with make mtl-legacy" >&2
+    exit 1
+fi
 
 # The trial restarts the window server, and the session that asked for it is logged out with it. The work is
 # given to launchd, which is not logged out.

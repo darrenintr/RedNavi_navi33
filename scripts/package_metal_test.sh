@@ -11,19 +11,32 @@
 #   OUTDIR  where the package folder is made (must not exist).
 # Environment: RADV=path/to/libvulkan_radeon.dylib  a Mesa build to use instead of the one in VKDIR (its MacPorts references are rewritten to the files in VKDIR, or to /usr/lib)
 #              HARNESS=path/to/mtl_init_harness       the Metal compute test program, put in the package with run_metal_test.sh
-#              CONFIG=Debug|Release                   which build of the kext and the plug-in to take (default Debug; run make first, `make mtl` builds the plug-in)
+#              CONFIG=Debug|Release                   which build of the kext and the plug-in to take (Debug uses `make DEBUG=1 mtl-legacy`, Release uses `make mtl-legacy`)
 # Nothing in the package is signed for distribution: it is ad hoc signed, the target runs install.sh as root.
 set -e
 VKDIR=${1:?usage: package_metal_test.sh VKDIR OUTDIR}
 OUT=${2:?usage: package_metal_test.sh VKDIR OUTDIR}
 CONFIG=${CONFIG:-Debug}
+case "$CONFIG" in
+  Debug) build="make DEBUG=1" ;;
+  Release) build="make" ;;
+  *) echo "Expected CONFIG=Debug or CONFIG=Release" >&2; exit 2 ;;
+esac
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 [ -d "$VKDIR" ] || { echo "$VKDIR is not a folder"; exit 1; }
 [ ! -e "$OUT" ] || { echo "$OUT exists"; exit 1; }
 KEXT="$ROOT/build/$CONFIG/RedNaviAccel2.kext"
 BUNDLE="$ROOT/build/$CONFIG/RedNaviMTLDriver.bundle"
-[ -d "$KEXT" ] || { echo "$KEXT not built (make DEBUG=1)"; exit 1; }
-[ -d "$BUNDLE" ] || { echo "$BUNDLE not built (make DEBUG=1 mtl)"; exit 1; }
+[ -d "$KEXT" ] || { echo "$KEXT not built ($build)"; exit 1; }
+[ -d "$BUNDLE" ] || { echo "$BUNDLE not built ($build mtl-legacy)"; exit 1; }
+if [ -f "$BUNDLE/Contents/MacOS/librn_m2v.dylib" ] || [ -f "$VKDIR/../../MacOS/librn_m2v.dylib" ]; then
+  echo "Legacy AIR package only. Use make mtl-m2v-signed for the external pair." >&2
+  exit 1
+fi
+if ! sh "$ROOT/tools/rn_mtl_legacy_output.sh" check "$BUNDLE"; then
+  echo "Select a fresh legacy bundle with $build mtl-legacy" >&2
+  exit 1
+fi
 for f in libvulkan.1.dylib libLLVM.dylib libSPIRV-Tools.dylib librn_air2spirv.dylib libzstd.1.dylib; do
   [ -f "$VKDIR/$f" ] || { echo "$VKDIR/$f missing"; exit 1; }
 done
@@ -87,6 +100,10 @@ cat > "$OUT/install.sh" <<'EOF'
 set -e
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "run it with sudo"; exit 1; }
+if [ -e /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/librn_m2v.dylib ]; then
+    echo "This legacy AIR package cannot replace an rn-m2v installation." >&2
+    exit 1
+fi
 xattr -cr RedNaviAccel2.kext RedNaviMTLDriver.bundle
 rm -rf /Library/Extensions/RedNaviAccel2.kext
 cp -R RedNaviAccel2.kext /Library/Extensions/RedNaviAccel2.kext
