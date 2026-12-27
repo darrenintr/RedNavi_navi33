@@ -72,6 +72,16 @@ private:
         uint32_t id, seed;
         uint64_t token;
         bool complete;
+        bool invalidated = false, abandoned = false;
+
+        // On a modeset the physical slot survives even if the producer
+        // hasn't reported its EOP yet. Only its own FINISH may release it.
+        void invalidate(bool disconnected) {
+            if (token && !complete) {
+                invalidated = true;
+                abandoned |= disconnected;
+            } else *this = {};
+        }
     };
     Slot slots[kMaxSlots] {};
     // A presentation can be taken, superseded or cancelled independently
@@ -92,12 +102,12 @@ private:
     uint32_t presentedSurface = 0;
 
 public:
-    // How many surfaces exist (1 to kMaxSlots). Leases on a surface that no
-    // longer exists are dropped.
+    // Shrinking withdraws presentations. An unfinished writer must still
+    // be accounted for if this physical slot later returns.
     void setCount(unsigned n) {
         if (n < 1) n = 1;
         if (n > kMaxSlots) n = kMaxSlots;
-        for (unsigned i = n; i < kMaxSlots; i++) slots[i] = {};
+        for (unsigned i = n; i < kMaxSlots; i++) slots[i].invalidate(false);
         if (presentedSurface > n) presentedSurface = 0;
         count = n;
     }
@@ -179,9 +189,13 @@ public:
     }
 
     bool finish(uint32_t surface, uint64_t token, uint32_t seed, bool success) {
-        if (surface < 1 || surface > count || !token) return false;
+        if (surface < 1 || surface > kMaxSlots || !token) return false;
         Slot &slot = slots[surface - 1];
-        if (slot.token != token || slot.complete) return false;
+        if (slot.token != token || slot.complete || slot.abandoned) return false;
+        if (slot.invalidated) {
+            slot = {};
+            return !success; // accept cancellation, reject a stale publication
+        }
         if (success) {
             slot.seed = seed;
             slot.complete = true;
@@ -196,12 +210,18 @@ public:
     // latch it once the EOP fence is reached without blocking the compositor.
     bool finishPending(uint32_t surface, uint64_t token, uint32_t seed,
                        uint32_t fenceOwner, uint32_t fenceSeq) {
-        if (surface < 1 || surface > count || !token || !fenceOwner || !fenceSeq) return false;
+        if (surface < 1 || surface > kMaxSlots || !token || !fenceOwner || !fenceSeq) return false;
         Slot &slot = slots[surface - 1];
-        if (slot.token != token || slot.complete) return false;
+        if (slot.token != token || slot.complete || slot.abandoned) return false;
+        writers[surface - 1] = {fenceOwner, fenceSeq, false};
+        if (slot.invalidated) {
+            // The caller must recover for the new layout. A subsequent
+            // ABORT must not cancel this already submitted GPU write.
+            slot = {};
+            return false;
+        }
         slot.seed = seed;
         slot.complete = true;
-        writers[surface - 1] = {fenceOwner, fenceSeq, false};
         return true;
     }
 
@@ -224,8 +244,9 @@ public:
         uint32_t busy = 0;
         for (unsigned i = 0; i < kMaxSlots; ++i) {
             auto &w = writers[i];
-            if (!w.pending()) continue;
             const uint32_t bit = 1u << (i + 1);
+            if (slots[i].invalidated) busy |= bit;
+            if (!w.pending()) continue;
             if (!(occupied & bit)) w.retired = reached(w.owner, w.seq);
             if (!w.retired) busy |= bit;
         }
@@ -274,9 +295,15 @@ public:
     // matched its published seed, even if a later frame acquires first.
     uint32_t reservedMask() const {
         uint32_t mask = 0;
-        for (unsigned i = 0; i < count; ++i)
+        for (unsigned i = 0; i < kMaxSlots; ++i)
             if (slots[i].token || writers[i].pending()) mask |= 1u << (i + 1);
         return mask;
+    }
+
+    unsigned quarantinedSlots() const {
+        unsigned n = 0;
+        for (const auto &slot : slots) n += slot.abandoned;
+        return n;
     }
 
     void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
@@ -291,8 +318,10 @@ public:
         return true;
     }
 
-    void clear() {
-        for (Slot &slot : slots) slot = {};
+    // Without a reported fence there is no producer identity for a
+    // different control connection to prove. Quarantine those slots.
+    void clear(bool disconnected = false) {
+        for (Slot &slot : slots) slot.invalidate(disconnected);
         for (uint32_t &id : known) id = 0;
         for (uint64_t &t : knownTick) t = 0;
         nextKnownTick = 0;

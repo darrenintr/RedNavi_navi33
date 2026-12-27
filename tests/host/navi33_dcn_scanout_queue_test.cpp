@@ -191,6 +191,60 @@ static void asyncPendingFenceSlots() {
     assert(queue.fenceReached(1,tag,end,pending) && polls == 3);
 }
 
+static void modeChangeBeforeFinish() {
+    // The old geometry disappeared while its producer still held the VA.
+    // A change of mode cannot stand in for FINISH, or FINISH for EOP.
+    rn_dcn_scanout::Queue q;
+    uint64_t a = 0, b = 0, c = 0, next = 0;
+    q.setCount(3);
+    q.observe(8);
+    assert(q.acquire(8,0,a) == 1 && q.acquire(8,0,b) == 2 && q.acquire(8,0,c) == 3);
+    q.clear();
+    q.setCount(2);
+    q.clear();
+    q.observe(8);
+    assert(!q.acquire(8,0,next));
+    assert(q.reservedMask() == busyMask(1,2,3));
+    assert(!q.finish(1,b,44,true));
+    assert(!q.finishPending(2,a,44,9,11));
+    assert(!q.acquire(8,0,next));
+    // A GPU-complete publication acknowledges its writer only. No stale
+    // frame can become READY for the new layout. ABORT releases just B.
+    assert(!q.finish(1,a,44,true) && !q.take(8,44));
+    assert(q.finish(2,b,0,false));
+    assert(q.acquire(8,0,next) == 1 && next > c);
+    assert(!q.finish(1,a,0,false) && q.finish(1,next,0,false));
+    assert(!q.finishPending(3,c,45,9,11));
+    assert(!q.finish(3,c,45,false));
+    q.setCount(3);
+    assert(!q.take(8,45) && !q.acquire(8,busyMask(1,2),next));
+    auto done = [](uint32_t o, uint32_t s) { return o == 9 && s == 11; };
+    assert(q.retireFences([](uint32_t, uint32_t){ return false; }) == busyMask(3,0));
+    assert(!q.retireFences(done) && q.acquire(8,busyMask(1,2),next) == 3);
+    // Shrinking alone also prevents reissuing an unreported write on grow.
+    q.setCount(1);
+    q.setCount(3);
+    assert(!q.acquire(8,busyMask(1,2),a) && q.finish(3,next,0,false));
+
+    // Closing a control connection does not wait on another connection's
+    // DMA. Even a matching token from a new owner cannot free that slot.
+    assert(q.acquire(8,0,a) == 1 && q.acquire(8,0,b) == 2);
+    q.clear();
+    assert(!q.quarantinedSlots() && q.retireFences(done) == busyMask(1,2));
+    assert(q.finish(1,a,0,false));
+    q.clear(true);
+    q.clear();
+    q.observe(8);
+    assert(!q.finish(2,b,0,false) && !q.finish(2,b,46,true));
+    assert(!q.finishPending(2,b,46,9,11) && q.quarantinedSlots() == 1);
+    assert(q.retireFences(done) == busyMask(2,0) && q.reservedMask() == busyMask(2,0));
+    assert(rn_dcn_scanout::pickCpuSlot(3,busyMask(1,3) | q.retireFences(done),1) == 0);
+    assert(q.acquire(8,busyMask(1,0),next) == 3);
+    assert(q.finishPending(3,next,47,9,11));
+    q.clear(true);
+    assert(q.quarantinedSlots() == 1 && q.retireFences(done) == busyMask(2,0));
+}
+
 static void cpuScanoutSlotSelection() {
     using rn_dcn_scanout::pickCpuSlot;
     // Count == 0 returns 0 regardless of mask/lastSlot.
@@ -337,6 +391,7 @@ int main() {
     threeSlots();
     interleavedDestinations();
     asyncPendingFenceSlots();
+    modeChangeBeforeFinish();
     cpuScanoutSlotSelection();
     cpuWriterHandoff();
     confirmedCpuRepeats();

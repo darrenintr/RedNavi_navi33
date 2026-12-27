@@ -11462,6 +11462,8 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
     // Published framebuffer geometry does not populate selMode on Navi 33.
     // Its scanout addresses must come from the live DCN state.
     if (navi33Card) {
+        if (surface && surface <= rn_dcn_scanout::Queue::kMaxSlots &&
+            (retireDirectWritersLocked() & (1u << surface))) return -EBUSY;
         const int status = presentNavi33(surface, wait, check);
         if (status == kScanOk) {
             legacyScanoutOwner = owner;
@@ -11498,6 +11500,8 @@ void RedNaviProbe::setDisplayOwner(task_t task) {
     {
         RNLockGuard guard(modeLock);
         if (displayRoleTask != task) {
+            clearArmedFlipLocked();
+            directScanout.clear();
             rendered.invalidate();
             if (renderOwner) rendered.revoked = true;
         }
@@ -11989,8 +11993,9 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
             } else if (owner == directScanoutOwner) {
                 clearArmedFlipLocked();
                 if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
-                directScanout.clear();
+                directScanout.clear(true);
                 directScanoutOwner = nullptr;
+                if (directScanout.quarantinedSlots()) publishNavi33ScanMaybe(true);
                 asyncScanoutHealth.reset();
                 if (asyncFlipConfigured && !directFlipFailed && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots)
                     asyncFlipEnabled = true;
@@ -12017,7 +12022,8 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     // Serialize with CPU acquire/flip without nesting modeLock and boLock.
     if (navi33Card && surface && modeLock) {
         RNLockGuard mg(modeLock);
-        if (surface <= navi33Scan.ownCount && !cpuWriter.expose(surface)) return -EBUSY;
+        if (surface <= navi33Scan.ownCount &&
+            ((retireDirectWritersLocked() & (1u << surface)) || !cpuWriter.expose(surface))) return -EBUSY;
     }
     RNLockGuard g(boLock);
     int slot = -1;
@@ -12240,14 +12246,16 @@ void RedNaviProbe::publishNavi33Scan() {
         const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked",
                                      "native_ready", "native_presented", "native_latched", "exclusive_enabled",
                                      "native_planes", "native_requests", "pin_misses",
-                                     "native_acquired", "epoch", "awaiting_producer", "unknown_hosts"};
+                                     "native_acquired", "epoch", "awaiting_producer", "unknown_hosts",
+                                     "direct_quarantined"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
                                    renderExclusive ? 1u : 0u, rendered.nativePlanes,
                                    rendered.nativeRequests, rendered.pinMisses,
                                    rendered.nativeAcquired, rendered.epoch,
-                                   rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts};
+                                   rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts,
+                                   directScanout.quarantinedSlots()};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));
@@ -14799,6 +14807,8 @@ IOReturn RedNaviProbe::navi33SetDepth(uint32_t depthIndex, uint32_t pipeIndex) {
     if (navi33DepthIndex != depthIndex) {
         if ((rendered.target(frontSurface) || rendered.target(navi33Scan.pendingSurface)) &&
             presentNavi33(0, true, false) != kScanRestored) return kIOReturnBusy;
+        clearArmedFlipLocked();
+        directScanout.clear();
         rendered.invalidate();
         resetCpuScanoutLocked();
     }

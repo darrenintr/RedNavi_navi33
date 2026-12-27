@@ -102,19 +102,22 @@ class DisplayReplayTest(unittest.TestCase):
 
     def test_state_can_recover_without_counter_reset(self):
         self.a[replay.TARGETS].update(revoked=1, awaiting_producer=1, unknown_hosts=3)
-        self.b[replay.TARGETS].update(native_latched=11, unknown_hosts=2)
+        self.b[replay.TARGETS].update(native_latched=11, unknown_hosts=2, direct_quarantined=1)
         report = replay.compare(self.a,self.b)
         self.assertEqual(report["native_latch"], "confirmed")
         self.assertTrue(report["identified_window"])
         self.assertEqual(report["reset_or_change"], [])
         self.assertEqual(report["target_state"]["awaiting_producer"], {"before": 1, "after": 0})
         self.assertEqual(report["target_state"]["unknown_hosts"], {"before": 3, "after": 2})
+        self.assertEqual(report["target_state"]["direct_quarantined"], {"before": 0, "after": 1})
         self.assertNotIn("revoked", report["delta"])
         self.b[replay.TARGETS]["unknown_hosts"] = 33
+        self.b[replay.TARGETS]["direct_quarantined"] = 4
         del self.a[replay.TARGETS]["revoked"]
         report = replay.compare(self.a,self.b)
         self.assertIsNone(report["target_state"]["unknown_hosts"]["after"])
         self.assertIn("after.unknown_hosts", report["invalid"])
+        self.assertIn("after.direct_quarantined", report["invalid"])
         self.assertIn("before.revoked", report["missing"])
 
     def test_unidentified_delta_cannot_prove_latch(self):

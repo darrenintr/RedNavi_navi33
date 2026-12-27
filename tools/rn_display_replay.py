@@ -25,7 +25,8 @@ IDENTITY = ("boot_session", "IORegistryEntryID", "fb-width", "fb-height", "fb-pi
             "fb-refresh", "fb-depth-index", "fb-current-mode")
 ACCEL_BYTES = ("rednavi-accel2-framebuffer-bytes", "rednavi-accel2-rejected-bytes")
 ACCEL = ("rednavi-accel2-dcn-flips", "rednavi-accel2-cpu-flips") + ACCEL_BYTES
-TARGET_STATE = {"revoked": 1, "exclusive_enabled": 1, "awaiting_producer": 1, "unknown_hosts": 32}
+TARGET_STATE = {"revoked": 1, "exclusive_enabled": 1, "awaiting_producer": 1, "unknown_hosts": 32,
+                "direct_quarantined": 3}
 
 
 def one_entry(value):
