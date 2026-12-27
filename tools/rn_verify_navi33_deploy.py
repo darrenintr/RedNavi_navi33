@@ -16,6 +16,74 @@ NVRAM_BOOT_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 PRIVATE_KEY_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
 RLC_AUTOLOAD_BINARY_MARKER = b"RedNavi: native SMU setup"
 ROOT_CA_AUTHORITY = "Authority=RedNavi Local Root CA"
+ACCEL2_ID = "org.rednavi.RedNaviAccel2"
+ACCEL2_DISK = "/Library/Extensions/RedNaviAccel2.kext/Contents/MacOS/RedNaviAccel2"
+AUXKC = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+UUID_COMMANDS = {
+    "disk": ["/usr/bin/xcrun", "dwarfdump", "--uuid", ACCEL2_DISK],
+    "auxkc": ["/usr/bin/kmutil", "inspect", "-V", "release", "--no-variant-extension",
+              "-A", AUXKC, "--show-kext-uuids"],
+    "loaded": ["/usr/bin/kmutil", "showloaded", "--list-only"],
+}
+UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+
+
+def capture_accel2():
+    """Read-only, explicitly requested on the Mac. Keep only the relevant rows."""
+    if sys.platform != "darwin":
+        raise ValueError("--capture-accel2 requires macOS")
+    evidence = {"schema": 1}
+    for layer, argv in UUID_COMMANDS.items():
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=45)
+        lines = [line for line in p.stdout.splitlines() if layer == "disk" or ACCEL2_ID in line]
+        evidence[layer] = {"argv": argv, "exit": p.returncode, "lines": lines}
+    return evidence
+
+
+def accel2_uuid(layer, record):
+    # A successful scratch build or an approval prompt is not an inspection
+    # of the release collection. Never execute commands from the evidence.
+    if not isinstance(record, dict) or record.get("argv") != UUID_COMMANDS[layer]:
+        raise ValueError("missing or wrong evidence source")
+    if type(record.get("exit")) is not int or record["exit"] != 0:
+        raise ValueError("command did not succeed")
+    lines = record.get("lines")
+    if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
+        raise ValueError("invalid evidence lines")
+    if layer == "disk":
+        pattern = rf"UUID:\s+({UUID})\s+\(x86_64\)\s+{re.escape(ACCEL2_DISK)}"
+        rows = [line for line in lines if "(x86_64)" in line]
+    else:
+        name = re.escape(ACCEL2_ID)
+        rows = [line for line in lines if re.search(rf"(?<![\w.-]){name}(?![\w.-])", line)]
+        if layer == "auxkc":
+            pattern = rf"{name}:?\s+(?:UUID:\s*)?({UUID})"
+        else:
+            # showloaded may prefix the identifier with index, refs,
+            # address, size and wired size, followed by dependency indexes.
+            prefix = r"(?:\d+\s+\d+\s+(?:0x[\da-fA-F]+\s+){3})?"
+            pattern = rf"{prefix}{name}\s+\([^)]+\)\s+({UUID})(?:\s+<[\d ]*>)?"
+    if len(rows) != 1:
+        raise ValueError(f"expected one Accel2 row, found {len(rows)}")
+    match = re.fullmatch(pattern, rows[0].strip())
+    if not match or not int(match[1].replace("-", ""), 16):
+        raise ValueError("missing or invalid Accel2 UUID")
+    return match[1].upper()
+
+
+def verify_accel2(evidence):
+    values, errors = {}, []
+    if not isinstance(evidence, dict) or type(evidence.get("schema")) is not int or evidence["schema"] != 1:
+        return values, ["invalid Accel2 evidence schema"]
+    for layer in UUID_COMMANDS:
+        try:
+            values[layer] = accel2_uuid(layer, evidence.get(layer))
+        except ValueError as exc:
+            errors.append(f"{layer}: {exc}")
+    for left, right in (("disk", "auxkc"), ("auxkc", "loaded"), ("disk", "loaded")):
+        if left in values and right in values and values[left] != values[right]:
+            errors.append(f"Accel2 UUID mismatch: {left} != {right}")
+    return values, errors
 
 
 def find_private_keys(root: Path):
@@ -301,6 +369,9 @@ def verify_config_plist(path: Path, expect_p4: bool = True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture-accel2", action="store_true",
+                        help="print disk, official release AuxKC and loaded evidence on macOS")
+    parser.add_argument("--accel2-evidence", type=Path, help="verify saved Accel2 UUID evidence offline")
     parser.add_argument("--kext", type=Path, help="Path to RedNaviNavi33P4.kext")
     parser.add_argument("--bundle", type=Path, help="Path to RedNaviMTLDriver.bundle")
     parser.add_argument("--config-plist", type=Path, help="Path to OpenCore config.plist")
@@ -310,11 +381,31 @@ def main(argv=None):
     parser.add_argument("--skip-otool", action="store_true")
     args = parser.parse_args(argv)
 
-    if not args.kext and not args.bundle and not args.config_plist:
-        parser.error("specify at least one of --kext, --bundle, or --config-plist")
+    if args.capture_accel2:
+        if any(value for key, value in vars(args).items() if key != "capture_accel2"):
+            parser.error("--capture-accel2 is a standalone read-only operation")
+        try:
+            evidence = capture_accel2()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(evidence, indent=2))
+        return int(any(evidence[layer]["exit"] for layer in UUID_COMMANDS))
+    if not any((args.kext, args.bundle, args.config_plist, args.accel2_evidence)):
+        parser.error("supply --kext, --bundle, --config-plist or --accel2-evidence")
 
     all_errors = []
     all_warnings = []
+
+    if args.accel2_evidence:
+        try:
+            evidence = json.loads(args.accel2_evidence.read_text(encoding="utf-8"))
+            values, errors = verify_accel2(evidence)
+        except (OSError, ValueError) as exc:
+            values, errors = {}, [f"cannot read evidence: {exc}"]
+        for layer in UUID_COMMANDS:
+            print(f"Accel2 {layer} UUID {values.get(layer, 'unknown')}")
+        all_errors.extend(f"[accel2] {e}" for e in errors)
 
     if args.kext:
         errs, warns = verify_kext(
@@ -346,7 +437,10 @@ def main(argv=None):
         print(f"FAIL: {e}", file=sys.stderr)
     if all_errors:
         return 1
-    print("PASS: Navi 33 deployment checks succeeded.")
+    if args.accel2_evidence and not any((args.kext, args.bundle, args.config_plist)):
+        print("PASS: saved Accel2 UUIDs agree (disk, release AuxKC, loaded).")
+    else:
+        print("PASS: Navi 33 deployment checks succeeded.")
     return 0
 
 

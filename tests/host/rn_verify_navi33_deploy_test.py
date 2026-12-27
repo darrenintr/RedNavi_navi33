@@ -2,12 +2,15 @@
 """Unit tests for tools/rn_verify_navi33_deploy.py."""
 
 import hashlib
+import contextlib
+import io
 import json
 from pathlib import Path
 import plistlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -219,6 +222,77 @@ class VerifyNavi33DeployTest(unittest.TestCase):
             self.assertTrue(any("RedNaviNavi33P4.kext" in e for e in errs))
             self.assertTrue(any("RedNavi.kext" in e for e in errs))
             self.assertTrue(any("AMFIAnchor.kext" in e for e in errs))
+
+
+class Accel2UUIDTest(unittest.TestCase):
+    new = "ABCD1234-5678-90AB-CDEF-0123456789AB"
+    old = "AA000000-1111-2222-3333-444444444444"
+
+    def evidence(self, auxkc=None, loaded=None):
+        lines = {
+            "disk": [f"UUID: {self.new.lower()} (x86_64) {verifier.ACCEL2_DISK}",
+                     f"UUID: {self.old} (arm64) {verifier.ACCEL2_DISK}"],
+            "auxkc": [f"org.rednavi.RedNaviFB {self.old}", f"{verifier.ACCEL2_ID}\t{auxkc or self.new}"],
+            "loaded": [f"  140  0 0xffffff7f97174000 0x8000 0x8000 {verifier.ACCEL2_ID} "
+                       f"(0.0.22) {loaded or self.new} <139 131 130 90 18 7 6 3 1>"],
+        }
+        return {"schema": 1, **{k: {"argv": list(v), "exit": 0, "lines": lines[k]}
+                                for k, v in verifier.UUID_COMMANDS.items()}}
+
+    def test_capture_uses_the_official_collection(self):
+        data = self.evidence()
+        def fake(argv, **kwargs):
+            layer = next(k for k, v in verifier.UUID_COMMANDS.items() if v == argv)
+            return mock.Mock(returncode=0, stdout="\n".join(data[layer]["lines"]))
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                verifier.subprocess, "run", side_effect=fake) as calls:
+            captured = verifier.capture_accel2()
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual(captured["auxkc"]["argv"][1:], [
+            "inspect", "-V", "release", "--no-variant-extension", "-A",
+            "/Library/KernelCollections/AuxiliaryKernelExtensions.kc", "--show-kext-uuids"])
+        self.assertEqual(verifier.verify_accel2(captured), (dict.fromkeys(verifier.UUID_COMMANDS, self.new), []))
+
+    def test_mixed_versions_and_same_version_rebuild(self):
+        mixed = self.evidence(self.old, self.old)
+        mixed["loaded"]["lines"][0] = mixed["loaded"]["lines"][0].replace("0.0.22", "0.0.21")
+        values, errors = verifier.verify_accel2(mixed)
+        self.assertEqual(values, {"disk": self.new, "auxkc": self.old, "loaded": self.old})
+        self.assertEqual(len(errors), 2)
+        for layer in ("auxkc", "loaded"):
+            _, errors = verifier.verify_accel2(self.evidence(**{layer: self.old}))
+            self.assertTrue(any(f"disk != {layer}" in e for e in errors))
+            self.assertTrue(any("auxkc != loaded" in e for e in errors))
+
+    def test_reject_staged_or_unproven_inputs(self):
+        for path in ("/tmp/probe.kc", verifier.AUXKC + ".new", "/Library/StagedExtensions/test.kc"):
+            data = self.evidence()
+            data["auxkc"]["argv"][-2] = path
+            self.assertTrue(verifier.verify_accel2(data)[1])
+        for layer in verifier.UUID_COMMANDS:
+            with self.subTest(layer=layer):
+                for bad in ({"lines": []}, {"lines": ["Approval required"]}, {"exit": 1},
+                            {"lines": [f"{verifier.ACCEL2_ID}Extra {self.new}"]},
+                            {"lines": self.evidence()[layer]["lines"] * 2}):
+                    data = self.evidence()
+                    data[layer].update(bad)
+                    values, errors = verifier.verify_accel2(data)
+                    self.assertTrue(errors)
+                    self.assertNotIn(layer, values)
+        for bad_uuid in ("not-a-uuid", self.new + "f", "00000000-0000-0000-0000-000000000000"):
+            self.assertTrue(verifier.verify_accel2(self.evidence(bad_uuid))[1])
+
+    def test_replay_cli_never_executes_evidence(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(verifier.subprocess, "run") as run:
+            path = Path(td, "accel2.json")
+            for evidence, rc in ((self.evidence(),0), (self.evidence(self.old,self.old),1), ({},1)):
+                path.write_text(json.dumps(evidence), encoding="utf-8")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(verifier.main(["--accel2-evidence", str(path)]), rc)
+                for layer in verifier.UUID_COMMANDS:
+                    self.assertIn(f"Accel2 {layer} UUID", out.getvalue())
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
