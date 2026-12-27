@@ -62,6 +62,7 @@ void paint(Scene scene, unsigned frame) {
 
 struct Totals {
     uint64_t written = 0, sampled = 0, compared = 0, shadow = 0;
+    uint64_t warmupWritten = 0, warmupShadow = 0;
     unsigned redundant = 0, waits = 0, flips = 0, fullCopies = 0;
 };
 
@@ -133,6 +134,9 @@ struct Replay {
                 if (skipped != bytes && !std::memcmp(prior[slot - 1],reference,bytes))
                     ++totals.redundant;
             }
+        } else if constexpr (count) {
+            totals.warmupWritten += bytes - skipped;
+            totals.warmupShadow += work.shadow;
         }
         if constexpr (count) std::memcpy(prior[slot - 1],reference,bytes);
     }
@@ -155,6 +159,23 @@ void run(Scene scene, unsigned frames, unsigned trial) {
             meter.verify();
         }
         totals[p] = meter.totals;
+    }
+    // Regression checks are on bytes and scheduler events, never elapsed
+    // time. Do not hide a cold extra full write behind the warmup interval.
+    const Totals &optimized = totals[Sparse];
+    require(totals[Full].written == bytes * frames);
+    require(optimized.warmupWritten <= totals[Delta].warmupWritten);
+    require(optimized.written <= totals[Delta].written && !optimized.waits);
+    if (scene == Motion || scene == Scroll) {
+        require(optimized.fullCopies == frames && !optimized.compared && !optimized.shadow);
+        require(optimized.sampled == frames * 256u);
+    } else if (scene == Still || scene == Three) {
+        require(!optimized.written && !optimized.redundant);
+        require(optimized.flips == (scene == Still ? 0u : frames));
+    } else if (scene == Small) {
+        require(optimized.written == frames * 64u * 64u * 4u);
+    } else if (scene == Burst) {
+        require(optimized.flips == frames / 4 * 2 + (frames % 4 < 2 ? frames % 4 : 2));
     }
     Replay runs[Paths] {};
     std::vector<double> us[Paths];
@@ -183,11 +204,12 @@ void run(Scene scene, unsigned frames, unsigned trial) {
         require(t.written == timed.written && t.waits == timed.waits && t.flips == timed.flips);
         auto *times = us[p].data();
         std::qsort(times,frames,sizeof(*times),compareDouble);
-        std::printf("%u,%s,%s,%u,%.1f,%.1f,%.1f,%zu,%zu,%zu,%zu,%u,%u,%u,%u,%zu\n",
+        std::printf("%u,%s,%s,%u,%.1f,%.1f,%.1f,%zu,%zu,%zu,%zu,%u,%u,%u,%u,%zu,%zu,%zu\n",
                     trial,scenes[scene],paths[p],frames,percentile(times,frames,50),
                     percentile(times,frames,95),percentile(times,frames,99),
                     size_t(t.written),size_t(t.sampled),size_t(t.compared),size_t(t.shadow),
-                    t.fullCopies,t.redundant,t.flips,t.waits,capacityFor(Path(p)));
+                    t.fullCopies,t.redundant,t.flips,t.waits,capacityFor(Path(p)),
+                    size_t(t.warmupWritten),size_t(t.warmupShadow));
     }
     std::fflush(stdout);
 }
@@ -200,7 +222,8 @@ int main(int argc, char **argv) {
     const int trials = argc > 2 ? std::atoi(argv[2]) : 1;
     if (argc > 3 || frames < 1 || frames > 10000 || trials < 1 || trials > 100) return 2;
     std::puts("trial,scene,path,frames,p50_us,p95_us,p99_us,written_B,sampled_B,compare_limit_B,"
-              "shadow_B,full_copies,redundant_copies,submits,wait_events,shadow_capacity_B");
+              "shadow_B,full_copies,redundant_copies,submits,wait_events,shadow_capacity_B,"
+              "warmup_written_B,warmup_shadow_B");
     for (int t = 0; t < trials; ++t)
         for (unsigned i = Still; i <= Burst; ++i) run(Scene(i),unsigned(frames),unsigned(t));
     return 0;
