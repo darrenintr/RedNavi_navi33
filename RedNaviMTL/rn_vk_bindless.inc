@@ -13,6 +13,14 @@
 #define RN_HEAP_RESIDENT_RING     16u
 #define RN_HEAP_HEADER_RING       2048u
 #define RN_HEAP_HEADER_STRIDE     40u  /* 40 * 32 = 1280 bytes (256-byte aligned) */
+#define RN_IDENTITY_ARG_RING_BYTES (4u * 1024u * 1024u)
+
+typedef struct {
+    rn_vk_sampler_desc desc;
+    uint32_t arrayKind;
+    uint32_t slot;
+    VkSampler sampler;
+} rn_heap_static_sampler;
 
 typedef struct {
     uint32_t slot;
@@ -43,10 +51,14 @@ struct rn_vk_bindless {
     pthread_mutex_t lock;
     int ready;
     int failed;
+    int identityMode;
+    rn_air_identity_constants idConsts;
     VkDescriptorSetLayout dsl;
     VkDescriptorSetLayout emptyDsl;
+    VkDescriptorSetLayout secondPlaneDsl;
     VkDescriptorPool pool;
     VkDescriptorSet set;
+    VkDescriptorSet secondPlaneSet;
     uint32_t imageCap;
     uint32_t samplerCap;
     uint32_t funcTableCap;
@@ -59,11 +71,15 @@ struct rn_vk_bindless {
     uint32_t freeSamplerCount, freeSamplerCap;
     rn_heap_free_slot *freeFuncTableSlots;
     uint32_t freeFuncTableCount, freeFuncTableCap;
+    rn_heap_static_sampler *staticSamplers;
+    uint32_t staticSamplerCount, staticSamplerCap;
 
     rn_vk_buffer *handleTableBuf;
     rn_vk_buffer *samplerTableBuf;
     rn_vk_buffer *funcTableDirBuf;
     rn_vk_buffer *rootTableBuf;
+    rn_vk_buffer *argTableBuf;
+    uint32_t argTableCursor;
     rn_vk_buffer *sinkBuf;
     rn_vk_buffer *execStatusBuf;
     rn_vk_buffer *neutralBuf;
@@ -228,8 +244,12 @@ static void rn_vk_bindless_destroy(rn_vk *vk) {
     if (!bh) return;
     vk->bindless = NULL;
     if (bh->pool) vk->DestroyDescriptorPool(vk->dev, bh->pool, NULL);
+    if (bh->secondPlaneDsl) vk->DestroyDescriptorSetLayout(vk->dev, bh->secondPlaneDsl, NULL);
     if (bh->dsl) vk->DestroyDescriptorSetLayout(vk->dev, bh->dsl, NULL);
     if (bh->emptyDsl) vk->DestroyDescriptorSetLayout(vk->dev, bh->emptyDsl, NULL);
+    for (uint32_t i = 0; i < bh->staticSamplerCount; i++)
+        if (bh->staticSamplers[i].sampler) vk->DestroySampler(vk->dev, bh->staticSamplers[i].sampler, NULL);
+    free(bh->staticSamplers);
     for (unsigned i = 0; i < 2; i++)
         if (bh->neutralSamplers[i]) vk->DestroySampler(vk->dev, bh->neutralSamplers[i], NULL);
     for (unsigned i = 0; i < 3; i++)
@@ -245,6 +265,7 @@ static void rn_vk_bindless_destroy(rn_vk *vk) {
     if (bh->samplerTableBuf) rn_vk_buffer_destroy(vk, bh->samplerTableBuf);
     if (bh->funcTableDirBuf) rn_vk_buffer_destroy(vk, bh->funcTableDirBuf);
     if (bh->rootTableBuf) rn_vk_buffer_destroy(vk, bh->rootTableBuf);
+    if (bh->argTableBuf) rn_vk_buffer_destroy(vk, bh->argTableBuf);
     if (bh->sinkBuf) rn_vk_buffer_destroy(vk, bh->sinkBuf);
     if (bh->execStatusBuf) rn_vk_buffer_destroy(vk, bh->execStatusBuf);
     free(bh->freeImageSlots);
@@ -302,9 +323,238 @@ static rn_vk_bindless *rn_vk_bindless_alloc(rn_vk *vk) {
     return bh;
 }
 
+static int rn_vk_heap_ensure_identity_locked(rn_vk *vk, rn_vk_bindless *bh) {
+    rn_air_identity_constants ic = vk->identityConsts;
+    if (!ic.identity_binding_count) {
+        ic = (rn_air_identity_constants){
+            .identity_set = 1u,
+            .second_plane_set = 2u,
+            .input_attachment_set = 3u,
+            .identity_binding_count = 7u,
+            .identity_textures = 65536u,
+            .identity_samplers = 4000u,
+            .seq_cst_fence_word = 256u,
+        };
+    }
+    bh->identityMode = 1;
+    bh->idConsts = ic;
+
+    uint32_t imgCap = ic.identity_textures ? ic.identity_textures : 65536u;
+    if (vk->maxUabSampledImages && vk->maxUabSampledImages < imgCap)
+        imgCap = vk->maxUabSampledImages;
+    if (vk->maxUabStorageImages && vk->maxUabStorageImages < imgCap)
+        imgCap = vk->maxUabStorageImages;
+    if (imgCap < 16u) { bh->failed = 1; return 0; }
+
+    uint32_t smpCap = ic.identity_samplers ? ic.identity_samplers : 4000u;
+    if (vk->maxUabSamplers && vk->maxUabSamplers < smpCap)
+        smpCap = vk->maxUabSamplers;
+    if (smpCap < 16u) { bh->failed = 1; return 0; }
+
+    bh->imageCap = imgCap;
+    bh->samplerCap = smpCap;
+    bh->funcTableCap = 0;
+    bh->nextImageSlot = 1;
+    bh->nextSamplerSlot = 1;
+    bh->nextFuncTableSlot = 1;
+
+    const VkDescriptorBindingFlags commonFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        (vk->updateUnusedWhilePending ? VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT : 0u);
+    static const VkDescriptorType idTypes[7] = {
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+    };
+    VkDescriptorSetLayoutBinding bindings[7];
+    VkDescriptorBindingFlags bflags[7];
+    for (uint32_t i = 0; i < 7u; i++) {
+        const uint32_t cnt = (i >= 2u && i <= 4u) ? smpCap : imgCap;
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = idTypes[i],
+            .descriptorCount = cnt,
+            .stageFlags = VK_SHADER_STAGE_ALL,
+        };
+        bflags[i] = commonFlags;
+    }
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo bfci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        .bindingCount = 7u,
+        .pBindingFlags = bflags,
+    };
+    const VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .pNext = &bfci,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+        .bindingCount = 7u,
+        .pBindings = bindings,
+    };
+    if (vk->CreateDescriptorSetLayout(vk->dev, &dslci, NULL, &bh->dsl) != VK_SUCCESS) goto fail;
+
+    const VkDescriptorSetLayoutBinding spBind = {
+        .binding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        .descriptorCount = imgCap,
+        .stageFlags = VK_SHADER_STAGE_ALL,
+    };
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo spBfci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        .bindingCount = 1u,
+        .pBindingFlags = &commonFlags,
+    };
+    const VkDescriptorSetLayoutCreateInfo spDslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .pNext = &spBfci,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+        .bindingCount = 1u,
+        .pBindings = &spBind,
+    };
+    if (vk->CreateDescriptorSetLayout(vk->dev, &spDslci, NULL, &bh->secondPlaneDsl) != VK_SUCCESS) goto fail;
+
+    const VkDescriptorSetLayoutCreateInfo edsl = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    };
+    if (vk->CreateDescriptorSetLayout(vk->dev, &edsl, NULL, &bh->emptyDsl) != VK_SUCCESS) goto fail;
+
+    const VkDescriptorPoolSize poolSizes[5] = {
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2u * imgCap},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, imgCap},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 3u * smpCap},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, imgCap},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, imgCap},
+    };
+    const VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+        .maxSets = 2u,
+        .poolSizeCount = 5u,
+        .pPoolSizes = poolSizes,
+    };
+    if (vk->CreateDescriptorPool(vk->dev, &dpci, NULL, &bh->pool) != VK_SUCCESS) goto fail;
+    const VkDescriptorSetLayout allocLayouts[2] = {bh->dsl, bh->secondPlaneDsl};
+    VkDescriptorSet allocSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = bh->pool,
+        .descriptorSetCount = 2u,
+        .pSetLayouts = allocLayouts,
+    };
+    if (vk->AllocateDescriptorSets(vk->dev, &dsai, allocSets) != VK_SUCCESS) goto fail;
+    bh->set = allocSets[0];
+    bh->secondPlaneSet = allocSets[1];
+
+    /* ZeroAddress buffer (first 64 bytes always zero, +256 holds seq_cst fence word) +
+     * parameter block ring buffer for ArgumentTableAddress push spills. */
+    const size_t sinkBytes = ic.seq_cst_fence_word + 16u > 4096u ? (size_t)(ic.seq_cst_fence_word + 256u) : 4096u;
+    bh->sinkBuf = rn_heap_alloc_table_buf(vk, sinkBytes, 1);
+    bh->argTableBuf = rn_heap_alloc_table_buf(vk, RN_IDENTITY_ARG_RING_BYTES, 1);
+    bh->neutralBuf = rn_heap_alloc_table_buf(vk, 64, 0);
+    if (!bh->sinkBuf || !bh->argTableBuf || !bh->neutralBuf) goto fail;
+
+    for (int cmp = 0; cmp < 2; cmp++) {
+        const VkSamplerCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_NEAREST,
+            .minFilter = VK_FILTER_NEAREST,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .compareEnable = cmp ? VK_TRUE : VK_FALSE,
+            .compareOp = VK_COMPARE_OP_NEVER,
+            .maxLod = VK_LOD_CLAMP_NONE,
+        };
+        if (vk->CreateSampler(vk->dev, &sci, NULL, &bh->neutralSamplers[cmp]) != VK_SUCCESS) goto fail;
+    }
+    const VkBufferViewCreateInfo bvi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+        .buffer = bh->neutralBuf->buf,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .offset = 0,
+        .range = 64,
+    };
+    if (vk->CreateBufferView(vk->dev, &bvi, NULL, &bh->neutralTexelViews[0]) != VK_SUCCESS)
+        bh->neutralTexelViews[0] = VK_NULL_HANDLE;
+
+    static const VkImageViewType vt2d = VK_IMAGE_VIEW_TYPE_2D;
+    static const uint32_t vl2d = 1u;
+    const VkImageUsageFlags csUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkWriteDescriptorSet writes[8];
+    VkDescriptorImageInfo infos[8];
+    unsigned nw = 0;
+    // Identity shaders sample heap element 0 for a null handle, and one binding
+    // holds every image shape. A 2D dummy is invalid for a 1D-array, 3D, or cube
+    // sample of that element. A null descriptor is valid for every shape.
+    const int nullNeutral = vk->nullDescriptor != 0;
+    if (!nullNeutral)
+        fprintf(stderr, "rednavi: identity heap element 0 uses a 2D dummy because nullDescriptor is unavailable\n");
+    VkImageView neutralView = VK_NULL_HANDLE;
+    if (!nullNeutral && rn_heap_make_neutral_image(vk, &bh->neutralImgs[0], VK_IMAGE_TYPE_2D,
+            VK_FORMAT_R8G8B8A8_UNORM, 1, VK_SAMPLE_COUNT_1_BIT, 0, csUsage,
+            VK_IMAGE_ASPECT_COLOR_BIT, &vt2d, &vl2d, 1)) {
+        bh->neutralImgCount = 1u;
+        neutralView = bh->neutralImgs[0].views[0];
+    }
+    if (nullNeutral || neutralView) {
+        infos[nw] = (VkDescriptorImageInfo){.imageView = neutralView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+            .dstBinding = 0u, .dstArrayElement = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &infos[nw]};
+        nw++;
+        infos[nw] = (VkDescriptorImageInfo){.imageView = neutralView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+            .dstBinding = 1u, .dstArrayElement = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &infos[nw]};
+        nw++;
+        infos[nw] = (VkDescriptorImageInfo){.imageView = neutralView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->secondPlaneSet,
+            .dstBinding = 0u, .dstArrayElement = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &infos[nw]};
+        nw++;
+    }
+    infos[nw] = (VkDescriptorImageInfo){.sampler = bh->neutralSamplers[0]};
+    writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+        .dstBinding = 2u, .dstArrayElement = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &infos[nw]};
+    nw++;
+    infos[nw] = (VkDescriptorImageInfo){.sampler = bh->neutralSamplers[1]};
+    writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+        .dstBinding = 3u, .dstArrayElement = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &infos[nw]};
+    nw++;
+    infos[nw] = (VkDescriptorImageInfo){.sampler = bh->neutralSamplers[0]};
+    writes[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+        .dstBinding = 4u, .dstArrayElement = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &infos[nw]};
+    nw++;
+    if (bh->neutralTexelViews[0]) {
+        writes[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+            .dstBinding = 5u, .dstArrayElement = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &bh->neutralTexelViews[0]};
+        writes[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set,
+            .dstBinding = 6u, .dstArrayElement = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, .pTexelBufferView = &bh->neutralTexelViews[0]};
+    }
+    if (nw) vk->UpdateDescriptorSets(vk->dev, nw, writes, 0, NULL);
+    bh->neutralNeedsTransition = bh->neutralImgCount ? 1 : 0;
+    bh->ready = 1;
+    return 1;
+fail:
+    bh->failed = 1;
+    return 0;
+}
+
 static int rn_vk_heap_ensure_locked(rn_vk *vk, rn_vk_bindless *bh) {
     if (bh->ready) return 1;
     if (bh->failed || vk->deviceFailed || !vk->descriptorIndexing) return 0;
+    if (vk->identityDomainEnabled)
+        return rn_vk_heap_ensure_identity_locked(vk, bh);
 
     uint32_t imgCap = 8192u;
     if (vk->maxUabSampledImages && vk->maxUabSampledImages / 36u < imgCap)
@@ -623,7 +873,7 @@ static int rn_vk_heap_ensure(rn_vk *vk) {
 }
 
 static void rn_vk_heap_track_buffer(rn_vk *vk, rn_vk_buffer *b) {
-    if (!vk || !b || !b->address) return;
+    if (!vk || !b || !b->address || vk->identityDomainEnabled) return;
     rn_vk_bindless *bh = rn_vk_bindless_alloc(vk);
     if (!bh) return;
     pthread_mutex_lock(&bh->lock);
@@ -648,7 +898,7 @@ static void rn_vk_heap_track_buffer(rn_vk *vk, rn_vk_buffer *b) {
 }
 
 static void rn_vk_heap_untrack_buffer(rn_vk *vk, rn_vk_buffer *b) {
-    if (!vk || !b || !b->address || !vk->bindless) return;
+    if (!vk || !b || !b->address || !vk->bindless || vk->bindless->identityMode) return;
     rn_vk_bindless *bh = vk->bindless;
     pthread_mutex_lock(&bh->lock);
     for (uint32_t i = 0; i < bh->resCount; i++) {
@@ -680,6 +930,7 @@ static int rn_vk_heap_prepare_root_table(rn_vk *vk, rn_vk_buffer *const *slotBuf
     if (outByteOffset) *outByteOffset = 0;
     if (!rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    if (bh->identityMode) return 1; /* Identity-domain uses direct BDA push fields; no root table qsort. */
     pthread_mutex_lock(&bh->lock);
     rn_heap_root_entry *table = (rn_heap_root_entry *)bh->rootTableBuf->map;
     if (bh->resDirty) {
@@ -744,14 +995,19 @@ static int rn_vk_heap_prepare_root_table(rn_vk *vk, rn_vk_buffer *const *slotBuf
 
 uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_flags) {
     if (!vk || !img) return 0;
-    if (img->heapSlot) return RN_HEAP_TEX_ID_BASE + img->heapSlot;
+    if (handle_flags) img->heapWord = handle_flags;
     if (!rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    if (img->heapSlot) {
+        return bh->identityMode
+            ? ((uint64_t)img->heapSlot | ((uint64_t)(handle_flags ? handle_flags : img->heapWord) << 32))
+            : (RN_HEAP_TEX_ID_BASE + img->heapSlot);
+    }
 
     /* Ensure view exists before taking heapLock. */
     if (!img->isBufferView) {
         rn_vk_image *root = img->base ? img->base : img;
-        if (root->lazySurface && !root->view) realize_surface(vk, root);
+        if (root->lazySurface && !root->view && !realize_surface(vk, root)) return 0;
     }
 
     uint64_t retireCompleted = 0;
@@ -760,14 +1016,29 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
 
     pthread_mutex_lock(&bh->lock);
     if (img->heapSlot) {
-        const uint64_t id = RN_HEAP_TEX_ID_BASE + img->heapSlot;
+        const uint64_t id = bh->identityMode
+            ? ((uint64_t)img->heapSlot | ((uint64_t)(handle_flags ? handle_flags : img->heapWord) << 32))
+            : (RN_HEAP_TEX_ID_BASE + img->heapSlot);
         pthread_mutex_unlock(&bh->lock);
         return id;
+    }
+    // Do not publish an ID for an unwritten identity descriptor. A failed view
+    // must leave the slot available so that a later draw can retry the import.
+    VkImageView identityView = VK_NULL_HANDLE;
+    if (bh->identityMode) {
+        if (!img->isBufferView) identityView = image_sampled_view(vk, img);
+        if (img->isBufferView ? (!img->bufView || !(img->uniformTexel || img->storage)) : !identityView) {
+            pthread_mutex_unlock(&bh->lock);
+            return 0;
+        }
     }
     uint32_t slot = rn_heap_pop_free_slot(bh->freeImageSlots, &bh->freeImageCount, retireCompleted, retireIdle);
     if (!slot && bh->nextImageSlot < bh->imageCap) slot = bh->nextImageSlot++;
     if (!slot) {
         pthread_mutex_unlock(&bh->lock);
+        static _Atomic unsigned warnedHeapFull;
+        if (atomic_fetch_add_explicit(&warnedHeapFull, 1u, memory_order_relaxed) < 8u)
+            fprintf(stderr, "rednavi: identity heap has no free image slot (cap %u)\n", bh->imageCap);
         return 0;
     }
 
@@ -777,7 +1048,72 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
     VkBufferView bview = img->bufView;
     unsigned nw = 0;
 
-    if (img->isBufferView) {
+    if (bh->identityMode) {
+        if (img->isBufferView) {
+            if (img->uniformTexel && bview) {
+                writes[nw++] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bh->set,
+                    .dstBinding = 5u,
+                    .dstArrayElement = slot,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                    .pTexelBufferView = &bview,
+                };
+            }
+            if (img->storage && bview) {
+                writes[nw++] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bh->set,
+                    .dstBinding = 6u,
+                    .dstArrayElement = slot,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                    .pTexelBufferView = &bview,
+                };
+            }
+        } else {
+            infos[nw] = (VkDescriptorImageInfo){.imageView = identityView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+            writes[nw] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = bh->set,
+                .dstBinding = 0u,
+                .dstArrayElement = slot,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                .pImageInfo = &infos[nw],
+            };
+            nw++;
+            if (img->storage && img->view && !(img->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
+                VkImageView stView = img->view;
+                if (img->viewType == VK_IMAGE_VIEW_TYPE_CUBE || img->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+                    if (!img->heapCubeStorageView) {
+                        rn_vk_image *root = img->base ? img->base : img;
+                        const VkImageViewCreateInfo cvi = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                            .image = root->img,
+                            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                            .format = img->fmt,
+                            .subresourceRange = {img->aspect, img->level, img->levels ? img->levels : 1u, img->layer, img->layers ? img->layers : 6u},
+                        };
+                        vk->CreateImageView(vk->dev, &cvi, NULL, &img->heapCubeStorageView);
+                    }
+                    if (img->heapCubeStorageView) stView = img->heapCubeStorageView;
+                }
+                infos[nw] = (VkDescriptorImageInfo){.imageView = stView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                writes[nw] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = bh->set,
+                    .dstBinding = 1u,
+                    .dstArrayElement = slot,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    .pImageInfo = &infos[nw],
+                };
+                nw++;
+            }
+        }
+    } else if (img->isBufferView) {
         if (img->uniformTexel && bview) {
             writes[nw++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -848,8 +1184,10 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
     }
 
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, writes, 0, NULL);
-    rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
-    ht[slot] = (rn_heap_table_entry){RN_HEAP_TEX_ID_BASE + slot, slot, handle_flags};
+    if (!bh->identityMode && bh->handleTableBuf && bh->handleTableBuf->map) {
+        rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
+        ht[slot] = (rn_heap_table_entry){RN_HEAP_TEX_ID_BASE + slot, slot, handle_flags};
+    }
     img->heapSlot = slot;
 
     /* Track newly registered image so its layout transitions to GENERAL before any heap use. */
@@ -865,8 +1203,13 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
         }
     }
 
+    const uint64_t retId = bh->identityMode
+        ? ((uint64_t)slot | ((uint64_t)(handle_flags ? handle_flags : img->heapWord) << 32))
+        : (RN_HEAP_TEX_ID_BASE + slot);
+    if (img->base) img->base->heapUsed = 1;
+    img->heapUsed = 1;
     pthread_mutex_unlock(&bh->lock);
-    return RN_HEAP_TEX_ID_BASE + slot;
+    return retId;
 }
 
 void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img) {
@@ -887,6 +1230,33 @@ void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img) {
     pthread_mutex_unlock(&bh->lock);
 }
 
+static void rn_heap_identity_null_image_slot(rn_vk *vk, rn_vk_bindless *bh, uint32_t slot) {
+    if (!vk || !bh || !vk->UpdateDescriptorSets || !slot || slot >= bh->imageCap) return;
+    // A freed slot must not keep the destroyed view. A null descriptor is valid
+    // for every sampled shape. Without it, point the slot at the 2D dummy so a
+    // later 2D sample of that ID cannot read a released image.
+    VkImageView releasedView = VK_NULL_HANDLE;
+    if (!vk->nullDescriptor) {
+        if (!bh->neutralImgCount || !bh->neutralImgs[0].views[0]) return;
+        releasedView = bh->neutralImgs[0].views[0];
+    }
+    VkDescriptorImageInfo infos[3] = {
+        {.imageView = releasedView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.imageView = releasedView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.imageView = releasedView, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet writes[3] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set, .dstBinding = 0u,
+         .dstArrayElement = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &infos[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->set, .dstBinding = 1u,
+         .dstArrayElement = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &infos[1]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bh->secondPlaneSet, .dstBinding = 0u,
+         .dstArrayElement = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &infos[2]},
+    };
+    const uint32_t n = bh->secondPlaneSet ? 3u : 2u;
+    vk->UpdateDescriptorSets(vk->dev, n, writes, 0, NULL);
+}
+
 void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
     if (!vk || !img || !img->heapSlot || !vk->bindless) return;
     rn_vk_bindless *bh = vk->bindless;
@@ -896,7 +1266,8 @@ void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
     pthread_mutex_lock(&bh->lock);
     const uint32_t slot = img->heapSlot;
     img->heapSlot = 0;
-    if (retireIdle && bh->handleTableBuf && bh->handleTableBuf->map && slot < bh->imageCap) {
+    if (bh->identityMode) rn_heap_identity_null_image_slot(vk, bh, slot);
+    if (!bh->identityMode && retireIdle && bh->handleTableBuf && bh->handleTableBuf->map && slot < bh->imageCap) {
         rn_heap_table_entry *ht = (rn_heap_table_entry *)bh->handleTableBuf->map;
         ht[slot] = (rn_heap_table_entry){RN_HEAP_TEX_ID_BASE + slot, 0, 0};
     }
@@ -921,15 +1292,22 @@ void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img) {
 
 uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampler_word) {
     if (!vk || !s) return 0;
-    if (s->heapSlot) return RN_HEAP_SMP_ID_BASE + s->heapSlot;
+    if (sampler_word) s->heapWord = sampler_word;
     if (!rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    if (s->heapSlot) {
+        return bh->identityMode
+            ? ((uint64_t)s->heapSlot | ((uint64_t)(sampler_word ? sampler_word : s->heapWord) << 32))
+            : (RN_HEAP_SMP_ID_BASE + s->heapSlot);
+    }
     uint64_t retireCompleted = 0;
     int retireIdle = 1;
     rn_heap_retire_watermarks(vk, NULL, &retireCompleted, &retireIdle);
     pthread_mutex_lock(&bh->lock);
     if (s->heapSlot) {
-        const uint64_t id = RN_HEAP_SMP_ID_BASE + s->heapSlot;
+        const uint64_t id = bh->identityMode
+            ? ((uint64_t)s->heapSlot | ((uint64_t)(sampler_word ? sampler_word : s->heapWord) << 32))
+            : (RN_HEAP_SMP_ID_BASE + s->heapSlot);
         pthread_mutex_unlock(&bh->lock);
         return id;
     }
@@ -939,42 +1317,162 @@ uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampl
         pthread_mutex_unlock(&bh->lock);
         return 0;
     }
-    /* Create compare-enabled twin if this sampler has a compare function and s->s doesn't. */
+    /* Create compare-enabled and plain twins as needed for the sampler heap. */
+    VkSampler plainSampler = s->s;
+    if (bh->identityMode && s->key.compare_enable) {
+        if (!s->sPlain) {
+            rn_vk_sampler_desc pd = s->key;
+            pd.compare_enable = 0;
+            VkSamplerReductionModeCreateInfo red;
+            VkSamplerCreateInfo si = sampler_info_ex(vk, &pd, &red, 0);
+            vk->CreateSampler(vk->dev, &si, NULL, &s->sPlain);
+        }
+        if (s->sPlain) plainSampler = s->sPlain;
+    }
     VkSampler cmpSampler = s->s;
     if (!s->key.compare_enable) {
         if (!s->sCmp) {
             rn_vk_sampler_desc cd = s->key;
             cd.compare_enable = 1;
             VkSamplerReductionModeCreateInfo red;
-            VkSamplerCreateInfo si = sampler_info(vk, &cd, &red);
+            VkSamplerCreateInfo si = sampler_info_ex(vk, &cd, &red, 0);
             vk->CreateSampler(vk->dev, &si, NULL, &s->sCmp);
         }
         if (s->sCmp) cmpSampler = s->sCmp;
     }
-    VkDescriptorImageInfo infos[4] = {
-        {.sampler = s->s},
-        {.sampler = s->s},
-        {.sampler = cmpSampler},
-        {.sampler = cmpSampler},
-    };
-    VkWriteDescriptorSet writes[4];
-    for (uint32_t i = 0; i < 4; i++) {
-        writes[i] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = bh->set,
-            .dstBinding = 66u + i,
-            .dstArrayElement = slot,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
-            .pImageInfo = &infos[i],
+    if (bh->identityMode) {
+        VkSampler intSampler = plainSampler;
+        const int hasBorder = s->key.address[0] == 0 || s->key.address[0] == 4 ||
+                              s->key.address[1] == 0 || s->key.address[1] == 4 ||
+                              s->key.address[2] == 0 || s->key.address[2] == 4;
+        if (s->key.min_filter != 0 || s->key.mag_filter != 0 || s->key.mip_filter == 2 ||
+            s->key.max_anisotropy > 1.0f || s->key.compare_enable || hasBorder) {
+            if (!s->sInt) {
+                rn_vk_sampler_desc idesc = s->key;
+                idesc.min_filter = 0;
+                idesc.mag_filter = 0;
+                idesc.mip_filter = s->key.mip_filter ? 1u : 0u;
+                idesc.max_anisotropy = 0.0f;
+                idesc.compare_enable = 0;
+                VkSamplerReductionModeCreateInfo red;
+                VkSamplerCreateInfo si = sampler_info_ex(vk, &idesc, &red, 1);
+                vk->CreateSampler(vk->dev, &si, NULL, &s->sInt);
+            }
+            if (s->sInt) intSampler = s->sInt;
+        }
+        VkDescriptorImageInfo infos[3] = {
+            {.sampler = plainSampler},
+            {.sampler = cmpSampler},
+            {.sampler = intSampler},
+        };
+        VkWriteDescriptorSet writes[3];
+        for (uint32_t i = 0; i < 3u; i++) {
+            writes[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = bh->set,
+                .dstBinding = 2u + i,
+                .dstArrayElement = slot,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                .pImageInfo = &infos[i],
+            };
+        }
+        vk->UpdateDescriptorSets(vk->dev, 3u, writes, 0, NULL);
+    } else {
+        VkDescriptorImageInfo infos[4] = {
+            {.sampler = s->s},
+            {.sampler = s->s},
+            {.sampler = cmpSampler},
+            {.sampler = cmpSampler},
+        };
+        VkWriteDescriptorSet writes[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            writes[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = bh->set,
+                .dstBinding = 66u + i,
+                .dstArrayElement = slot,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                .pImageInfo = &infos[i],
+            };
+        }
+        vk->UpdateDescriptorSets(vk->dev, 4, writes, 0, NULL);
+        if (bh->samplerTableBuf && bh->samplerTableBuf->map) {
+            rn_heap_table_entry *st = (rn_heap_table_entry *)bh->samplerTableBuf->map;
+            st[slot] = (rn_heap_table_entry){RN_HEAP_SMP_ID_BASE + slot, slot, sampler_word};
+        }
+    }
+    s->heapSlot = slot;
+    const uint64_t retId = bh->identityMode
+        ? ((uint64_t)slot | ((uint64_t)(sampler_word ? sampler_word : s->heapWord) << 32))
+        : (RN_HEAP_SMP_ID_BASE + slot);
+    pthread_mutex_unlock(&bh->lock);
+    return retId;
+}
+
+uint32_t rn_vk_heap_register_static_sampler(rn_vk *vk, const rn_vk_sampler_desc *sd, uint32_t array_kind) {
+    if (!vk || !sd || array_kind > 2u || !rn_vk_heap_ensure(vk)) return 0;
+    rn_vk_bindless *bh = vk->bindless;
+    if (!bh->identityMode) return 0;
+    rn_vk_sampler_desc key = *sd;
+    if (array_kind == 1u) {
+        key.compare_enable = 1;
+        if (key.compare_op > 7u) key.compare_op = 0;
+    } else if (array_kind == 2u) {
+        key.min_filter = 0;
+        key.mag_filter = 0;
+        key.mip_filter = key.mip_filter ? 1u : 0u;
+        key.max_anisotropy = 0.0f;
+        key.compare_enable = 0;
+    } else {
+        key.compare_enable = 0;
+    }
+    pthread_mutex_lock(&bh->lock);
+    for (uint32_t i = 0; i < bh->staticSamplerCount; i++) {
+        if (bh->staticSamplers[i].arrayKind == array_kind &&
+            memcmp(&bh->staticSamplers[i].desc, &key, sizeof(key)) == 0) {
+            const uint32_t slot = bh->staticSamplers[i].slot;
+            pthread_mutex_unlock(&bh->lock);
+            return slot;
+        }
+    }
+    uint32_t slot = 0;
+    if (bh->nextSamplerSlot < bh->samplerCap) slot = bh->nextSamplerSlot++;
+    if (!slot) {
+        pthread_mutex_unlock(&bh->lock);
+        return 0;
+    }
+    VkSamplerReductionModeCreateInfo red;
+    VkSamplerCreateInfo si = sampler_info_ex(vk, &key, &red, array_kind == 2u ? 1 : 0);
+    VkSampler smp = VK_NULL_HANDLE;
+    if (vk->CreateSampler(vk->dev, &si, NULL, &smp) != VK_SUCCESS) {
+        pthread_mutex_unlock(&bh->lock);
+        return 0;
+    }
+    if (bh->staticSamplerCount == bh->staticSamplerCap) {
+        const uint32_t nc = bh->staticSamplerCap ? bh->staticSamplerCap * 2u : 32u;
+        rn_heap_static_sampler *grown = realloc(bh->staticSamplers, (size_t)nc * sizeof(*grown));
+        if (grown) { bh->staticSamplers = grown; bh->staticSamplerCap = nc; }
+    }
+    if (bh->staticSamplerCount < bh->staticSamplerCap) {
+        bh->staticSamplers[bh->staticSamplerCount++] = (rn_heap_static_sampler){
+            .desc = key, .arrayKind = array_kind, .slot = slot, .sampler = smp,
         };
     }
-    vk->UpdateDescriptorSets(vk->dev, 4, writes, 0, NULL);
-    rn_heap_table_entry *st = (rn_heap_table_entry *)bh->samplerTableBuf->map;
-    st[slot] = (rn_heap_table_entry){RN_HEAP_SMP_ID_BASE + slot, slot, sampler_word};
-    s->heapSlot = slot;
+    VkDescriptorImageInfo info = {.sampler = smp};
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = bh->set,
+        .dstBinding = 2u + array_kind,
+        .dstArrayElement = slot,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+        .pImageInfo = &info,
+    };
+    vk->UpdateDescriptorSets(vk->dev, 1u, &w, 0, NULL);
     pthread_mutex_unlock(&bh->lock);
-    return RN_HEAP_SMP_ID_BASE + slot;
+    return slot;
 }
 
 void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s) {
@@ -986,7 +1484,7 @@ void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s) {
     pthread_mutex_lock(&bh->lock);
     const uint32_t slot = s->heapSlot;
     s->heapSlot = 0;
-    if (retireIdle && bh->samplerTableBuf && bh->samplerTableBuf->map && slot < bh->samplerCap) {
+    if (!bh->identityMode && retireIdle && bh->samplerTableBuf && bh->samplerTableBuf->map && slot < bh->samplerCap) {
         rn_heap_table_entry *st = (rn_heap_table_entry *)bh->samplerTableBuf->map;
         st[slot] = (rn_heap_table_entry){RN_HEAP_SMP_ID_BASE + slot, 0, 0};
     }
@@ -1003,6 +1501,7 @@ void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s) {
 uint64_t rn_vk_heap_register_func_table(rn_vk *vk, rn_vk_buffer *buf) {
     if (!vk || !buf || !rn_vk_heap_ensure(vk)) return 0;
     rn_vk_bindless *bh = vk->bindless;
+    if (bh->identityMode) return 0;
     uint64_t retireCompleted = 0;
     int retireIdle = 1;
     rn_heap_retire_watermarks(vk, NULL, &retireCompleted, &retireIdle);
@@ -1074,7 +1573,7 @@ static int rn_vk_heap_flush_dirty_images(rn_vk *vk, VkCommandBuffer cb) {
     pthread_mutex_unlock(&bh->lock);
     if (doNeutral && neutralCount) {
         VkImageMemoryBarrier bars[16];
-        const unsigned depthImgs = (vk->sampleCounts & VK_SAMPLE_COUNT_4_BIT) ? 2u : 1u;
+        const unsigned depthImgs = bh->identityMode ? 0u : ((vk->sampleCounts & VK_SAMPLE_COUNT_4_BIT) ? 2u : 1u);
         if (vk->sync2 && vk->CmdPipelineBarrier2) {
             VkImageMemoryBarrier2 bars2[14];
             for (unsigned i = 0; i < neutralCount; i++) {
@@ -1195,104 +1694,375 @@ int rn_vk_image_ensure_gpu(rn_vk *vk, rn_vk_image *img) {
     return rc;
 }
 
-/* Populate runtime push constant fields for compute or graphics stages. */
-static void rn_vk_fill_push_fields_staged(rn_vk *vk, uint8_t *pushBuf, uint32_t pushCap,
-                                          unsigned nfields, const rn_vk_push_field *fields,
-                                          uint64_t rootBda,
-                                          rn_vk_buffer *const (*stageBufs)[32],
-                                          const uint64_t (*stageOffsets)[32],
-                                          const uint32_t (*stageTexLevels)[32],
-                                          unsigned nstages,
-                                          uint32_t baseVertex, uint32_t baseInstance,
-                                          uint32_t instanceCount, uint32_t viewportCount,
-                                          uint32_t rtArrayLen) {
-    if (!nfields || !fields || !pushBuf) return;
-    rn_vk_bindless *bh = vk ? vk->bindless : NULL;
-    for (unsigned i = 0; i < nfields; i++) {
-        const rn_vk_push_field *f = &fields[i];
-        if (f->offset >= pushCap || f->size > pushCap - f->offset) continue;
-        uint8_t *dst = pushBuf + f->offset;
-        const uint32_t stageIdx = (f->aux >> 16) & 0xffffu;
-        const uint32_t slotIdx = f->aux & 0xffffu;
-        const unsigned st = (stageIdx < nstages) ? stageIdx : 0u;
-        switch (f->kind) {
-        case RN_PUSH_ROOT_TABLE_ADDR:
-            if (f->size == 8) memcpy(dst, &rootBda, 8);
-            break;
-        case RN_PUSH_EXEC_STATUS_ADDR: {
-            const uint64_t addr = (bh && bh->execStatusBuf) ? bh->execStatusBuf->address : 0;
-            if (f->size == 8) memcpy(dst, &addr, 8);
-            break;
+static const rn_vk_arg *rn_vk_find_push_slot_arg(const rn_vk_push_slot *pushSlots, unsigned npushSlots,
+                                                  const rn_vk_arg *pushArgs,
+                                                  uint32_t slotClass, uint32_t stageIdx, uint32_t slotIdx) {
+    if (!pushSlots || !pushArgs) return NULL;
+    for (unsigned i = 0; i < npushSlots; i++) {
+        if (pushSlots[i].slot_class == slotClass &&
+            pushSlots[i].stage == stageIdx &&
+            pushSlots[i].slot_index == slotIdx) {
+            return &pushArgs[i];
         }
-        case RN_PUSH_SLOT_BIND_OFFSET: {
-            const uint64_t off = (stageOffsets && slotIdx < 32u && st < nstages) ? stageOffsets[st][slotIdx] : 0;
-            if (f->size == 8) memcpy(dst, &off, 8);
-            else if (f->size == 4) { const uint32_t v = (uint32_t)off; memcpy(dst, &v, 4); }
-            break;
-        }
-        case RN_PUSH_SLOT_GUEST_BASE: {
-            const uint64_t base = (stageBufs && slotIdx < 32u && st < nstages && stageBufs[st][slotIdx])
-                                      ? stageBufs[st][slotIdx]->address : 0;
-            if (f->size == 8) memcpy(dst, &base, 8);
-            break;
-        }
-        case RN_PUSH_TEXTURE_LEVELS: {
-            const uint32_t lv = (stageTexLevels && slotIdx < 32u && st < nstages) ? stageTexLevels[st][slotIdx] : 1u;
-            if (f->size == 4) memcpy(dst, &lv, 4);
-            break;
-        }
-        case RN_PUSH_INSTANCE_COUNT:
-            if (f->size == 4) memcpy(dst, &instanceCount, 4);
-            break;
-        case RN_PUSH_VIEWPORT_COUNT:
-            if (f->size == 4) memcpy(dst, &viewportCount, 4);
-            break;
-        case RN_PUSH_RT_ARRAY_LENGTH:
-            if (f->size == 4) memcpy(dst, &rtArrayLen, 4);
-            break;
-        case RN_PUSH_BASE_VERTEX_INSTANCE:
-            if (f->size == 8) {
-                uint32_t pair[2] = {baseVertex, baseInstance};
-                memcpy(dst, pair, 8);
-            } else if (f->size == 4) {
-                memcpy(dst, &baseVertex, 4);
+    }
+    return NULL;
+}
+
+static void rn_vk_write_one_push_field(rn_vk *vk, rn_vk_bindless *bh, uint8_t *dst,
+                                       const rn_vk_push_field *f, uint64_t rootBda,
+                                       uint64_t argTableBda, const rn_vk_buffer *constData,
+                                       const rn_vk_push_slot *pushSlots, unsigned npushSlots,
+                                       const rn_vk_arg *pushArgs,
+                                       rn_vk_buffer *const (*stageBufs)[32],
+                                       const uint64_t (*stageOffsets)[32],
+                                       const uint32_t (*stageTexLevels)[32],
+                                       const uint64_t (*stageTexIds)[32],
+                                       const uint64_t (*stageSmpIds)[32],
+                                       const uint32_t (*stageTexSizes)[32],
+                                       unsigned nstages,
+                                       const uint32_t vstrides[32],
+                                       const uint16_t samplePosPacked[8],
+                                       uint32_t baseVertex, uint32_t baseInstance,
+                                       uint32_t instanceCount, uint32_t viewportCount,
+                                       uint32_t rtArrayLen) {
+    const uint32_t slotClass = (f->aux >> 24) & 0xffu;
+    const uint32_t stageIdx = (f->aux >> 16) & 0xffu;
+    const uint32_t slotIdx = f->aux & 0xffffu;
+    const unsigned st = (stageIdx < nstages) ? stageIdx : 0u;
+    const int identity = bh && bh->identityMode;
+    const rn_vk_arg *parg = rn_vk_find_push_slot_arg(pushSlots, npushSlots, pushArgs, slotClass, stageIdx, slotIdx);
+    switch (f->kind) {
+    case RN_PUSH_ROOT_TABLE_ADDR:
+        if (f->size == 8) memcpy(dst, &rootBda, 8);
+        break;
+    case RN_PUSH_EXEC_STATUS_ADDR: {
+        const uint64_t addr = (bh && bh->execStatusBuf) ? bh->execStatusBuf->address : 0;
+        if (f->size == 8) memcpy(dst, &addr, 8);
+        break;
+    }
+    case RN_PUSH_ARGUMENT_TABLE_ADDR:
+        if (f->size == 8) memcpy(dst, &argTableBda, 8);
+        break;
+    case RN_PUSH_ZERO_ADDR: {
+        const uint64_t addr = (bh && bh->sinkBuf) ? bh->sinkBuf->address : 0;
+        if (f->size == 8) memcpy(dst, &addr, 8);
+        break;
+    }
+    case RN_PUSH_CONSTANT_DATA_ADDR: {
+        const uint64_t addr = (constData && constData->address) ? constData->address : 0;
+        if (f->size == 8) memcpy(dst, &addr, 8);
+        break;
+    }
+    case RN_PUSH_TAIL_WORD: {
+        const uint32_t zero = 0u;
+        if (f->size == 4) memcpy(dst, &zero, 4);
+        break;
+    }
+    case RN_PUSH_SLOT_BIND_OFFSET: {
+        const uint64_t off = parg ? parg->offset :
+            ((stageOffsets && slotIdx < 32u && st < nstages) ? stageOffsets[st][slotIdx] : 0);
+        if (f->size == 8) memcpy(dst, &off, 8);
+        else if (f->size == 4) { const uint32_t v = (uint32_t)off; memcpy(dst, &v, 4); }
+        break;
+    }
+    case RN_PUSH_SLOT_GUEST_BASE: {
+        uint64_t val = 0;
+        if (identity && slotClass == 1u) {
+            if (parg && parg->image)
+                val = rn_vk_heap_register_image(vk, parg->image, parg->image->heapWord);
+            else if (stageTexIds && slotIdx < 32u && st < nstages)
+                val = stageTexIds[st][slotIdx];
+        } else if (identity && slotClass == 2u) {
+            if (parg && parg->sampler)
+                val = rn_vk_heap_register_sampler(vk, parg->sampler, parg->sampler->heapWord);
+            else if (stageSmpIds && slotIdx < 32u && st < nstages)
+                val = stageSmpIds[st][slotIdx];
+        } else {
+            const rn_vk_buffer *b = parg ? parg->buffer :
+                ((stageBufs && slotIdx < 32u && st < nstages) ? stageBufs[st][slotIdx] : NULL);
+            const uint64_t off = parg ? parg->offset :
+                ((stageOffsets && slotIdx < 32u && st < nstages) ? stageOffsets[st][slotIdx] : 0ull);
+            if (b && b->address) {
+                val = identity ? ((b->address + off) - (1ull << 31)) : b->address;
+            } else if (b && b->size && identity) {
+                static _Atomic unsigned warnedZeroBda;
+                if (atomic_fetch_add_explicit(&warnedZeroBda, 1u, memory_order_relaxed) < 8u)
+                    fprintf(stderr, "rednavi: buffer %p (%zu bytes, ext=%u) bound to push slot 0x%x has zero BDA\n",
+                            (const void *)b, b->size, b->externalHost, f->aux);
             }
-            break;
-        default:
-            break;
         }
+        if (f->size == 8) memcpy(dst, &val, 8);
+        break;
+    }
+    case RN_PUSH_SLOT_BOUNDS: {
+        uint32_t bounds[2] = {0u, 0u};
+        const rn_vk_buffer *b = parg ? parg->buffer :
+            ((stageBufs && slotIdx < 32u && st < nstages) ? stageBufs[st][slotIdx] : NULL);
+        const uint64_t off = parg ? parg->offset :
+            ((stageOffsets && slotIdx < 32u && st < nstages) ? stageOffsets[st][slotIdx] : 0ull);
+        if (identity && parg && parg->push_local) {
+            // GuestBase already includes the arena offset. Only the bytes of
+            // this binding are addressable, including zero bytes for nil.
+            bounds[1] = (uint32_t)parg->range;
+        } else if (b && b->size) {
+            bounds[0] = (uint32_t)off;
+            bounds[1] = (uint32_t)b->size;
+        }
+        if (f->size == 8) memcpy(dst, bounds, 8);
+        break;
+    }
+    case RN_PUSH_TEXTURE_SIZE: {
+        uint32_t sz = 0u;
+        if (parg && parg->image) {
+            const rn_vk_image *im = parg->image;
+            const uint32_t h = (im->viewType == VK_IMAGE_VIEW_TYPE_1D || im->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ? 1u : (im->h & 0xffffu);
+            sz = (h << 16) | (im->w & 0xffffu);
+        } else if (stageTexSizes && slotIdx < 32u && st < nstages) {
+            sz = stageTexSizes[st][slotIdx];
+        }
+        if (f->size == 4) memcpy(dst, &sz, 4);
+        break;
+    }
+    case RN_PUSH_TEXTURE_LEVEL_BASE: {
+        uint32_t lb = 0u;
+        if (parg && parg->image) {
+            const uint64_t rid = rn_vk_heap_register_image(vk, parg->image, parg->image->heapWord);
+            lb = (uint32_t)(rid & 0xffffffffull);
+        } else if (stageTexIds && slotIdx < 32u && st < nstages) {
+            lb = (uint32_t)(stageTexIds[st][slotIdx] & 0xffffffffull);
+        }
+        if (f->size == 4) memcpy(dst, &lb, 4);
+        break;
+    }
+    case RN_PUSH_TEXTURE_LEVELS: {
+        uint32_t lv = 1u;
+        if (parg && parg->image)
+            lv = parg->image->levels ? parg->image->levels : 1u;
+        else if (stageTexLevels && slotIdx < 32u && st < nstages)
+            lv = stageTexLevels[st][slotIdx];
+        if (f->size == 4) memcpy(dst, &lv, 4);
+        break;
+    }
+    case RN_PUSH_CONSTEXPR_SAMPLER: {
+        const uint32_t slot = f->aux;
+        if (f->size == 4) memcpy(dst, &slot, 4);
+        break;
+    }
+    case RN_PUSH_INSTANCE_COUNT:
+        if (f->size == 4) memcpy(dst, &instanceCount, 4);
+        break;
+    case RN_PUSH_VIEWPORT_COUNT:
+        if (f->size == 4) memcpy(dst, &viewportCount, 4);
+        break;
+    case RN_PUSH_RT_ARRAY_LENGTH:
+        if (f->size == 4) memcpy(dst, &rtArrayLen, 4);
+        break;
+    case RN_PUSH_BASE_VERTEX_INSTANCE:
+        if (f->size == 8) {
+            uint32_t pair[2] = {baseVertex, baseInstance};
+            memcpy(dst, pair, 8);
+        } else if (f->size == 4) {
+            memcpy(dst, &baseVertex, 4);
+        }
+        break;
+    case RN_PUSH_VERTEX_BUFFER_STRIDE: {
+        const uint32_t stride = (vstrides && f->aux < 32u) ? vstrides[f->aux] : 0u;
+        if (f->size == 4) memcpy(dst, &stride, 4);
+        break;
+    }
+    case RN_PUSH_TEXTURE_ROWS: {
+        uint32_t rows[2] = {0u, 0u};
+        if (parg && parg->image) {
+            const rn_vk_image *im = parg->image;
+            const uint32_t h = (im->viewType == VK_IMAGE_VIEW_TYPE_1D || im->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ? 1u : (im->h & 0xffffu);
+            rows[1] = (h << 16) | (im->w & 0xffffu);
+        } else if (stageTexSizes && slotIdx < 32u && st < nstages) {
+            rows[1] = stageTexSizes[st][slotIdx];
+        }
+        if (f->size == 8) memcpy(dst, rows, 8);
+        break;
+    }
+    case RN_PUSH_SAMPLE_POSITIONS: {
+        if (f->size == 16) {
+            if (samplePosPacked) {
+                memcpy(dst, samplePosPacked, 16);
+            } else {
+                const uint16_t def[8] = {0x0808u, 0x0808u, 0x0808u, 0x0808u, 0x0808u, 0x0808u, 0x0808u, 0x0808u};
+                memcpy(dst, def, 16);
+            }
+        }
+        break;
+    }
+    case RN_PUSH_ALPHA_TEST_REF:
+        if (f->size == 4) memset(dst, 0, 4);
+        break;
+    case RN_PUSH_STENCIL_BIT: {
+        // m2v::pipeline::sym::PushField::StencilBit: >= 8 keeps every fragment; < 8 discards on bit k == 0.
+        const uint32_t keepAll = 8u;
+        if (f->size == 4) memcpy(dst, &keepAll, 4);
+        break;
+    }
+    case RN_PUSH_DISPATCH_REGION:
+        // Written directly into the compute region push buffer by compute_thread_regions / indirect dispatch.
+        break;
+    default: {
+        static _Atomic uint64_t seenKinds;
+        if (f->kind < 64u) {
+            const uint64_t bit = 1ull << f->kind;
+            if (!(atomic_fetch_or_explicit(&seenKinds, bit, memory_order_relaxed) & bit))
+                fprintf(stderr, "rednavi: unhandled push field kind %u (off=0x%x size=%u aux=0x%x)\n",
+                        f->kind, f->offset, f->size, f->aux);
+        }
+        (void)vk;
+        break;
+    }
     }
 }
 
-static void rn_vk_fill_push_fields(rn_vk *vk, uint8_t *pushBuf, uint32_t pushCap,
-                                   unsigned nfields, const rn_vk_push_field *fields,
-                                   uint64_t rootBda, rn_vk_buffer *const *slotBufs,
-                                   const uint64_t *slotOffsets, const uint32_t *slotTexLevels,
-                                   uint32_t baseVertex, uint32_t baseInstance,
-                                   uint32_t instanceCount, uint32_t viewportCount,
-                                   uint32_t rtArrayLen) {
-    rn_vk_buffer *sBufs[1][32];
-    uint64_t sOffs[1][32];
-    uint32_t sLvls[1][32];
-    if (slotBufs) memcpy(sBufs[0], slotBufs, sizeof(sBufs[0]));
-    else memset(sBufs[0], 0, sizeof(sBufs[0]));
-    if (slotOffsets) memcpy(sOffs[0], slotOffsets, sizeof(sOffs[0]));
-    else memset(sOffs[0], 0, sizeof(sOffs[0]));
-    if (slotTexLevels) memcpy(sLvls[0], slotTexLevels, sizeof(sLvls[0]));
-    else for (unsigned i = 0; i < 32; i++) sLvls[0][i] = 1u;
-    rn_vk_fill_push_fields_staged(vk, pushBuf, pushCap, nfields, fields, rootBda,
-        (rn_vk_buffer *const (*)[32])sBufs, (const uint64_t (*)[32])sOffs, (const uint32_t (*)[32])sLvls, 1u,
-        baseVertex, baseInstance, instanceCount, viewportCount, rtArrayLen);
+static void rn_vk_alloc_arg_table_slice(rn_vk *vk, uint32_t argEnd, uint8_t **outBase, uint64_t *outBda) {
+    if (outBase) *outBase = NULL;
+    if (outBda) *outBda = 0;
+    rn_vk_bindless *bh = vk ? vk->bindless : NULL;
+    if (!argEnd || !bh || !bh->argTableBuf || !bh->argTableBuf->map || !bh->argTableBuf->address) return;
+    const uint32_t argAligned = (argEnd + 255u) & ~255u;
+    uint8_t *argBase = NULL;
+    uint64_t argTableBda = 0;
+    pthread_mutex_lock(&bh->lock);
+    if (argAligned <= bh->argTableBuf->size) {
+        if (bh->argTableCursor + argAligned > bh->argTableBuf->size)
+            bh->argTableCursor = 0;
+        const uint32_t cur = bh->argTableCursor;
+        bh->argTableCursor += argAligned;
+        argBase = (uint8_t *)bh->argTableBuf->map + cur;
+        argTableBda = bh->argTableBuf->address + cur;
+    }
+    pthread_mutex_unlock(&bh->lock);
+    if (argBase) memset(argBase, 0, argAligned);
+    if (outBase) *outBase = argBase;
+    if (outBda) *outBda = argTableBda;
 }
 
+static void rn_vk_fill_push_fields_shared(rn_vk *vk, uint8_t *pushBuf, uint32_t pushCap,
+                                          unsigned nfields, const rn_vk_push_field *fields,
+                                          uint64_t rootBda, const rn_vk_buffer *constData,
+                                          const rn_vk_push_slot *pushSlots, unsigned npushSlots,
+                                          const rn_vk_arg *pushArgs,
+                                          rn_vk_buffer *const (*stageBufs)[32],
+                                          const uint64_t (*stageOffsets)[32],
+                                          const uint32_t (*stageTexLevels)[32],
+                                          const uint64_t (*stageTexIds)[32],
+                                          const uint64_t (*stageSmpIds)[32],
+                                          const uint32_t (*stageTexSizes)[32],
+                                          unsigned nstages,
+                                          const uint32_t vstrides[32],
+                                          const uint16_t samplePosPacked[8],
+                                          uint32_t baseVertex, uint32_t baseInstance,
+                                          uint32_t instanceCount, uint32_t viewportCount,
+                                          uint32_t rtArrayLen,
+                                          uint8_t *preArgBase, uint32_t preArgEnd, uint64_t preArgBda) {
+    if (!nfields || !fields || !pushBuf) return;
+    rn_vk_bindless *bh = vk ? vk->bindless : NULL;
+    uint32_t argEnd = preArgEnd;
+    uint8_t *argBase = preArgBase;
+    uint64_t argTableBda = preArgBda;
+    if (!argBase && !preArgEnd) {
+        for (unsigned i = 0; i < nfields; i++) {
+            if (fields[i].offset & RN_PUSH_LOC_ARG_TABLE_BIT) {
+                const uint32_t off = fields[i].offset & ~RN_PUSH_LOC_ARG_TABLE_BIT;
+                if (off + fields[i].size > argEnd) argEnd = off + fields[i].size;
+            }
+        }
+        if (argEnd) rn_vk_alloc_arg_table_slice(vk, argEnd, &argBase, &argTableBda);
+    }
+    for (unsigned i = 0; i < nfields; i++) {
+        const rn_vk_push_field *f = &fields[i];
+        if (f->offset & RN_PUSH_LOC_ARG_TABLE_BIT) {
+            if (!argBase) continue;
+            const uint32_t off = f->offset & ~RN_PUSH_LOC_ARG_TABLE_BIT;
+            if (off >= argEnd || f->size > argEnd - off) continue;
+            rn_vk_write_one_push_field(vk, bh, argBase + off, f, rootBda, argTableBda, constData,
+                pushSlots, npushSlots, pushArgs,
+                stageBufs, stageOffsets, stageTexLevels, stageTexIds, stageSmpIds, stageTexSizes,
+                nstages, vstrides, samplePosPacked, baseVertex, baseInstance, instanceCount, viewportCount, rtArrayLen);
+            continue;
+        }
+        if (f->offset >= pushCap || f->size > pushCap - f->offset) continue;
+        rn_vk_write_one_push_field(vk, bh, pushBuf + f->offset, f, rootBda, argTableBda, constData,
+            pushSlots, npushSlots, pushArgs,
+            stageBufs, stageOffsets, stageTexLevels, stageTexIds, stageSmpIds, stageTexSizes,
+            nstages, vstrides, samplePosPacked, baseVertex, baseInstance, instanceCount, viewportCount, rtArrayLen);
+    }
+}
+
+/* Populate runtime push constant fields (and optional ArgumentTable parameter block) for compute or graphics stages. */
+static void rn_vk_fill_push_fields_ex(rn_vk *vk, uint8_t *pushBuf, uint32_t pushCap,
+                                      unsigned nfields, const rn_vk_push_field *fields,
+                                      uint64_t rootBda, const rn_vk_buffer *constData,
+                                      const rn_vk_push_slot *pushSlots, unsigned npushSlots,
+                                      const rn_vk_arg *pushArgs,
+                                      rn_vk_buffer *const (*stageBufs)[32],
+                                      const uint64_t (*stageOffsets)[32],
+                                      const uint32_t (*stageTexLevels)[32],
+                                      const uint64_t (*stageTexIds)[32],
+                                      const uint64_t (*stageSmpIds)[32],
+                                      const uint32_t (*stageTexSizes)[32],
+                                      unsigned nstages,
+                                      const uint32_t vstrides[32],
+                                      const uint16_t samplePosPacked[8],
+                                      uint32_t baseVertex, uint32_t baseInstance,
+                                      uint32_t instanceCount, uint32_t viewportCount,
+                                      uint32_t rtArrayLen) {
+    rn_vk_fill_push_fields_shared(vk, pushBuf, pushCap, nfields, fields, rootBda, constData,
+        pushSlots, npushSlots, pushArgs, stageBufs, stageOffsets, stageTexLevels,
+        stageTexIds, stageSmpIds, stageTexSizes, nstages, vstrides, samplePosPacked,
+        baseVertex, baseInstance, instanceCount, viewportCount, rtArrayLen, NULL, 0u, 0ull);
+}
+
+void rn_vk_set_identity_domain(rn_vk *vk, uint32_t identity_set, uint32_t second_plane_set,
+                               uint32_t input_attachment_set, uint32_t binding_count,
+                               uint32_t max_textures, uint32_t max_samplers, uint32_t seq_cst_fence_word) {
+    if (!vk) return;
+    vk->identityConsts = (rn_air_identity_constants){
+        .identity_set = identity_set ? identity_set : 1u,
+        .second_plane_set = second_plane_set ? second_plane_set : 2u,
+        .input_attachment_set = input_attachment_set ? input_attachment_set : 3u,
+        .identity_binding_count = binding_count ? binding_count : 7u,
+        .identity_textures = max_textures ? max_textures : 65536u,
+        .identity_samplers = max_samplers ? max_samplers : 4000u,
+        .seq_cst_fence_word = seq_cst_fence_word ? seq_cst_fence_word : 256u,
+    };
+    vk->identityDomainEnabled = 1u;
+}
+int rn_vk_heap_is_identity(const rn_vk *vk) {
+    rn_vk_bindless *bh = vk ? vk->bindless : NULL;
+    return (bh && bh->ready) ? bh->identityMode : (vk && vk->identityDomainEnabled);
+}
+void rn_vk_image_set_heap_word(rn_vk_image *img, uint32_t word) {
+    if (img) img->heapWord = word;
+}
+uint32_t rn_vk_image_heap_word(const rn_vk_image *img) {
+    return img ? img->heapWord : 0u;
+}
+void rn_vk_sampler_set_heap_word(rn_vk_sampler *s, uint32_t word) {
+    if (s) s->heapWord = word;
+}
+uint32_t rn_vk_sampler_heap_word(const rn_vk_sampler *s) {
+    return s ? s->heapWord : 0u;
+}
 static VkDescriptorSetLayout rn_vk_heap_dsl(rn_vk *vk) {
     return (vk && vk->bindless && vk->bindless->ready) ? vk->bindless->dsl : VK_NULL_HANDLE;
+}
+static VkDescriptorSetLayout rn_vk_heap_second_plane_dsl(rn_vk *vk) {
+    return (vk && vk->bindless && vk->bindless->ready && vk->bindless->identityMode) ? vk->bindless->secondPlaneDsl : VK_NULL_HANDLE;
 }
 static VkDescriptorSetLayout rn_vk_heap_empty_dsl(rn_vk *vk) {
     return (vk && vk->bindless && vk->bindless->ready) ? vk->bindless->emptyDsl : VK_NULL_HANDLE;
 }
 static VkDescriptorSet rn_vk_heap_set(rn_vk *vk) {
     return (vk && vk->bindless && vk->bindless->ready) ? vk->bindless->set : VK_NULL_HANDLE;
+}
+static VkDescriptorSet rn_vk_heap_second_plane_set(rn_vk *vk) {
+    return (vk && vk->bindless && vk->bindless->ready && vk->bindless->identityMode) ? vk->bindless->secondPlaneSet : VK_NULL_HANDLE;
 }
 static rn_vk_buffer *rn_vk_heap_synth_buffer(rn_vk *vk, unsigned kind, uint64_t *outOffset) {
     if (outOffset) *outOffset = 0;

@@ -162,7 +162,8 @@ static int rn_vk_descbuf_kind_supported(const rn_vk *vk, unsigned kind) {
 
 static int rn_vk_descbuf_render_eligible(const rn_vk *vk, const rn_vk_render_desc *d, int usesHeap, int hasRootTable) {
     if (!vk || !vk->descriptorBuffer || !rn_vk_supports_buffer_address(vk) || !d) return 0;
-    if (usesHeap || hasRootTable) return 0;
+    if (vk->identityDomainEnabled || usesHeap || hasRootTable) return 0;
+    if (!d->nvbind && !d->nfbind) return 0;
     if (vk->descBufSizes.sampler > 64u) return 0;
     for (unsigned i = 0; i < d->nvbind; i++) {
         if (d->vbinds[i].kind == RN_VK_INPUT_ATTACHMENT) return 0;

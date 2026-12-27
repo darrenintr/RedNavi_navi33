@@ -32,6 +32,20 @@ REQUIRED_EXPORTS = (
     "rn_air_translate_stage_rp",
 )
 
+ABI_V4_EXPORTS = (
+    "rn_air_identity_constants_v1",
+    "rn_air_semantics_version_v1",
+    "rn_air_supported_vk_features_v1",
+    "rn_air_ycbcr_texture_word_v1",
+    "rn_air_texture_handle_flags_v1",
+    "rn_air_sampler_word_v1",
+    "rn_air_translate_graphics_stage_v1",
+    "rn_air_translate_render_resources_v1",
+    "rn_air_translate_tessellation_pipeline_v1",
+    "rn_air_translate_mesh_pipeline_v1",
+    "rn_air_translate_tile_pipeline_v1",
+)
+
 BAD_PATH_RE = re.compile(r"(/Users/(?!Shared\b)|/private/tmp/|target/release/|target/debug/)")
 HASH_LINE_RE = re.compile(r"^\s*RN_AIR_[A-Z0-9_]*HASH\s*(?:\?=|:=|=)\s*([0-9a-f]{64})\b", re.MULTILINE)
 
@@ -72,7 +86,7 @@ def extract_makefile_hashes(makefile_text):
     return set(HASH_LINE_RE.findall(makefile_text))
 
 
-def verify_dylib(path, makefile_path=None, require_signed=False):
+def verify_dylib(path, makefile_path=None, require_signed=False, require_abi_v4=False):
     errors = []
     if not os.path.isfile(path):
         return ["file not found: %s" % path]
@@ -87,7 +101,8 @@ def verify_dylib(path, makefile_path=None, require_signed=False):
     if nm.returncode != 0:
         errors.append("nm -gU failed: %s" % nm.stderr.strip())
     else:
-        errors.extend(verify_nm_output(nm.stdout))
+        req = REQUIRED_EXPORTS + (ABI_V4_EXPORTS if require_abi_v4 else ())
+        errors.extend(verify_nm_output(nm.stdout, required=req))
 
     if require_signed:
         cs = subprocess.run(["codesign", "--verify", "--strict", path], capture_output=True, text=True, check=False)
@@ -111,9 +126,10 @@ def main(argv=None):
     parser.add_argument("dylib", help="Path to librn_air2spirv.dylib")
     parser.add_argument("--makefile", help="Verify dylib SHA-256 is pinned in Makefile")
     parser.add_argument("--require-signed", action="store_true", help="Require valid codesign signature")
+    parser.add_argument("--abi-v4", action="store_true", help="Require Identity-Domain ABI v4 exports")
     args = parser.parse_args(argv)
 
-    errors = verify_dylib(args.dylib, makefile_path=args.makefile, require_signed=args.require_signed)
+    errors = verify_dylib(args.dylib, makefile_path=args.makefile, require_signed=args.require_signed, require_abi_v4=args.abi_v4)
     if errors:
         for err in errors:
             print("rn-air-verify: %s" % err, file=sys.stderr)

@@ -95,7 +95,8 @@ static VkResult create_fence(VkDevice dev, const VkFenceCreateInfo *info,
 
 static VkResult submit(VkQueue q, uint32_t count, const VkSubmitInfo *info, VkFence fence) {
     (void)q;
-    assert(count == 1 && info->commandBufferCount == 1 && *info->pCommandBuffers);
+    assert((count == 1 && info->commandBufferCount == 1 && *info->pCommandBuffers) ||
+           (count == 0 && fence));
     if (gpu.reject) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     pthread_mutex_lock(&gpu.lock);
     const unsigned id = fence_id(fence);
@@ -393,8 +394,23 @@ static void test_frame_ring(rn_vk *vk) {
     assert(rn_vk_render_batch_retire_observed(stuck, &observer) == RN_VK_UNCONFIRMED && !visible);
     assert(rn_vk_device_failed(vk) && rn_vk_device_quarantined(vk));
     assert(gpu.freed == freed && vk->frameSlots && !rn_vk_render_batch_begin(vk));
-    // End the fake device lifetime. The production quarantine intentionally
-    // retains these objects until process teardown.
+    // A confirmed recovery makes the queue idle again. The stuck async slots
+    // must be released so the next frame can begin.
+    gpu.timeout = 0;
+    gpu.recovery_result = VK_SUCCESS;
+    vk->dev = (VkDevice)(uintptr_t)1;
+    vk->queue = (VkQueue)(uintptr_t)1;
+    pthread_mutex_lock(&gpu.lock);
+    gpu.completed = gpu.submissions + 8;
+    pthread_mutex_unlock(&gpu.lock);
+    assert(rn_vk_try_recover(vk) && !rn_vk_device_failed(vk) && !rn_vk_device_quarantined(vk));
+    assert(!vk->frameSlots);
+    rn_vk_render_batch *resumed = rn_vk_render_batch_begin_async(vk);
+    assert(resumed);
+    rn_vk_render_batch_abort(resumed);
+    pthread_mutex_lock(&gpu.lock);
+    gpu.completed = gpu.submissions;
+    pthread_mutex_unlock(&gpu.lock);
     free(stuck);
     rn_vk_observe_submits(previous);
 }
@@ -627,6 +643,182 @@ static void test_surface_cache(rn_vk *vk) {
     assert(vk->imageCacheStageBytes == RN_VK_IMAGE_CACHE_STAGE_BYTES && vk->imageCacheBytes == RN_VK_IMAGE_CACHE_BYTES);
     assert(image_cache_purge(vk) && !vk->imageCacheStageBytes && !vk->imageCacheBytes);
     test_cached_surface_owner(vk);
+}
+
+static void test_identity_heap_slot_survives_cache_park(rn_vk *vk) {
+    vk->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    rn_vk_bindless heap;
+    memset(&heap, 0, sizeof(heap));
+    assert(!pthread_mutex_init(&heap.lock, NULL));
+    heap.ready = 1;
+    heap.identityMode = 1;
+    heap.imageCap = 65536;
+    heap.nextImageSlot = 12;
+    rn_vk_bindless *saved = vk->bindless;
+    vk->bindless = &heap;
+
+    rn_vk_image *image = cached_surface(0, 16, 96);
+    image->heapSlot = 11;
+    image->heapWord = 0x500d24;
+    rn_vk_image_destroy(vk, image);
+    assert(vk->imageCacheBytes && image->heapSlot == 11 && heap.freeImageCount == 0);
+
+    rn_vk_image *reused = rn_vk_image_create_surface_plane(vk, RN_VK_BGRA8, 3, 6, 17, 0, 16);
+    assert(reused == image && reused->heapSlot == 11);
+    rn_vk_image_destroy(vk, reused);
+    assert(reused->heapSlot == 11 && heap.freeImageCount == 0);
+
+    assert(image_cache_purge(vk));
+    assert(heap.freeImageCount == 1 && heap.freeImageSlots && heap.freeImageSlots[0].slot == 11);
+
+    free(heap.freeImageSlots);
+    pthread_mutex_destroy(&heap.lock);
+    vk->bindless = saved;
+}
+
+static unsigned identityNullWrites;
+static VkImageView identityNullView = (VkImageView)(uintptr_t)1;
+static void identity_null_update(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copies, const VkCopyDescriptorSet *copy) {
+    (void)device; (void)copies; (void)copy;
+    for (uint32_t i = 0; i < count; i++) {
+        assert(writes[i].pImageInfo && writes[i].pImageInfo[0].imageView == VK_NULL_HANDLE);
+        identityNullView = writes[i].pImageInfo[0].imageView;
+        identityNullWrites++;
+    }
+}
+
+static void test_identity_heap_null_slot_on_release(rn_vk *vk) {
+    rn_vk_bindless heap;
+    memset(&heap, 0, sizeof(heap));
+    assert(!pthread_mutex_init(&heap.lock, NULL));
+    heap.ready = 1;
+    heap.identityMode = 1;
+    heap.imageCap = 16;
+    heap.set = (VkDescriptorSet)(uintptr_t)902;
+    heap.secondPlaneSet = (VkDescriptorSet)(uintptr_t)904;
+    rn_vk_bindless *savedHeap = vk->bindless;
+    const VkBool32 savedNull = vk->nullDescriptor;
+    PFN_vkUpdateDescriptorSets savedUpdate = vk->UpdateDescriptorSets;
+    vk->bindless = &heap;
+    vk->nullDescriptor = VK_TRUE;
+    vk->UpdateDescriptorSets = identity_null_update;
+    identityNullWrites = 0;
+    identityNullView = (VkImageView)(uintptr_t)1;
+
+    rn_vk_image image = {.img = (VkImage)(uintptr_t)21, .view = (VkImageView)(uintptr_t)121,
+        .heapSlot = 4, .viewType = VK_IMAGE_VIEW_TYPE_3D};
+    rn_vk_heap_unregister_image(vk, &image);
+    assert(image.heapSlot == 0 && heap.freeImageCount == 1 && heap.freeImageSlots[0].slot == 4);
+    assert(identityNullWrites == 3 && identityNullView == VK_NULL_HANDLE);
+
+    free(heap.freeImageSlots);
+    pthread_mutex_destroy(&heap.lock);
+    vk->bindless = savedHeap;
+    vk->nullDescriptor = savedNull;
+    vk->UpdateDescriptorSets = savedUpdate;
+}
+
+static VkImageView identityDummyView;
+static unsigned identityDummyWrites;
+static void identity_dummy_update(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copies, const VkCopyDescriptorSet *copy) {
+    (void)device; (void)copies; (void)copy;
+    for (uint32_t i = 0; i < count; i++) {
+        assert(writes[i].pImageInfo && writes[i].pImageInfo[0].imageView == identityDummyView);
+        identityDummyWrites++;
+    }
+}
+
+static void test_identity_heap_dummy_slot_on_release(rn_vk *vk) {
+    rn_vk_bindless heap;
+    memset(&heap, 0, sizeof(heap));
+    assert(!pthread_mutex_init(&heap.lock, NULL));
+    heap.ready = 1;
+    heap.identityMode = 1;
+    heap.imageCap = 16;
+    heap.set = (VkDescriptorSet)(uintptr_t)902;
+    heap.secondPlaneSet = (VkDescriptorSet)(uintptr_t)904;
+    heap.neutralImgCount = 1;
+    heap.neutralImgs[0].views[0] = (VkImageView)(uintptr_t)77;
+    rn_vk_bindless *savedHeap = vk->bindless;
+    const VkBool32 savedNull = vk->nullDescriptor;
+    PFN_vkUpdateDescriptorSets savedUpdate = vk->UpdateDescriptorSets;
+    vk->bindless = &heap;
+    vk->nullDescriptor = VK_FALSE;
+    vk->UpdateDescriptorSets = identity_dummy_update;
+    identityDummyView = heap.neutralImgs[0].views[0];
+    identityDummyWrites = 0;
+
+    rn_vk_image image = {.img = (VkImage)(uintptr_t)22, .view = (VkImageView)(uintptr_t)122,
+        .heapSlot = 6, .viewType = VK_IMAGE_VIEW_TYPE_2D};
+    rn_vk_heap_unregister_image(vk, &image);
+    assert(image.heapSlot == 0 && heap.freeImageCount == 1 && heap.freeImageSlots[0].slot == 6);
+    assert(identityDummyWrites == 3);
+
+    free(heap.freeImageSlots);
+    pthread_mutex_destroy(&heap.lock);
+    vk->bindless = savedHeap;
+    vk->nullDescriptor = savedNull;
+    vk->UpdateDescriptorSets = savedUpdate;
+}
+
+static void identity_view_destroy_view(VkDevice dev, VkImageView view, const VkAllocationCallbacks *a) {
+    (void)dev; (void)view; (void)a;
+}
+
+static void test_identity_view_keeps_heap_slot_until_gpu_done(rn_vk *vk) {
+    rn_vk_bindless heap;
+    memset(&heap, 0, sizeof(heap));
+    assert(!pthread_mutex_init(&heap.lock, NULL));
+    heap.ready = 1;
+    heap.identityMode = 1;
+    heap.imageCap = 16;
+    heap.set = (VkDescriptorSet)(uintptr_t)902;
+    heap.secondPlaneSet = (VkDescriptorSet)(uintptr_t)904;
+    rn_vk_bindless *savedHeap = vk->bindless;
+    const VkBool32 savedNull = vk->nullDescriptor;
+    PFN_vkUpdateDescriptorSets savedUpdate = vk->UpdateDescriptorSets;
+    PFN_vkDestroyImageView savedDestroyView = vk->DestroyImageView;
+    vk->bindless = &heap;
+    vk->nullDescriptor = VK_TRUE;
+    vk->UpdateDescriptorSets = identity_null_update;
+    vk->DestroyImageView = identity_view_destroy_view;
+    identityNullWrites = 0;
+
+    rn_vk_image root = {.img = (VkImage)(uintptr_t)31};
+    rn_vk_image *view = calloc(1, sizeof(*view));
+    assert(view);
+    view->base = &root;
+    view->img = root.img;
+    view->view = (VkImageView)(uintptr_t)131;
+    view->heapSlot = 5;
+    view->viewType = VK_IMAGE_VIEW_TYPE_2D;
+
+    const uint64_t savedSubmitted = vk->retireSubmitted;
+    const uint64_t savedCompleted = vk->retireCompleted;
+    pthread_mutex_lock(&vk->retireLock);
+    vk->retireSubmitted = 4;
+    vk->retireCompleted = 3;
+    pthread_mutex_unlock(&vk->retireLock);
+    rn_vk_image_destroy(vk, view);
+    assert(view->heapSlot == 5 && heap.freeImageCount == 0 && identityNullWrites == 0);
+
+    pthread_mutex_lock(&vk->retireLock);
+    vk->retireCompleted = 4;
+    pthread_mutex_unlock(&vk->retireLock);
+    drain_retired(vk);
+    assert(heap.freeImageCount == 1 && heap.freeImageSlots[0].slot == 5);
+    assert(identityNullWrites == 3);
+
+    pthread_mutex_lock(&vk->retireLock);
+    vk->retireSubmitted = savedSubmitted;
+    vk->retireCompleted = savedCompleted;
+    pthread_mutex_unlock(&vk->retireLock);
+    free(heap.freeImageSlots);
+    pthread_mutex_destroy(&heap.lock);
+    vk->bindless = savedHeap;
+    vk->nullDescriptor = savedNull;
+    vk->UpdateDescriptorSets = savedUpdate;
+    vk->DestroyImageView = savedDestroyView;
 }
 
 static void test_surface_rows(void) {
@@ -1308,6 +1500,13 @@ static void test_render_fixes(void) {
     assert(siNoFeat.anisotropyEnable == VK_FALSE && siNoFeat.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
            siNoFeat.pNext == NULL);
 
+    // ABI v4 scales Metal pixel coordinates in SPIR-V, before OpImageSample.
+    const rn_vk_sampler_desc pixel = {.pixel_coords = 1, .min_filter = 1, .mag_filter = 1, .address = {1, 1, 1}};
+    assert(sampler_info(&mockSamplerVk, &pixel, &red).unnormalizedCoordinates);
+    mockSamplerVk.identityDomainEnabled = 1;
+    assert(!sampler_info(&mockSamplerVk, &pixel, &red).unnormalizedCoordinates);
+    assert(sampler_info_ex(&mockSamplerVk, &pixel, &red, 1).borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+
     // 3. Integer clear color conversion.
     VkClearColorValue cc;
     fill_clear_color(RN_VK_R32U, (const float[4]){42.0f, 0.0f, 0.0f, 1.0f}, &cc);
@@ -1592,6 +1791,17 @@ static void test_addressable_host_import(void) {
     assert(rn_vk_buffer_contents(buffer) == memory && rn_vk_buffer_length(buffer) == 8192 && buffer->externalHost);
     rn_vk_buffer_destroy(&vk, buffer);
     assert(slabMock.freedMems == 2);
+
+    // With no addressable import the v4 caller must use its mapped shadow.
+    // The legacy path may still import the same pages without a device address.
+    vk.CreateBuffer = slab_create_buf;
+    vk.AllocateMemory = slab_alloc_mem;
+    vk.GetPhysicalDeviceExternalBufferProperties = NULL;
+    buffer = rn_vk_import_host_buffer_rw_best(&vk, memory, 8192, 1);
+    assert(buffer && !rn_vk_buffer_address(buffer));
+    rn_vk_buffer_destroy(&vk, buffer);
+    vk.identityDomainEnabled = 1;
+    assert(!rn_vk_import_host_buffer_rw_best(&vk, memory, 8192, 1));
 }
 
 static void test_host_writeback(void) {
@@ -2218,20 +2428,20 @@ static void test_compute_limits(void) {
     // the dispatcher refuses before recording anything: this vk has no Vulkan callback, so any call would crash
     rn_vk_compute c = {.spec = 1, .flat_spec_id = -1};
     region r = {.local = {1, 1, 1}, .groups = {65536, 1, 1}};
-    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, NULL, &r, 1) == 5);
     r.groups[0] = UINT32_MAX;
-    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, NULL, &r, 1) == 5);
     r.groups[0] = 1; r.local[0] = 2048;
-    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, NULL, &r, 1) == 5);
     r.local[0] = 1; r.local[1] = 1; r.local[2] = 65;
-    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, &r, 1) == 5);
+    assert(dispatch_regions_locked(&vk, &c, NULL, NULL, NULL, &r, 1) == 5);
     rn_vk_compute flatC = {.spec = 1, .flat_spec_id = 0};
     assert(rn_vk_compute_local_size_fits(&vk, &c, okShape));
     assert(!rn_vk_compute_local_size_fits(&vk, &c, deep));
     assert(rn_vk_compute_local_size_fits(&vk, &flatC, deep));
     assert(!rn_vk_compute_local_size_fits(&vk, &flatC, wrapAxes));
     memcpy(r.local, wrapAxes, 12); r.groups[0] = 1;
-    assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, &r, 1) == 5);
+    assert(dispatch_regions_locked(&vk, &flatC, NULL, NULL, NULL, &r, 1) == 5);
     // a dynamic dispatch checks the whole threadgroup shape and the group counts near UINT32_MAX without executing anything
     pthread_mutex_init(&vk.recordLock, NULL);
     pthread_mutex_init(&vk.submitLock, NULL);
@@ -2320,6 +2530,19 @@ static void test_depth_resolve_modes(void) {
     assert(batch.count == count && batch.opCount == ops);
     depth.depth_resolve_mode = 9;
     assert(rn_vk_render_pass_ex(&batch, NULL, 0, &depth, NULL, NULL, 0) == 6 && batch.count == count);
+}
+
+// A waited image copy taken while this thread already holds recordLock used to deadlock
+// WindowServer on the first direct-scanout frame. The copy now refuses that nested call.
+static void test_image_copy_while_recording_does_not_deadlock(rn_vk *vk) {
+    rn_vk_image src = {.w = 4, .h = 4, .fmt = VK_FORMAT_B8G8R8A8_UNORM};
+    rn_vk_image dst = src;
+    lock_record(vk);
+    assert(rn_vk_record_held_by_self(vk) == 1);
+    assert(rn_vk_image_copy(vk, &src, &dst) == 7);
+    assert(rn_vk_image_copy_region(vk, &src, &dst, 0, 0, 0, 0, 4, 4) == 7);
+    unlock_record(vk);
+    assert(rn_vk_record_held_by_self(vk) == 0);
 }
 
 // Image-to-image copy regions between views: planes, translated levels and slices, formats, samples, bounds and overlap, all judged before anything is recorded.
@@ -3868,6 +4091,12 @@ static void test_import_mapping_failure_paths(void) {
     assert(rn_vk_image_try_bind_shared_direct(&svk, &srgbReader, &companionVram, 99u) == 1);
     assert(srgbReader.sharedDirectBuf == &companionVram && srgbReader.sharedDirectGen == 99u);
     assert(image_sampled_view(&svk, &srgbReader) == companionVram.sharedAltView);
+    rn_vk_image_clear_shared_direct(&srgbReader);
+    svk.identityDomainEnabled = 1;
+    // A persistent heap descriptor must survive a change of shared VRAM generation.
+    assert(!rn_vk_image_try_bind_shared_direct(&svk, &srgbReader, &companionVram, 100u));
+    assert(!srgbReader.sharedDirectBuf);
+    svk.identityDomainEnabled = 0;
 
     surf->allocationBytes = RN_VK_IMAGE_CACHE_BYTES + 4096;
     free(surf->stage);
@@ -6592,6 +6821,208 @@ static void p1_heap_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipeli
     p1_heap_barriers++;
 }
 
+static uint32_t desktopPush[4][64];
+static unsigned desktopPushCount, desktopHeapBinds;
+static void desktop_push(VkCommandBuffer cb, VkPipelineLayout pl, VkShaderStageFlags stages,
+                         uint32_t offset, uint32_t size, const void *data) {
+    (void)cb; (void)pl;
+    assert(stages == VK_SHADER_STAGE_ALL_GRAPHICS && !offset && size == 180 && desktopPushCount < 4);
+    memcpy(desktopPush[desktopPushCount++], data, size);
+}
+static void desktop_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl,
+                         uint32_t first, uint32_t count, const VkDescriptorSet *sets, uint32_t nd, const uint32_t *dyn) {
+    (void)cb; (void)pl; (void)dyn;
+    assert(bp == VK_PIPELINE_BIND_POINT_GRAPHICS && count == 1 && !nd && first <= 2);
+    if (first == 1) { assert(sets[0] == (VkDescriptorSet)(uintptr_t)902); desktopHeapBinds++; }
+    if (first == 2) assert(sets[0] == (VkDescriptorSet)(uintptr_t)904);
+}
+static uint64_t desktop_u64(unsigned draw, unsigned off) {
+    uint64_t value;
+    memcpy(&value, &desktopPush[draw][off / 4], sizeof(value));
+    return value;
+}
+
+static void identity_texture_push(VkCommandBuffer cb, VkPipelineLayout pl, VkShaderStageFlags stages,
+                                  uint32_t offset, uint32_t size, const void *data) {
+    (void)cb; (void)pl;
+    assert(stages == VK_SHADER_STAGE_ALL_GRAPHICS && !offset && size == 16 * sizeof(uint64_t));
+    for (unsigned i = 0; i < 16; i++) {
+        uint64_t id;
+        memcpy(&id, (const uint8_t *)data + i * sizeof(id), sizeof(id));
+        assert(id == (0x226ull << 32 | 8));
+    }
+}
+
+static void test_identity_desktop_draw(void) {
+    rn_vk vk;
+    init_dedup_render_vk(&vk);
+    memset(&raMock, 0, sizeof(raMock));
+    desktopPushCount = desktopHeapBinds = 0;
+    vk.CmdPushConstants = desktop_push;
+    vk.CmdBindDescriptorSets = desktop_bind;
+    vk.CmdPipelineBarrier = ra_barrier;
+    vk.CmdCopyImage = ra_copy_image;
+    vk.CmdDraw = ra_draw;
+    vk.CmdBeginRenderPass = ra_begin_rp;
+    vk.CmdEndRenderPass = ra_end_rp;
+    vk.UpdateDescriptorSets = ra_descriptors;
+    rn_vk_set_identity_domain(&vk, 1, 2, 3, 7, 65536, 4000, 256);
+    rn_vk_buffer zeros = {.address = 0x300000000ull, .size = 65536};
+    rn_vk_bindless heap = {.ready = 1, .identityMode = 1, .sinkBuf = &zeros,
+        .dsl = (VkDescriptorSetLayout)(uintptr_t)901, .set = (VkDescriptorSet)(uintptr_t)902,
+        .secondPlaneDsl = (VkDescriptorSetLayout)(uintptr_t)903, .secondPlaneSet = (VkDescriptorSet)(uintptr_t)904,
+        .imageCap = 65536, .nextImageSlot = 9};
+    assert(!pthread_mutex_init(&heap.lock, NULL));
+    vk.bindless = &heap;
+    rn_vk_image target = {.img = (VkImage)(uintptr_t)12, .view = (VkImageView)(uintptr_t)112,
+        .format = RN_VK_BGRA8, .fmt = VK_FORMAT_B8G8R8A8_UNORM, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .w = 1920, .h = 1080, .d = 1, .layers = 1, .levels = 1,
+        .texel = 4, .samples = VK_SAMPLE_COUNT_1_BIT, .initialized = 1, .color = 1,
+        .layout = VK_IMAGE_LAYOUT_GENERAL, .heapSlot = 7, .heapWord = 0x226};
+    rn_vk_image src = target, snapshot = target;
+    src.img = (VkImage)(uintptr_t)13; src.view = (VkImageView)(uintptr_t)113; src.heapSlot = 8;
+    snapshot.img = (VkImage)(uintptr_t)14; snapshot.view = (VkImageView)(uintptr_t)114;
+    snapshot.heapSlot = snapshot.heapWord = 0;
+    vk.clrScratch[0] = &snapshot;
+    // ViewportToNDC + GPUPass, with the 180-byte placement observed in WindowServer.
+    const rn_vk_push_field vs[] = {
+        {RN_PUSH_SLOT_GUEST_BASE, 0, 0, 8}, {RN_PUSH_SLOT_GUEST_BASE, 8, 1, 8},
+        {RN_PUSH_SLOT_GUEST_BASE, 16, 2, 8}, {RN_PUSH_ZERO_ADDR, 24, 0, 8},
+        {RN_PUSH_SLOT_BOUNDS, 32, 0, 8}, {RN_PUSH_SLOT_BOUNDS, 64, 1, 8},
+    };
+    const rn_vk_push_field fs[] = {
+        {RN_PUSH_SLOT_GUEST_BASE, 72, 0x10000, 8}, {RN_PUSH_SLOT_GUEST_BASE, 80, 0x10001, 8},
+        {RN_PUSH_SLOT_GUEST_BASE, 88, 0x10002, 8}, {RN_PUSH_SLOT_GUEST_BASE, 96, 0x10003, 8},
+        {RN_PUSH_SLOT_GUEST_BASE, 104, 0x10004, 8}, {RN_PUSH_SLOT_GUEST_BASE, 112, 0x10005, 8},
+        {RN_PUSH_SLOT_GUEST_BASE, 120, 0x1010000, 8}, {RN_PUSH_SLOT_GUEST_BASE, 128, 0x1010001, 8},
+        {RN_PUSH_SLOT_GUEST_BASE, 136, 0x2010000, 8}, {RN_PUSH_CONSTEXPR_SAMPLER, 144, 1, 4},
+        {RN_PUSH_TEXTURE_SIZE, 148, 0x1010000, 4},
+    };
+    const uint32_t dummySpv[5] = {0x07230203u, 0x00010000u, 0, 1, 0};
+    const rn_vk_render_desc desc = {
+        .vs = dummySpv, .vs_bytes = sizeof(dummySpv), .fs = dummySpv, .fs_bytes = sizeof(dummySpv),
+        .ntargets = 1, .target_formats = {RN_VK_BGRA8}, .topology = 3, .samples = 1,
+        .unified_set0 = 1, .uses_heap = 1, .blend = {[0] = {.write_mask = 15}},
+        .vs_push_bytes = 180, .fs_push_bytes = 180,
+        .nvs_push_fields = sizeof(vs)/sizeof(*vs), .vs_push_fields = vs,
+        .nfs_push_fields = sizeof(fs)/sizeof(*fs), .fs_push_fields = fs,
+    };
+    rn_vk_render *pipe = rn_vk_render_create(&vk, &desc);
+    assert(pipe && pipe->npushSlots[0] == 3 && pipe->npushSlots[1] == 9);
+    rn_vk_buffer arena = {.address = 0x500000000ull, .size = RN_VK_UPLOAD_ARENA_BYTES};
+    rn_vk_buffer buf = {.address = 0x600000000ull, .size = 4096};
+    rn_vk_sampler smp = {.heapSlot = 2, .heapWord = 0x45};
+    const rn_vk_arg vert[] = {{.buffer = &arena, .offset = 512, .push_local = 1, .range = 32},
+        {.buffer = &buf, .offset = 128}, {.buffer = &arena, .offset = 768, .push_local = 1, .range = 64}};
+    rn_vk_arg frag[9] = {[0] = {.buffer = &buf, .offset = 64}, [6] = {.image = &src}, [8] = {.sampler = &smp}};
+    rn_vk_arg overlap[9]; memcpy(overlap, frag, sizeof(frag)); overlap[6].image = &target;
+    rn_vk_arg nilVert[3]; memcpy(nilVert, vert, sizeof(vert));
+    nilVert[1] = (rn_vk_arg){.buffer = &zeros, .push_local = 1};
+    const rn_vk_target tg = {.image = &target};
+    rn_vk_draw draws[3] = {{.pipe = pipe, .vertex_count = 3, .instance_count = 1, .vpush_args = vert, .fpush_args = frag}};
+    draws[1] = draws[2] = draws[0]; draws[1].fpush_args = overlap; draws[2].vpush_args = nilVert;
+    rn_vk_render_batch *batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && !rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, draws, 3));
+    // The middle draw samples its target. Both boundaries restart rendering
+    // and invalidate the cached heap binding, so each pass needs set 1.
+    assert(desktopPushCount == 3 && desktopHeapBinds == 3 && raMock.drawCalls == 3);
+    assert(desktop_u64(0, 0) == arena.address + 512 - (1ull << 31));
+    assert(desktop_u64(0, 8) == buf.address + 128 - (1ull << 31));
+    assert(desktop_u64(0, 24) == zeros.address && desktop_u64(0, 72) == buf.address + 64 - (1ull << 31));
+    assert(desktop_u64(0, 120) == (0x226ull << 32 | 8) && !desktop_u64(0, 128));
+    assert(desktop_u64(0, 136) == (0x45ull << 32 | 2) && desktopPush[0][36] == 1);
+    assert(desktopPush[0][37] == (1080u << 16 | 1920u) && !desktopPush[0][44]);
+    assert(desktopPush[0][8] == 0 && desktopPush[0][9] == 32);
+    assert(desktopPush[0][16] == 128 && desktopPush[0][17] == 4096 && !desktop_u64(2, 64));
+    assert(raMock.copyImgCalls == 1 && raMock.copyBeforeDraw[0] == 1);
+    assert(raMock.lastCopySrc == target.img && raMock.lastCopyDst == snapshot.img);
+    assert(raMock.sampled.imageView == snapshot.view && raMock.sampled.imageLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert(snapshot.heapSlot == 9 && desktop_u64(1, 120) == (0x226ull << 32 | 9));
+    assert(desktop_u64(2, 120) == desktop_u64(0, 120) && overlap[6].image == &target && target.heapSlot == 7);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&vk, pipe);
+
+    // A reused set 0 does not cache the vertex texture IDs or their input tracking.
+    const rn_vk_binding uniform = {.kind = RN_VK_UNIFORM_BUFFER, .count = 1};
+    rn_vk_push_field fields[16];
+    rn_vk_arg textures[16];
+    for (unsigned i = 0; i < 16; i++) {
+        fields[i] = (rn_vk_push_field){RN_PUSH_SLOT_GUEST_BASE, i * 8, 0x1000000u | i, 8};
+        textures[i] = (rn_vk_arg){.image = &src};
+    }
+    rn_vk_render_desc mixed = desc;
+    mixed.nvbind = 1; mixed.vbinds = &uniform;
+    mixed.vs_push_bytes = 128; mixed.fs_push_bytes = 0;
+    mixed.nvs_push_fields = 16; mixed.vs_push_fields = fields;
+    mixed.nfs_push_fields = 0; mixed.fs_push_fields = NULL;
+    pipe = rn_vk_render_create(&vk, &mixed);
+    assert(pipe && pipe->npushSlots[0] == 16);
+    vk.CmdPushConstants = identity_texture_push;
+    vk.CmdBindDescriptorSets = t1_noop_bind_ds;
+    const rn_vk_arg uniformArg = {.buffer = &buf};
+    rn_vk_draw repeated[4];
+    for (unsigned i = 0; i < 4; i++)
+        repeated[i] = (rn_vk_draw){.pipe = pipe, .vertex_count = 3, .instance_count = 1,
+            .vargs = &uniformArg, .vpush_args = textures};
+    batch = rn_vk_render_batch_begin(&vk);
+    assert(batch && !rn_vk_render_pass_ex(batch, &tg, 1, NULL, NULL, repeated, 4));
+    assert(vk.passStageReused[6] && vk.passImgCap >= 1 + 4 * 16 && raMock.drawCalls == 7);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&vk, pipe);
+
+    // Never cache a nonzero resource ID without writing its sampled descriptor.
+    rn_vk_image missing = src;
+    missing.heapSlot = 0; missing.view = VK_NULL_HANDLE;
+    const uint32_t next = heap.nextImageSlot;
+    assert(!rn_vk_heap_register_image(&vk, &missing, missing.heapWord));
+    assert(!missing.heapSlot && heap.nextImageSlot == next && !missing.heapDirtyQueued);
+    missing.view = src.view;
+    assert(rn_vk_heap_register_image(&vk, &missing, missing.heapWord) == (0x226ull << 32 | next));
+    assert(raMock.sampled.imageView == src.view);
+
+    // Identity-domain pipelines and zero-binding pipelines must never mix descriptor buffers.
+    vk.descriptorBuffer = 1;
+    vk.bufferDeviceAddress = 1;
+    vk.GetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)(uintptr_t)1;
+    vk.descBufSizes.uniformBuffer = 16;
+    vk.descBufSizes.sampler = 16;
+    assert(!rn_vk_descbuf_render_eligible(&vk, &mixed, 0, 0));
+    assert(!rn_vk_descbuf_render_eligible(&vk, &desc, 0, 0));
+    vk.identityDomainEnabled = 0;
+    assert(!rn_vk_descbuf_render_eligible(&vk, &desc, 0, 0));
+    assert(rn_vk_descbuf_render_eligible(&vk, &mixed, 0, 0));
+    vk.identityDomainEnabled = 1;
+
+    // StencilBit defaults to >= 8 (keep every fragment) and TextureLevelBase carries the slot index.
+    {
+        uint8_t pushOut[16] = {0};
+        const rn_vk_push_field extraFields[2] = {
+            {RN_PUSH_STENCIL_BIT, 0, 0, 4},
+            {RN_PUSH_TEXTURE_LEVEL_BASE, 4, (1u << 24) | (1u << 16) | 0u, 4},
+        };
+        rn_vk_push_slot extraSlots[RN_VK_MAX_PUSH_SLOTS];
+        const unsigned nExtraSlots = rn_vk_collect_push_slots(2, extraFields, extraSlots, RN_VK_MAX_PUSH_SLOTS);
+        assert(nExtraSlots == 1 && extraSlots[0].slot_class == 1u && extraSlots[0].stage == 1u && extraSlots[0].slot_index == 0u);
+        const rn_vk_arg extraArg = {.image = &src};
+        rn_vk_fill_push_fields_ex(&vk, pushOut, sizeof(pushOut), 2, extraFields, 0, NULL,
+                                  extraSlots, nExtraSlots, &extraArg,
+                                  NULL, NULL, NULL, NULL, NULL, NULL, 2,
+                                  NULL, NULL, 0, 0, 1, 1, 1);
+        uint32_t stencilBit = 0, levelBase = 0;
+        memcpy(&stencilBit, pushOut + 0, 4);
+        memcpy(&levelBase, pushOut + 4, 4);
+        assert(stencilBit >= 8u);
+        assert(levelBase == src.heapSlot);
+    }
+    free(heap.dirtyImgs);
+    pthread_mutex_destroy(&heap.lock);
+    pthread_mutex_destroy(&vk.slabLock);
+    pthread_mutex_destroy(&vk.retireLock);
+    pthread_mutex_destroy(&vk.renderPoolLock);
+    pthread_mutex_destroy(&vk.submitLock);
+    pthread_mutex_destroy(&vk.recordLock);
+}
+
 static void test_phase1_bindless_dedup_and_clean_heap_barrier(void) {
     p1_heap_bind_set2_calls = 0;
     p1_heap_barriers = 0;
@@ -7878,6 +8309,10 @@ int main(void) {
     test_surface_seed_audit();
     test_damage_upload(&vk);
     test_surface_cache(&vk);
+    test_identity_heap_slot_survives_cache_park(&vk);
+    test_identity_heap_null_slot_on_release(&vk);
+    test_identity_heap_dummy_slot_on_release(&vk);
+    test_identity_view_keeps_heap_slot_until_gpu_done(&vk);
     test_slab_suballoc();
     test_big_buf_cache_and_img_mem_pool();
     if (!rn_profile_start()) test_render_area_and_clear_sample_scratch();
@@ -7909,6 +8344,7 @@ int main(void) {
     test_pooled_buffer_ranges();
     test_depth_copy_layout();
     test_image_copy_regions();
+    test_image_copy_while_recording_does_not_deadlock(&vk);
     test_mipmap_blit_support();
     test_depth_resolve_modes();
     test_compute_limits();
@@ -7932,6 +8368,7 @@ int main(void) {
     if (!rn_profile_start()) test_copy_overwrite();
     test_merged_bugfix_regressions();
     test_phase1_bindless_dedup_and_clean_heap_barrier();
+    test_identity_desktop_draw();
     test_phase2a_eds3_and_patch_cp_dynamic_state();
     test_phase2b_dynamic_rendering_resolve_and_local_read();
     test_phase3a_sync2_barriers_and_gfx_push_descriptors();

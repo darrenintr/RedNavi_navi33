@@ -7,6 +7,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "rn_air.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -87,6 +88,10 @@ const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_c
 // Join all retirement workers and retire their batches before closing.
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
+int rn_vk_null_descriptor_enabled(const rn_vk *vk);
+// 1 when this thread already holds the recording lock of an open batch. A waited image copy
+// must not run in that state: recordLock is not recursive, and a nested submit would stall the batch.
+int rn_vk_record_held_by_self(const rn_vk *vk);
 // Exposes the open Vulkan handles so the native AIR translator can query physical-device
 // capabilities on the same instance without opening a second RADV probe device.
 void rn_vk_vulkan_handles(const rn_vk *vk, void **instance, void **physical_device, void **gipa);
@@ -236,9 +241,15 @@ int rn_vk_supports_shading_rate(const rn_vk *vk);
 int rn_vk_supports_sample_locations(const rn_vk *vk);
 int rn_vk_supports_stencil_export(const rn_vk *vk);
 int rn_vk_supports_atomic_float(const rn_vk *vk);
+int rn_vk_supports_atomic_float2(const rn_vk *vk);
 int rn_vk_supports_depth_clip_enable(const rn_vk *vk);
 int rn_vk_supports_custom_border_color(const rn_vk *vk);
 int rn_vk_supports_subgroup_ext(const rn_vk *vk);
+int rn_vk_supports_tile_image(const rn_vk *vk);
+int rn_vk_supports_feedback_loop(const rn_vk *vk);
+int rn_vk_supports_line_raster(const rn_vk *vk);
+int rn_vk_supports_pipeline_robustness(const rn_vk *vk);
+int rn_vk_supports_coop_matrix(const rn_vk *vk);
 int rn_vk_supports_rw_texture_tier2(const rn_vk *vk);
 int rn_vk_supports_timeline_semaphore(const rn_vk *vk);
 int rn_vk_supports_queue_submit2(const rn_vk *vk);
@@ -502,13 +513,56 @@ enum {
     RN_VK_ACCELERATION_STRUCTURE = 23,
     RN_VK_TILE_ATTACHMENT = 24,
 };
-#define RN_VK_MAX_PUSH_FIELDS 32
+#define RN_VK_MAX_PUSH_FIELDS 128
+#define RN_VK_MAX_PUSH_SLOTS 64
 typedef struct {
     uint32_t kind;    /* RN_PUSH_* from rn_air.h */
-    uint32_t offset;  /* byte offset inside push constants */
-    uint32_t aux;     /* Metal slot index when applicable */
+    uint32_t offset;  /* byte offset inside push constants (or arg-table offset with bit 31 set) */
+    uint32_t aux;     /* (slot_class << 24) | (stage << 16) | slot_index when applicable */
     uint32_t size;    /* byte size */
 } rn_vk_push_field;
+typedef struct {
+    uint8_t slot_class;  /* 0 = buffer, 1 = texture, 2 = sampler */
+    uint8_t stage;       /* 0 = vertex/compute, 1 = fragment, 2 = object, 3 = mesh */
+    uint16_t slot_index; /* Metal resource slot index */
+} rn_vk_push_slot;
+static inline int rn_vk_push_field_uses_slot(uint32_t kind) {
+    return kind == RN_PUSH_SLOT_BIND_OFFSET ||
+           kind == RN_PUSH_SLOT_GUEST_BASE ||
+           kind == RN_PUSH_SLOT_BOUNDS ||
+           kind == RN_PUSH_TEXTURE_LEVELS ||
+           kind == RN_PUSH_TEXTURE_LEVEL_BASE ||
+           kind == RN_PUSH_TEXTURE_SIZE ||
+           kind == RN_PUSH_TEXTURE_INTEGER_CHANNELS ||
+           kind == RN_PUSH_BICUBIC_TEXELS ||
+           kind == RN_PUSH_TEXTURE_ROWS;
+}
+static inline unsigned rn_vk_collect_push_slots(unsigned nfields, const rn_vk_push_field *fields,
+                                                rn_vk_push_slot *out, unsigned max_out) {
+    unsigned n = 0;
+    if (!nfields || !fields || !out || !max_out) return 0;
+    for (unsigned i = 0; i < nfields; i++) {
+        if (!rn_vk_push_field_uses_slot(fields[i].kind)) continue;
+        const uint8_t cls = (uint8_t)((fields[i].aux >> 24) & 0xffu);
+        const uint8_t st = (uint8_t)((fields[i].aux >> 16) & 0xffu);
+        const uint16_t idx = (uint16_t)(fields[i].aux & 0xffffu);
+        if (cls > 2u || st >= 5u) continue;
+        if (cls == 0u && idx >= 32u) continue;
+        if (cls == 1u && idx >= 128u) continue;
+        if (cls == 2u && idx >= 16u) continue;
+        int dup = 0;
+        for (unsigned j = 0; j < n; j++) {
+            if (out[j].slot_class == cls && out[j].stage == st && out[j].slot_index == idx) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (n >= max_out) break;
+        out[n++] = (rn_vk_push_slot){.slot_class = cls, .stage = st, .slot_index = idx};
+    }
+    return n;
+}
 // The low 16 bits select a Metal slot. Synthetic constant buffers must not replace
 // slot zero in the buffer-length push fields or argument-buffer root table.
 #define RN_VK_NO_METAL_SLOT UINT16_MAX
@@ -527,6 +581,15 @@ uint64_t rn_vk_heap_register_image(rn_vk *vk, rn_vk_image *img, uint32_t handle_
 void rn_vk_heap_unregister_image(rn_vk *vk, rn_vk_image *img);
 uint64_t rn_vk_heap_register_sampler(rn_vk *vk, rn_vk_sampler *s, uint32_t sampler_word);
 void rn_vk_heap_unregister_sampler(rn_vk *vk, rn_vk_sampler *s);
+uint32_t rn_vk_heap_register_static_sampler(rn_vk *vk, const rn_vk_sampler_desc *sd, uint32_t array_kind);
+int rn_vk_heap_is_identity(const rn_vk *vk);
+void rn_vk_image_set_heap_word(rn_vk_image *img, uint32_t word);
+uint32_t rn_vk_image_heap_word(const rn_vk_image *img);
+void rn_vk_sampler_set_heap_word(rn_vk_sampler *s, uint32_t word);
+uint32_t rn_vk_sampler_heap_word(const rn_vk_sampler *s);
+void rn_vk_set_identity_domain(rn_vk *vk, uint32_t identity_set, uint32_t second_plane_set,
+                               uint32_t input_attachment_set, uint32_t binding_count,
+                               uint32_t max_textures, uint32_t max_samplers, uint32_t seq_cst_fence_word);
 uint64_t rn_vk_heap_register_func_table(rn_vk *vk, rn_vk_buffer *buf);
 void rn_vk_heap_unregister_func_table(rn_vk *vk, uint64_t resource_id);
 void rn_vk_heap_image_mark_dirty(rn_vk *vk, rn_vk_image *img);
@@ -535,6 +598,7 @@ int rn_vk_image_ensure_gpu(rn_vk *vk, rn_vk_image *img);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
 int rn_vk_compute_binding_writable(const rn_vk_compute *c, unsigned index);
+unsigned rn_vk_compute_push_slots(const rn_vk_compute *c, const rn_vk_push_slot **out);
 // Immutable pipeline bytes copied into a zero-padded storage buffer. Owner calls rn_vk_buffer_destroy.
 rn_vk_buffer *rn_vk_constants_create(rn_vk *vk, const void *data, size_t size);
 // The constant data of a compute module (the blob its SPIR-V reads through a binding of its own): one buffer, owned by c and released with it. Set once; 0 on success, non-zero
@@ -603,20 +667,27 @@ int rn_vk_accel_batch_finish(rn_vk_accel_batch *batch, int commit);
 // What one descriptor gets in a dispatch or draw: buffer (and the byte offset, covering the buffer from there to its end) for a buffer, image for either image kind, sampler
 // for RN_VK_SAMPLER. Static samplers take nothing. A binding whose rn_vk_binding.count is N>1 consumes N consecutive entries here, one per array element.
 // When range or dynamic_range > 0 on a dynamic buffer binding, the descriptor binds [0, range) and passes `offset` as a Vulkan dynamic offset.
-typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint64_t range; rn_vk_accel_struct *accel; uint32_t dynamic_range; uint32_t _pad; } rn_vk_arg;
+// For push slots only, push_local distinguishes a setBytes slice (range bytes)
+// or a nil slot backed by zeros (range 0) from a normal Metal buffer. offset
+// still locates the physical data in the upload arena in all cases.
+typedef struct { rn_vk_buffer *buffer; uint64_t offset; rn_vk_image *image; rn_vk_sampler *sampler; uint64_t range; rn_vk_accel_struct *accel; uint32_t dynamic_range; uint32_t push_local; } rn_vk_arg;
 #define RN_VK_UPLOAD_DYN_RANGE 4096u
 
 // Records one dispatch, submits it to the compute queue and waits for it (0 on success). The first synchronous version: a command buffer of the Metal side will batch these.
 // groups: threadgroups per grid; local: threads per threadgroup (used with specialize_local_size, else ignored; NULL: 1,1,1). Vulkan wants a buffer offset to be a multiple of
 // rn_vk_storage_offset_alignment(); a binding that is not is refused (return 4). Return 6: a resource is missing or of the wrong kind.
 int rn_vk_dispatch(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const uint32_t groups[3], const uint32_t local[3]);
+int rn_vk_dispatch_push(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const rn_vk_arg *push_args, const void *push, const uint32_t groups[3], const uint32_t local[3]);
 int rn_vk_dispatch_indirect(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push,
+    const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
+int rn_vk_dispatch_indirect_push(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const rn_vk_arg *push_args, const void *push,
     const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
 // A buffer-only indirect dispatch can end an existing synchronous render or blit batch.
 int rn_vk_compute_can_batch_indirect(const rn_vk_compute *c);
 // For specialize_local_size 2: a grid of `threads` threads in threadgroups of `tpt`, any size (the edges get smaller threadgroups, as with Metal's dispatchThreads:).
 // Returns what rn_vk_dispatch returns.
 int rn_vk_dispatch_threads(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const uint32_t threads[3], const uint32_t tpt[3]);
+int rn_vk_dispatch_threads_push(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const rn_vk_arg *push_args, const uint32_t threads[3], const uint32_t tpt[3]);
 uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk);
 // Whether the image can be bound as a storage image (its format, sample count and swizzle allow it).
 int rn_vk_image_can_store(const rn_vk_image *image);
@@ -668,7 +739,10 @@ typedef struct {
     uint8_t depth_bounds_test;                         // non-dynamic fallback: enable depthBoundsTestEnable when device supports depthBounds
     uint32_t vs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
     uint32_t fs_required_subgroup_size;                // Vulkan 1.3 subgroupSizeControl: 0 = driver default, else pinned width
-    uint8_t uses_heap;                                 // 1: pipeline reads Set 2 bindless descriptor heap
+    uint8_t uses_heap;                                 // 1: pipeline reads bindless/identity descriptor heap (Set 2 legacy, Set 1 ABI v4)
+    uint8_t identity_set_mask;                         // ABI v4 set mask from RN_AIR_HEAP_MARKER (bit 1 = Set 1, bit 2 = Set 2, bit 3 = Set 3)
+    rn_vk_buffer *vs_const_data;                       // ABI v4 stage constant_data BDA buffer (unowned)
+    rn_vk_buffer *fs_const_data;                       // ABI v4 stage constant_data BDA buffer (unowned)
     uint32_t vs_push_bytes;                            // vertex push constant range upper bound (0 = none)
     uint32_t fs_push_bytes;                            // fragment push constant range upper bound (0 = none)
     unsigned nvs_push_fields;
@@ -765,6 +839,9 @@ typedef struct {
     uint32_t patch_index_offset;
     uint32_t patch_index_bound;
     uint32_t ctrl_pt_index_offset;
+    // ABI v4 identity-domain push-field slot arguments (aligned with rn_vk_collect_push_slots).
+    const rn_vk_arg *vpush_args;
+    const rn_vk_arg *fpush_args;
 } rn_vk_draw;
 // Consecutive passes in one Metal command buffer share one Vulkan submission.
 // Keep the referenced GPU resources alive through finish, which submits and
@@ -911,11 +988,15 @@ int rn_vk_render_batch_dispatch_direct(rn_vk_render_batch *batch, rn_vk_compute 
     const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3]);
 int rn_vk_render_batch_dispatch_direct_ex(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
     const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3], int concurrent);
+int rn_vk_render_batch_dispatch_direct_push(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
+    const rn_vk_arg *push_args, const void *push, const uint32_t groups[3], const uint32_t grid[3], const uint32_t local[3], int concurrent);
 void rn_vk_render_batch_compute_barrier(rn_vk_render_batch *batch);
 // Append the last operation to a synchronous batch. Finish returns 5 if the
 // GPU rejected the counts, after allowing earlier operations to retire.
 int rn_vk_render_batch_dispatch_indirect(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
     const void *push, const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
+int rn_vk_render_batch_dispatch_indirect_push(rn_vk_render_batch *batch, rn_vk_compute *c, const rn_vk_arg *args,
+    const rn_vk_arg *push_args, const void *push, const uint32_t local[3], rn_vk_buffer *indirect, uint64_t offset);
 // Debug aid for a pass capture: while rn_vk_snap_on is set, a render pass into a window-sized BGRA8 target copies the target after some of its draws (the first six, every 16th, the last) and
 // hands the pixels to rn_vk_snap_hook once the batch has run. It shows which draw of a pass changes a given region.
 extern int rn_vk_snap_on, rn_vk_snap_small; extern unsigned rn_vk_snap_seq;
@@ -923,7 +1004,7 @@ extern void (*rn_vk_snap_hook)(unsigned seq, unsigned draw, uint32_t w, uint32_t
 int rn_vk_image_hist(rn_vk_image *img, const uint8_t **rec, const uint8_t **sub, const uint8_t **aft);   // aft: the card's copy right after the upload, or NULL
 int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first, uint8_t **host, uint8_t **card);   // pass-capture aid: the image read back from the card against its host copy (0 = compared)
 void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
-int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole image to an image of the same size and format on the card, waited for
+int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst);   // whole image to an image of the same size and format on the card, waited for. 7: this thread already holds recordLock
 int rn_vk_image_copy_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 // Orders earlier GPU writes before subsequent commands on this queue.
 void rn_vk_render_batch_resource_barrier(rn_vk_render_batch *batch);

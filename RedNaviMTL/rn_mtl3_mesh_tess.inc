@@ -176,6 +176,20 @@ static NSString *rn_collect_unified_set0_bindings(const rn_air_kernel_info *info
     for (unsigned i = 0; i < info->binding_count; i++) {
         const rn_air_binding *ab = &info->bindings[i];
         if (ab->kind == RN_AIR_HEAP_MARKER) { p->usesHeap = YES; continue; }
+        if (ab->kind == RN_AIR_STATIC_PUSH_SAMPLER) {
+            p->usesHeap = YES;
+            rn_vk_sampler_desc sd = rn_static_sampler_desc(ab);
+            uint32_t slot = rn_vk_heap_register_static_sampler(rn_vk_shared(), &sd, ab->metal_index);
+            if (p->npushFields[0] < RN_VK_MAX_PUSH_FIELDS) {
+                p->pushFields[0][p->npushFields[0]++] = (rn_vk_push_field){
+                    .kind = RN_PUSH_CONSTEXPR_SAMPLER,
+                    .offset = ab->binding,
+                    .aux = slot,
+                    .size = 4u,
+                };
+            }
+            continue;
+        }
         if (ab->kind == RN_AIR_PUSH_FIELD) {
             if (p->npushFields[0] < RN_VK_MAX_PUSH_FIELDS) {
                 p->pushFields[0][p->npushFields[0]++] = (rn_vk_push_field){
@@ -204,6 +218,9 @@ static NSString *rn_collect_unified_set0_bindings(const rn_air_kernel_info *info
     }
     p->n[0] = n;
     p->n[1] = 0;
+    p->unifiedSet0 = YES;
+    p->npushSlots[0] = rn_vk_collect_push_slots(p->npushFields[0], p->pushFields[0], p->pushSlots[0], RN_VK_MAX_PUSH_SLOTS);
+    p->npushSlots[1] = 0;
     return nil;
 }
 

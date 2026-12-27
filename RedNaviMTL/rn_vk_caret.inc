@@ -140,6 +140,20 @@ static void caret_draw(unsigned pass, unsigned d, const rn_vk_draw *draw, int re
                    f->write_mask, f->fail, f->depth_fail, f->pass);
     }
     for (unsigned s = 0; s < 2; s++) {
+        const rn_vk_arg *push = s ? draw->fpush_args : draw->vpush_args;
+        if (p->identityMode && push) {
+            for (unsigned i = 0; i < p->npushSlots[s] && caret_active(); i++) {
+                const rn_vk_push_slot *slot = &p->pushSlots[s][i];
+                rn_vk_image *im = push[i].image;
+                if (slot->slot_class != 1u || !im) continue;
+                const rn_vk_image *root = im->base ? im->base : im;
+                // Trace the original Metal texture even when a snapshot supplies the sample.
+                caret_emit(pass, "binding d=%u set=1 binding=0 element=%u kind=%u image=%u gen=%u"
+                           " size=%ux%u fmt=%u mip=%u layer=%u surface=%d stage=%u slot=%u",
+                           d, im->heapSlot, RN_VK_SAMPLED_IMAGE, caret_image(im), root->caretGen,
+                           im->w, im->h, im->fmt, im->level, im->layer, !!root->surfId, slot->stage, slot->slot_index);
+            }
+        }
         const rn_vk_arg *args = s ? draw->fargs : draw->vargs;
         if (!args) continue;
         unsigned ai = 0;

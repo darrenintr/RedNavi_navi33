@@ -67,7 +67,10 @@ enum {
     RN_AIR_TILE_ATTACHMENT = 24,
     RN_AIR_HEAP_MARKER = 25,
     RN_AIR_PUSH_FIELD = 26,
+    RN_AIR_STATIC_PUSH_SAMPLER = 28,
+    RN_AIR_VERTEX_ATTR = 29,
 };
+#define RN_PUSH_LOC_ARG_TABLE_BIT 0x80000000u
 // RN_AIR_PUSH_FIELD sub-kinds carried in rn_air_binding.metal_index (offset in binding, aux in writable, size in dim).
 enum {
     RN_PUSH_ROOT_TABLE_ADDR = 1,
@@ -94,6 +97,37 @@ enum {
     RN_PUSH_SHADOW_STENCIL_STATE = 22,
     RN_PUSH_SHADER_TESTS_STATE = 23,
     RN_PUSH_DISPATCH_REGION = 24,
+    // ABI v4 identity-domain push fields.
+    RN_PUSH_ARGUMENT_TABLE_ADDR = 25,
+    RN_PUSH_INDIRECT_RANGE = 26,
+    RN_PUSH_INDIRECT_SEQUENCE = 27,
+    RN_PUSH_INDIRECT_BASE = 28,
+    RN_PUSH_INDIRECT_RECORDS = 29,
+    RN_PUSH_INDIRECT_LAYOUT = 30,
+    RN_PUSH_GROUP_COUNTS_ADDR = 31,
+    RN_PUSH_STENCIL_BIT = 32,
+    RN_PUSH_FETCHED_COLOR = 33,
+    RN_PUSH_FETCHED_PLANE = 34,
+    RN_PUSH_VERTEX_BUFFER_STRIDE = 35,
+    RN_PUSH_TESS_FACTOR_INSTANCE_STRIDE = 36,
+    RN_PUSH_TEXTURE_LEVEL_BASE = 37,
+    RN_PUSH_DEPTH_RANGE_FOLD = 38,
+    RN_PUSH_VIEWPORT_FOLD = 39,
+    RN_PUSH_TEXTURE_INTEGER_CHANNELS = 40,
+    RN_PUSH_BICUBIC_TEXELS = 41,
+    RN_PUSH_TEXTURE_ROWS = 42,
+    RN_PUSH_ALPHA_TEST_REF = 43,
+    RN_PUSH_SAMPLE_POSITIONS = 44,
+    RN_PUSH_CONSTEXPR_SAMPLER = 45,
+    RN_PUSH_TESS_FACTOR_ADDR = 46,
+    RN_PUSH_PATCH_INDEX_ADDR = 47,
+    RN_PUSH_CTRL_POINT_INDEX_ADDR = 48,
+    RN_PUSH_PRIVATE_ARENA_ADDR = 49,
+    RN_PUSH_CONSTANT_DATA_ADDR = 50,
+    RN_PUSH_TEXTURE_SIZE = 51,
+    RN_PUSH_ZERO_ADDR = 52,
+    RN_PUSH_SLOT_BOUNDS = 53,
+    RN_PUSH_TAIL_WORD = 54,
 };
 
 typedef struct {
@@ -141,7 +175,12 @@ void rn_air_set_vk_device(void *vk_instance, void *vk_physical_device, void *vk_
 #define RN_AIR_VK_DEPTH_CLIP_ENABLE   (1u << 11)
 #define RN_AIR_VK_CUSTOM_BORDER_COLOR (1u << 12)
 #define RN_AIR_VK_SUBGROUP_EXT        (1u << 13)
-#define RN_AIR_VK_ALL_FEATURES        ((1u << 14) - 1u)
+#define RN_AIR_VK_TILE_IMAGE          (1u << 14)
+#define RN_AIR_VK_FEEDBACK_LOOP       (1u << 15)
+#define RN_AIR_VK_LINE_RASTER         (1u << 16)
+#define RN_AIR_VK_PIPELINE_ROBUSTNESS (1u << 17)
+#define RN_AIR_VK_COOP_MATRIX         (1u << 18)
+#define RN_AIR_VK_ALL_FEATURES        ((1u << 19) - 1u)
 void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features);
 int rn_air_has_ordered_fetch_contract(const char *dir);
 int rn_air_ordered_fetch_active(void);
@@ -197,9 +236,25 @@ int rn_air_has_argument_layout(const char *dir);
 int rn_air_get_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *fcs, unsigned nfcs, unsigned index, rn_air_arg_layout *out, char *err, size_t errlen);
 int rn_air_get_argument_layout_from_descs(const char *dir, const rn_air_arg_desc *descs, unsigned count, rn_air_arg_layout *out, char *err, size_t errlen);
 uint32_t rn_air_texture_handle_flags(const char *dir, uint32_t mtl_pixel_format, uint32_t mtl_texture_type, uint32_t swizzle_packed);
+uint32_t rn_air_ycbcr_texture_word(const char *dir, uint32_t mtl_pixel_format, uint32_t swizzle_packed, uint32_t full_range, uint32_t matrix);
 uint32_t rn_air_sampler_word(const char *dir, uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
     uint32_t addr_s, uint32_t addr_t, uint32_t addr_r, uint32_t pixel_coords, uint32_t border,
     float lod_min, float lod_max, uint32_t compare_op, uint32_t max_anisotropy, uint32_t reduction);
+// ABI v4 identity-domain constants and translator metadata (zero-cost queries).
+typedef struct {
+    uint32_t identity_set;
+    uint32_t second_plane_set;
+    uint32_t input_attachment_set;
+    uint32_t identity_binding_count;
+    uint32_t identity_textures;
+    uint32_t identity_samplers;
+    uint32_t seq_cst_fence_word;
+    uint32_t reserved;
+} rn_air_identity_constants;
+int rn_air_is_identity_domain(const char *dir);
+int rn_air_get_identity_constants(const char *dir, rn_air_identity_constants *out);
+void rn_air_semantics_version(const char *dir, uint32_t *out_semantics, uint32_t *out_artifact_format);
+uint32_t rn_air_supported_vk_features(const char *dir);
 // rn_air_translate_stage for a function specialized with constants: the module is specialized before it is translated, so what a constant switches off is not in the bindings. A
 // translator library without rn_air_translate_stage_fc fails here when nconsts is not 0.
 int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
@@ -441,6 +496,19 @@ typedef struct {
 } rn_air_tile_result;
 
 int rn_air_has_tessellation_pipeline(const char *dir);
+int rn_air_translate_render_resources_vd(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    unsigned nvattr, const rn_air_vattr_desc *vattrs,
+    unsigned nvlayout, const rn_air_vlayout_desc *vlayouts,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    rn_air_compute_resources out[2], char *err, size_t errlen);
 int rn_air_translate_tessellation_pipeline(const char *dir, const rn_air_stage_input *vs, const rn_air_stage_input *fs,
     const rn_air_render_state *rs, const rn_air_tess_desc *tess, rn_air_tess_result *out, char *err, size_t errlen);
 int rn_air_has_mesh_pipeline(const char *dir);

@@ -57,8 +57,16 @@ typedef int (*arg_layout_descs_fn)(const rn_air_arg_desc *, unsigned, rn_air_arg
 static arg_layout_descs_fn g_arg_layout_descs;
 typedef uint32_t (*tex_handle_flags_fn)(uint32_t, uint32_t, uint32_t);
 static tex_handle_flags_fn g_tex_handle_flags;
+typedef uint32_t (*ycbcr_tex_word_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
+static ycbcr_tex_word_fn g_ycbcr_tex_word;
 typedef uint32_t (*sampler_word_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t);
 static sampler_word_fn g_sampler_word;
+typedef int (*identity_constants_fn)(rn_air_identity_constants *, size_t);
+static identity_constants_fn g_identity_constants;
+typedef void (*semantics_version_fn)(uint32_t *, uint32_t *);
+static semantics_version_fn g_semantics_version;
+typedef uint32_t (*supported_vk_features_fn)(void);
+static supported_vk_features_fn g_supported_vk_features;
 typedef int (*translate_pair_fn)(
     const void *, size_t, const char *, const rn_air_const *, unsigned,
     const void *, size_t, const char *, const rn_air_const *, unsigned,
@@ -92,6 +100,8 @@ typedef int (*translate_render_resources_fn)(
     const rn_air_dynamic_library *, uint32_t, const rn_air_dynamic_library *, uint32_t,
     rn_air_kernel_info *, uint32_t **, size_t *, rn_air_kernel_info *, uint32_t **, size_t *, rn_air_compute_resources *, char *, size_t);
 static translate_render_resources_fn g_render_resources;
+typedef int (*set_thread_vd_fn)(uint32_t, const rn_air_vattr_desc *, uint32_t, const rn_air_vlayout_desc *);
+static set_thread_vd_fn g_set_thread_vd;
 typedef int (*func_table_handles_fn)(const rn_air_linked_function *, uint32_t, uint32_t *, char *, size_t);
 static func_table_handles_fn g_func_table_handles;
 typedef int (*translate_tess_fn)(const rn_air_stage_input *, const rn_air_stage_input *, const rn_air_render_state *,
@@ -116,6 +126,8 @@ static char g_ll_dir[1200];
 static int g_native_translator;
 static int g_legacy_prepared_only;
 static int g_native_abi_version;
+static uint32_t g_semantics_ver;
+static uint32_t g_artifact_fmt;
 static uint64_t g_translator_stamp;                     // immutable after load; zero means no disk cache
 
 static int tools_ok(const char *dir);
@@ -197,7 +209,7 @@ static int translator_matches_abi(void *lib, void *translate) {
     typedef int (*layout_fn)(rn_air_abi_layout *, size_t);
     abi_fn abi = (abi_fn)dlsym(lib, "rn_air_abi_version");
     const int version = abi ? abi() : 0;
-    if (abi && version != 2 && version != 3) return 0;
+    if (abi && version != 2 && version != 3 && version != 4) return 0;
     layout_fn layout = (layout_fn)dlsym(lib, "rn_air_abi_layout_v1");
     if (layout && abi) {
         rn_air_abi_layout actual = {0};
@@ -342,6 +354,7 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_translate_compute_dynamic = (translate_dynamic_fn)dlsym(lib, "rn_air_translate_compute_dynamic_v1");
     g_graphics_stage = (translate_graphics_stage_fn)dlsym(lib, "rn_air_translate_graphics_stage_v1");
     g_render_resources = (translate_render_resources_fn)dlsym(lib, "rn_air_translate_render_resources_v1");
+    g_set_thread_vd = (set_thread_vd_fn)dlsym(lib, "rn_air_set_thread_vertex_desc_v1");
     g_translate_pair = (translate_pair_fn)dlsym(lib, "rn_air_translate_render_pair");
     g_translate_render_dynamic = (translate_render_dynamic_fn)dlsym(lib, "rn_air_translate_render_dynamic_v1");
     g_translate_render_linked = (translate_render_linked_fn)dlsym(lib, "rn_air_translate_render_linked_v1");
@@ -353,7 +366,14 @@ static int load_translator(const char *dir, char *err, size_t errlen) {
     g_arg_layout = (arg_layout_fn)dlsym(lib, "rn_air_argument_layout_v1");
     g_arg_layout_descs = (arg_layout_descs_fn)dlsym(lib, "rn_air_argument_layout_from_descs_v1");
     g_tex_handle_flags = (tex_handle_flags_fn)dlsym(lib, "rn_air_texture_handle_flags_v1");
+    g_ycbcr_tex_word = (ycbcr_tex_word_fn)dlsym(lib, "rn_air_ycbcr_texture_word_v1");
     g_sampler_word = (sampler_word_fn)dlsym(lib, "rn_air_sampler_word_v1");
+    g_identity_constants = (identity_constants_fn)dlsym(lib, "rn_air_identity_constants_v1");
+    g_semantics_version = (semantics_version_fn)dlsym(lib, "rn_air_semantics_version_v1");
+    g_supported_vk_features = (supported_vk_features_fn)dlsym(lib, "rn_air_supported_vk_features_v1");
+    g_semantics_ver = 0;
+    g_artifact_fmt = 0;
+    if (g_semantics_version) g_semantics_version(&g_semantics_ver, &g_artifact_fmt);
     g_set_vk_device = (set_vk_device_fn)dlsym(lib, "rn_air_set_vk_device");
     g_set_vk_features = (set_vk_features_fn)dlsym(lib, "rn_air_set_vk_device_features_v1");
     publish_vk_device();
@@ -566,6 +586,13 @@ static uint64_t cache_key(int stage, const void *bitcode, size_t bytes, const ch
     const uint64_t heap = RN_AIR_NO_BINDLESS_ALL;    // the mode of the translator is in the key: the modules of the two modes are not the same modules
     h = rn_air_hash(h, &heap, sizeof(heap));
     h = rn_air_mix_features(h, atomic_load(&g_features_accepted));
+    if (g_native_abi_version >= 4) {
+        static const char idtag[4] = {'I', 'D', '0', '4'};
+        h = rn_air_hash(h, idtag, sizeof(idtag));
+        h = rn_air_hash(h, &g_native_abi_version, sizeof(g_native_abi_version));
+        h = rn_air_hash(h, &g_semantics_ver, sizeof(g_semantics_ver));
+        h = rn_air_hash(h, &g_artifact_fmt, sizeof(g_artifact_fmt));
+    }
     h = rn_air_hash(h, &stage, sizeof(stage));
     h = rn_air_hash(h, entry, strlen(entry) + 1);
     h = rn_air_hash(h, bitcode, bytes);
@@ -1356,6 +1383,40 @@ uint32_t rn_air_texture_handle_flags(const char *dir, uint32_t mtl_pixel_format,
     return g_tex_handle_flags(mtl_pixel_format, mtl_texture_type, swizzle_packed);
 }
 
+uint32_t rn_air_ycbcr_texture_word(const char *dir, uint32_t mtl_pixel_format, uint32_t swizzle_packed, uint32_t full_range, uint32_t matrix) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_ycbcr_tex_word) return 0;
+    return g_ycbcr_tex_word(mtl_pixel_format, swizzle_packed, full_range, matrix);
+}
+
+int rn_air_is_identity_domain(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err))) return 0;
+    return g_native_abi_version >= 4;
+}
+
+int rn_air_get_identity_constants(const char *dir, rn_air_identity_constants *out) {
+    if (!out) return 1;
+    memset(out, 0, sizeof(*out));
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_identity_constants) return 1;
+    return g_identity_constants(out, sizeof(*out));
+}
+
+void rn_air_semantics_version(const char *dir, uint32_t *out_semantics, uint32_t *out_artifact_format) {
+    if (out_semantics) *out_semantics = 0;
+    if (out_artifact_format) *out_artifact_format = 0;
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_semantics_version) return;
+    g_semantics_version(out_semantics, out_artifact_format);
+}
+
+uint32_t rn_air_supported_vk_features(const char *dir) {
+    char err[128] = "";
+    if (load(dir, err, sizeof(err)) || !g_supported_vk_features) return 0;
+    return g_supported_vk_features();
+}
+
 uint32_t rn_air_sampler_word(const char *dir, uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
     uint32_t addr_s, uint32_t addr_t, uint32_t addr_r, uint32_t pixel_coords, uint32_t border,
     float lod_min, float lod_max, uint32_t compare_op, uint32_t max_anisotropy, uint32_t reduction) {
@@ -1407,6 +1468,29 @@ int rn_air_translate_render_resources(const char *dir,
     rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
     rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
     rn_air_compute_resources out[2], char *err, size_t errlen) {
+    return rn_air_translate_render_resources_vd(dir,
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, 0, NULL, 0, NULL,
+        vs_links, vs_nlinks, fs_links, fs_nlinks,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        out, err, errlen);
+}
+
+int rn_air_translate_render_resources_vd(const char *dir,
+    const void *vs_bitcode, size_t vs_bytes, const char *vs_entry, const rn_air_const *vs_consts, unsigned vs_nconsts,
+    const void *fs_bitcode, size_t fs_bytes, const char *fs_entry, const rn_air_const *fs_consts, unsigned fs_nconsts,
+    const rn_air_render_state *rs,
+    unsigned nvattr, const rn_air_vattr_desc *vattrs,
+    unsigned nvlayout, const rn_air_vlayout_desc *vlayouts,
+    const rn_air_linked_function *vs_links, unsigned vs_nlinks,
+    const rn_air_linked_function *fs_links, unsigned fs_nlinks,
+    const rn_air_dynamic_library *vs_libraries, unsigned vs_nlibraries,
+    const rn_air_dynamic_library *fs_libraries, unsigned fs_nlibraries,
+    rn_air_kernel_info *vs_info, uint32_t **vs_spirv, size_t *vs_spirv_bytes,
+    rn_air_kernel_info *fs_info, uint32_t **fs_spirv, size_t *fs_spirv_bytes,
+    rn_air_compute_resources out[2], char *err, size_t errlen) {
     if (out) memset(out, 0, 2 * sizeof(*out));
     *vs_spirv = *fs_spirv = NULL;
     *vs_spirv_bytes = *fs_spirv_bytes = 0;
@@ -1437,6 +1521,13 @@ int rn_air_translate_render_resources(const char *dir,
         kbase = render_pair_key(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
                                 fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs);
         if (extended) kbase = rn_air_hash(kbase, "GP01", 4);
+        if (nvattr || nvlayout) {
+            kbase = rn_air_hash(kbase, "VD01", 4);
+            kbase = rn_air_hash(kbase, &nvattr, sizeof(nvattr));
+            if (nvattr && vattrs) kbase = rn_air_hash(kbase, vattrs, (size_t)nvattr * sizeof(*vattrs));
+            kbase = rn_air_hash(kbase, &nvlayout, sizeof(nvlayout));
+            if (nvlayout && vlayouts) kbase = rn_air_hash(kbase, vlayouts, (size_t)nvlayout * sizeof(*vlayouts));
+        }
         if (linked) {
             kbase = hash_links_and_libs(kbase, vs_links, vs_nlinks, vs_libraries, vs_nlibraries);
             kbase = hash_links_and_libs(kbase, fs_links, fs_nlinks, fs_libraries, fs_nlibraries);
@@ -1484,6 +1575,8 @@ int rn_air_translate_render_resources(const char *dir,
         if (vs_info) { vs_info->required_subgroup_size = 0; vs_info->requires_full_subgroups = 0; }
         if (fs_info) { fs_info->required_subgroup_size = 0; fs_info->requires_full_subgroups = 0; }
     }
+    if (g_set_thread_vd) g_set_thread_vd((nvattr && vattrs) ? nvattr : 0, (nvattr && vattrs) ? vattrs : NULL,
+                                         (nvlayout && vlayouts) ? nvlayout : 0, (nvlayout && vlayouts) ? vlayouts : NULL);
     int rc = extended ? g_render_resources(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs, vs_links, vs_nlinks, fs_links, fs_nlinks,
         vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
@@ -1491,6 +1584,7 @@ int rn_air_translate_render_resources(const char *dir,
         : g_translate_pair(vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
             fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts, rs,
             vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes, err, errlen);
+    if (g_set_thread_vd) g_set_thread_vd(0, NULL, 0, NULL);
     if (!rc && (vs_info->binding_count > RN_AIR_MAX_BINDINGS || (fs_bitcode && fs_info->binding_count > RN_AIR_MAX_BINDINGS))) {
         snprintf(err, errlen, "a render stage reports more than %u AIR bindings", RN_AIR_MAX_BINDINGS);
         rc = 1;

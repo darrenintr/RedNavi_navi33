@@ -43,6 +43,16 @@ class AirVerifyTest(unittest.TestCase):
         self.assertEqual(1, len(errs), errs)
         self.assertIn("rn_air_abi_layout_v1", errs[0])
 
+    def test_checks_abi_v4_exports(self):
+        all_syms = rn_air_verify.REQUIRED_EXPORTS + rn_air_verify.ABI_V4_EXPORTS
+        nm_ok = "\n".join("0000000000001000 T _%s" % s for s in all_syms)
+        self.assertEqual([], rn_air_verify.verify_nm_output(nm_ok, required=all_syms))
+
+        nm_v3 = "\n".join("0000000000001000 T _%s" % s for s in rn_air_verify.REQUIRED_EXPORTS)
+        errs = rn_air_verify.verify_nm_output(nm_v3, required=all_syms)
+        self.assertEqual(1, len(errs), errs)
+        self.assertIn("rn_air_identity_constants_v1", errs[0])
+
     def test_extracts_makefile_hashes(self):
         with open(os.path.join(ROOT, "Makefile"), encoding="utf-8", errors="replace") as fp:
             pins = rn_air_verify.extract_makefile_hashes(fp.read())
