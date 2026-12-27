@@ -6,6 +6,12 @@
 
 namespace rn_scanout {
 
+// Logical byte counts for host replay. memcmp can stop early, so compared
+// counts the requested spans once, not bytes fetched by a memory controller.
+struct DeltaWork {
+    size_t sampled = 0, compared = 0, shadow = 0;
+};
+
 // A single packed host image plus a byte per 64-byte line. A set bit means
 // that slot contains exactly these bytes, even when flips are superseded or the
 // scheduler skips a slot. Never read the WC destination or trust a seed/hash.
@@ -61,10 +67,15 @@ public:
 
     // Only for tightly packed, 1:1 frames in exclusively CPU-written slots.
     // False leaves dst untouched and requires the normal full copy.
+    template<bool measure = false>
     bool copy(uint8_t *dst, const uint8_t *src, size_t bytes,
               const rn_dcn_scanout::CpuScanoutSlot &slot, uint8_t *storage,
-              size_t capacity, size_t &skipped) {
+              size_t capacity, size_t &skipped, DeltaWork *work = nullptr) {
         skipped = 0;
+        if constexpr (measure) {
+            if (!work) { invalidate(); return false; }
+            *work = {};
+        }
 #if defined(__x86_64__)
         const size_t need = storageBytes(bytes);
         if (!need || !storage || capacity < need || !dst || !src ||
@@ -83,6 +94,8 @@ public:
             length = bytes;
         }
         physical[index] = slot.phys;
+        if constexpr (measure)
+            if (bytes >= kSamples * kBlock) work->sampled = sizeof(samples);
         if (dense(src, bytes)) {
             valid = false;
             return false;
@@ -91,6 +104,7 @@ public:
         const uint64_t bits = 0x0101010101010101ull * bit;
         uint8_t *owners = image + bytes;
         if (!valid) {
+            if constexpr (measure) work->shadow += bytes;
             __builtin_memcpy(image, src, bytes);
             __builtin_memset(owners, bit, need - bytes);
             streamLines(dst, image, bytes);
@@ -105,6 +119,7 @@ public:
             uint8_t *ref = image + off;
             // One comparison and one mask load cover eight clean lines.
             // The final short group only uses its individual mask bytes.
+            if constexpr (measure) work->compared += n;
             const bool changed = __builtin_memcmp(from, ref, n) != 0;
             if (n == kBlock) {
                 if (!changed) {
@@ -118,21 +133,29 @@ public:
                         skipped -= kBlock;
                         continue;
                     }
-                } else if (differentWord(from, ref) && differentWord(from + kBlock - 8, ref + kBlock - 8)) {
-                    // Both ends changed. Refresh the entire group, including
-                    // any clean lines in between, without eight more compares.
-                    __builtin_memcpy(ref, from, kBlock);
-                    __builtin_memcpy(masks, &bits, sizeof(bits));
-                    streamLines(dst + off, ref, kBlock);
-                    skipped -= kBlock;
-                    continue;
+                } else {
+                    if constexpr (measure) work->compared += 8;
+                    const bool first = differentWord(from, ref);
+                    if constexpr (measure) if (first) work->compared += 8;
+                    if (first && differentWord(from + kBlock - 8, ref + kBlock - 8)) {
+                        // Both ends changed. Refresh the entire group, including
+                        // any clean lines in between, without eight more compares.
+                        if constexpr (measure) work->shadow += kBlock;
+                        __builtin_memcpy(ref, from, kBlock);
+                        __builtin_memcpy(masks, &bits, sizeof(bits));
+                        streamLines(dst + off, ref, kBlock);
+                        skipped -= kBlock;
+                        continue;
+                    }
                 }
             }
             // A boundary or a partially populated slot. Only change the
             // snapshot for lines whose other slot proofs we revoke.
             for (unsigned i = 0; i < n; i += kLine) {
                 uint8_t &mask = masks[i / kLine];
+                if constexpr (measure) if (changed) work->compared += kLine;
                 if (changed && __builtin_memcmp(from + i, ref + i, kLine)) {
+                    if constexpr (measure) work->shadow += kLine;
                     __builtin_memcpy(ref + i, from + i, kLine);
                     mask = bit;
                 } else if (mask & bit) {

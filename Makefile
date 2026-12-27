@@ -480,6 +480,10 @@ build/rn_scanout_bench: tools/rn_scanout_bench.cpp RedNaviAccel2/scanout_rows.h 
 	@mkdir -p build
 	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
 
+build/rn_scanout_replay: tools/rn_scanout_replay.cpp RedNaviAccel2/scanout_rows.h RedNaviAccel2/scanout_delta.h RedNavi/rn_dcn_scanout.h RedNavi/rn_dcn_bound_targets.h RedNavi/rn_dcn_render_target.h RedNavi/rn_uapi.h tools/rn_frame_stats.h
+	@mkdir -p build
+	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
+
 # Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
 $(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
 	@mkdir -p $(OUT)
