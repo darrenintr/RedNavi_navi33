@@ -947,7 +947,7 @@ class RedNaviProbe : public IOService {
     rn_dcn_scanout::Queue directScanout;
     rn_dcn_scanout::BoundTargets rendered;
     const IOAccelRedNaviClient *renderOwner {nullptr};
-    bool renderEnabled {false};
+    bool renderEnabled {false}, renderExclusive {false};
     uint64_t renderMapChanges {0};
     void renderUnmap(task_t task, uint64_t va, uint64_t length);
     bool canRenderLocked(const IOAccelRedNaviClient *client) const;
@@ -988,7 +988,7 @@ class RedNaviProbe : public IOService {
     void drainArmedDirectScanout();
     IOReturn acquireDirectScanout(const IOAccelRedNaviClient *owner, const rn_uc_dcn_acquire &in, rn_uc_dcn_lease &out);
     IOReturn finishDirectScanout(const IOAccelRedNaviClient *owner, const rn_uc_dcn_finish &in);
-    IOReturn presentDirectScanout(uint32_t id, uint32_t seed, bool *reused);
+    IOReturn presentDirectScanout(uint32_t id, uint32_t seed, bool *reused, bool nativePlane);
     IOReturn recordDirectPresentation(IOReturn result);
     IOReturn restoreDirectScanout();
     IOReturn acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out, uint64_t needBytes,
@@ -2537,8 +2537,14 @@ void RedNaviProbe::navi33DcnState() {
         PE_parse_boot_argn("rednavi_dcn_cpu_flip", &cpuFlipArg, sizeof(cpuFlipArg));
         cpuScanoutFlipEnabled = (cpuFlipArg != 0);
         uint32_t targets = 0;
-        renderEnabled = cpuScanoutFlipEnabled &&
-            PE_parse_boot_argn("rednavi_navi33_render_targets", &targets, sizeof(targets)) && targets == 1;
+        const bool configured = PE_parse_boot_argn("rednavi_navi33_render_targets", &targets, sizeof(targets));
+        renderExclusive = configured && targets == 1;
+#ifdef RN_ENABLE_NAVI33_NATIVE_DCN
+        // This test build defaults only the host-coherent path on.
+        // A boot override of zero always disables both variants.
+        if (!configured) targets = 2;
+#endif
+        renderEnabled = cpuScanoutFlipEnabled && (renderExclusive || targets == 2);
         rendered.init();
         directScanout.setCount(navi33Scan.ownCount);
         IOLog("RedNavi: the surfaces of our own: %u of %u, at VRAM 0x%llx, 0x%llx and 0x%llx, %u bytes active (%llu cap); flip %s\n",
@@ -4870,7 +4876,8 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
                                     static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p3)));
     if (name && name->isEqualTo("rednavi-dcn-present-surface"))
         return presentDirectScanout(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)),
-                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)), static_cast<bool *>(p3));
+                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)), static_cast<bool *>(p3),
+                                    reinterpret_cast<uintptr_t>(p4) == rn_dcn_scanout::kPackedBgraPlane);
     if (name && name->isEqualTo("rednavi-dcn-restore-surface")) return restoreDirectScanout();
     if (name && name->isEqualTo("rednavi-dcn-cpu-acquire"))
         return acquireCpuScanoutSlot(static_cast<rn_dcn_scanout::CpuScanoutSlot *>(p1),
@@ -8274,7 +8281,7 @@ public:
                     o->caps |= RN_CAP_DISPLAY_ROLE;
                     if (gpuOwner->renderEnabled && controlOnly && importTask &&
                         importTask == __atomic_load_n(&gpuOwner->displayRoleTask, __ATOMIC_ACQUIRE))
-                        o->caps |= RN_CAP_DCN_TARGETS;
+                        o->caps |= RN_CAP_DCN_TARGETS | RN_CAP_DCN_HOST_TARGETS;
                     if (gpuOwner->navi33Card && gpuOwner->asyncFlipConfigured &&
                         gpuOwner->navi33IrqOwner && gpuOwner->navi33IrqPlatform &&
                         gpuOwner->navi33GfxIrq && gpuOwner->gfxQueueOk) {
@@ -11314,6 +11321,7 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
         return pending ? kScanPending : kScanOk;
     }
     if (!pending && inUse == navi33Scan.pendingSurface) {
+        if (rendered.native(inUse)) ++rendered.nativeLatched;
         rendered.latched();
         navi33Scan.latched++;
         navi33Scan.pendingSurface = 0;
@@ -11394,6 +11402,7 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool sk
     navi33Scan.inuseMc = mc;
     navi33Scan.held = surface != 0;
     frontSurface = surface;
+    if (rendered.native(surface)) ++rendered.nativeLatched;
     if (surface) {
         navi33Scan.takes++;
         navi33Scan.latched++;
@@ -11722,26 +11731,30 @@ IOReturn RedNaviProbe::recordDirectPresentation(IOReturn result) {
     return result;
 }
 
-IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *reused) {
+IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *reused, bool nativePlane) {
     if (reused) *reused = false;
     if (!modeLock || !navi33Card || !liveScanoutEnabled || !navi33Scan.known) return kIOReturnUnsupported;
     RNLockGuard guard(modeLock);
     drainArmedDirectScanoutLocked(true);
     if (renderEnabled) {
+        if (nativePlane) ++rendered.nativePlanes;
         // Between the producer's write-unlock and FINISH the new seed
         // is visible but the host pages are not a valid fallback.
         if (rendered.writing(id)) return kIOReturnBusy;
-        const uint32_t target = rendered.take(id, seed);
-        if (target || rendered.hostStale(id, seed)) {
+        const uint32_t target = rendered.take(id, seed, nativePlane);
+        const bool nativeRepeat = nativePlane && rendered.native(rendered.lastSurface) &&
+                                  rendered.lastId == id && rendered.lastSeed == seed;
+        if (target || nativeRepeat || rendered.hostStale(id, seed)) {
+            const IOReturn unavailable = rendered.native(target) || nativeRepeat ? kIOReturnNotReady : kIOReturnBusy;
             // A display-only generation has no authoritative host fallback.
             if (!renderOwner || !canRenderLocked(renderOwner))
-                return kIOReturnBusy;
+                return unavailable;
             if (!target) {
                 uint32_t base = 0;
                 if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnBusy;
                 const int state = refreshNavi33Flip(base);
                 if (state == kScanFailed || !rendered.repeated(id, seed,
-                    state == kScanPending ? navi33Scan.pendingSurface : frontSurface)) return kIOReturnBusy;
+                    state == kScanPending ? navi33Scan.pendingSurface : frontSurface)) return unavailable;
                 if (reused) *reused = true;
                 return kIOReturnSuccess;
             }
@@ -12203,9 +12216,16 @@ void RedNaviProbe::publishNavi33Scan() {
     static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]), "scanout property layout");
     rnPublish(this, "navi33-scan-takeover", n, v, sizeof(v) / sizeof(v[0]));
     if (renderEnabled) {
-        const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked"};
+        const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked",
+                                     "native_ready", "native_presented", "native_latched", "exclusive_enabled",
+                                     "native_planes", "native_requests", "pin_misses"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
-                                   rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u};
+                                   rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
+                                   rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
+                                   renderExclusive ? 1u : 0u, rendered.nativePlanes,
+                                   rendered.nativeRequests, rendered.pinMisses};
+        static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
+                      "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));
     }
     publishNavi33PresentPacing();

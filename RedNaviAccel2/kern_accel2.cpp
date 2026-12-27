@@ -1464,9 +1464,12 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     bool reused = false;
     const bool fullSurfaceDirect = rn_dcn_scanout::isFullSurfaceDirectEligible(sw, sh, sx, sy, rw, rh, width, height);
     if (direct && (packed32Fmt || convert10To8) && fullSurfaceDirect) {
+        const bool nativePlane = rn_dcn_scanout::nativePlane(fullSurfaceDirect, sp, pitch, depthIdx,
+                                                              fmt, width, height);
         const IOReturn present = probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
-            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused, nullptr);
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused,
+            nativePlane ? reinterpret_cast<void *>(rn_dcn_scanout::kPackedBgraPlane) : nullptr);
         // Busy means the probe retained a valid GPU frame because this
         // destination's host copy may be stale. Do not copy or restore it.
         if (present == kIOReturnSuccess || present == kIOReturnBusy) {

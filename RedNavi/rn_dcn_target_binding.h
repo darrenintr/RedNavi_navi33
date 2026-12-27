@@ -84,13 +84,16 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
     out = {};
     if (!modeLock || !client || !client->controlOnly || !client->importTask ||
         current_task() != client->importTask) return kIOReturnNotPermitted;
-    if (!in.iosurface_id || in.reserved || in.format != RN_DCN_TARGET_BGRA8 ||
+    if (!renderExclusive && in.reserved != RN_DCN_TARGET_HOST_VALID) return kIOReturnNotPermitted;
+    if (!in.iosurface_id || in.reserved > RN_DCN_TARGET_HOST_VALID || in.format != RN_DCN_TARGET_BGRA8 ||
         in.width != 1920 || in.height != 1080 || in.pitch != 7680) return kIOReturnBadArgument;
     bool needsPins;
     uint32_t epoch;
     uint64_t maps;
     {
         RNLockGuard guard(modeLock);
+        if (in.reserved == RN_DCN_TARGET_HOST_VALID && client->importTask == displayRoleTask)
+            ++rendered.nativeRequests;
         if (!canRenderLocked(client)) return kIOReturnNotReady;
         if (!directScanout.knows(in.iosurface_id)) return kIOReturnNotFound;
         needsPins = !renderOwner;
@@ -99,7 +102,11 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         if (!needsPins && !rendered.matches(in)) return kIOReturnBadArgument;
     }
     rn_dcn_scanout::BoundTargets::Pin candidate[3] {};
-    if (needsPins && !pinRenderTargets(client->importTask, in, candidate)) return kIOReturnNotReady;
+    if (needsPins && !pinRenderTargets(client->importTask, in, candidate)) {
+        RNLockGuard guard(modeLock);
+        ++rendered.pinMisses;
+        return kIOReturnNotReady;
+    }
     IOReturn rc = kIOReturnNotReady;
     {
         RNLockGuard guard(modeLock);

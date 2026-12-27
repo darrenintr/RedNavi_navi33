@@ -6,9 +6,17 @@
 #include <stdio.h>
 
 static uint32_t capabilities, closes, finishes, epoch = 9, slot = RN_DCN_TARGET_FIRST;
-static int truncate_response;
+static int truncate_response, deny_bridge;
+static unsigned bridge_opens, direct_opens;
 static kern_return_t open_control(io_service_t service, task_t task, uint32_t type, io_connect_t *control) {
-    assert(service == 7 && task == mach_task_self() && type == RN_UC_TYPE_CONTROL);
+    assert(service == 7 && task == mach_task_self());
+    if (type == RN_UC_TYPE_ACCEL_CONTROL) {
+        ++bridge_opens;
+        if (deny_bridge) return kIOReturnUnsupported;
+    } else {
+        assert(type == RN_UC_TYPE_CONTROL);
+        ++direct_opens;
+    }
     *control = 8;
     return 0;
 }
@@ -21,7 +29,8 @@ static kern_return_t dispatch(io_connect_t control, uint32_t op, const void *inp
     } else if (op == RN_UC_DCN_ACQUIRE) {
         assert(len == sizeof(struct rn_uc_dcn_targets) && *size == sizeof(struct rn_uc_dcn_lease));
         const struct rn_uc_dcn_targets *req = input;
-        assert(req->iosurface_id == 17 && req->format == RN_DCN_TARGET_BGRA8 && !req->reserved);
+        assert(req->iosurface_id == 17 && req->format == RN_DCN_TARGET_BGRA8);
+        assert(req->reserved == ((capabilities & RN_CAP_DCN_HOST_TARGETS) ? RN_DCN_TARGET_HOST_VALID : 0));
         assert(req->width == 1920 && req->height == 1080 && req->pitch == 7680);
         assert(req->gpu_va[0] == 111 && req->gpu_va[1] == 222 && req->gpu_va[2] == 333);
         *(struct rn_uc_dcn_lease *)output = (struct rn_uc_dcn_lease){77, slot, epoch};
@@ -76,8 +85,17 @@ int main(void) {
         assert(rn_target_finish(link,ticket,15,1));
         assert(rn_target_finish(link,ticket,0,0));
     }
+    slot = RN_DCN_TARGET_FIRST;
+    assert(!rn_target_begin_native(link,17,va,&ticket));
     rn_target_close(link);
-    assert(closes == 5 && finishes == 6);
+    assert(bridge_opens == 5 && !direct_opens);
+    deny_bridge = 1;
+    capabilities |= RN_CAP_DCN_HOST_TARGETS;
+    link = rn_target_open();
+    assert(link && rn_target_begin_native(link,17,va,&ticket));
+    assert(rn_target_finish(link,ticket,15,1));
+    rn_target_close(link);
+    assert(closes == 6 && finishes == 7 && bridge_opens == 6 && direct_opens == 1);
     puts("DCN target transport role, request layout, lease epoch and finish validation passed");
     return 0;
 }

@@ -5,17 +5,27 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct rn_target_link { io_connect_t control; };
+struct rn_target_link { io_connect_t control; uint32_t caps; };
 _Static_assert(sizeof(struct rn_uc_dcn_targets) == 48, "DCN target request ABI");
 _Static_assert(sizeof(struct rn_target_ticket) == 16, "DCN ticket ABI");
 
 struct rn_target_link *rn_target_open(void) {
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
-    if (!service) return NULL;
+    // Use the accelerator service visible to the compositor. Both opens
+    // produce the same P4 control client and require the same display task.
     io_connect_t conn = MACH_PORT_NULL;
-    kern_return_t rc = IOServiceOpen(service, mach_task_self(), RN_UC_TYPE_CONTROL, &conn);
-    IOObjectRelease(service);
-    if (rc || !conn) return NULL;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
+    if (service) {
+        if (IOServiceOpen(service, mach_task_self(), RN_UC_TYPE_ACCEL_CONTROL, &conn))
+            conn = MACH_PORT_NULL;
+        IOObjectRelease(service);
+    }
+    if (!conn) {
+        service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+        if (!service) return NULL;
+        kern_return_t rc = IOServiceOpen(service, mach_task_self(), RN_UC_TYPE_CONTROL, &conn);
+        IOObjectRelease(service);
+        if (rc || !conn) return NULL;
+    }
     struct rn_uc_caps caps = {0};
     const uint32_t required = RN_CAP_DISPLAY_ROLE_ENFORCED | RN_CAP_DISPLAY_ROLE | RN_CAP_DCN_TARGETS;
     size_t len = sizeof(caps);
@@ -23,17 +33,18 @@ struct rn_target_link *rn_target_open(void) {
     if (!IOConnectCallStructMethod(conn, RN_UC_CAPS, NULL, 0, &caps, &len) &&
         len == sizeof(caps) && (caps.caps & required) == required)
         link = calloc(1, sizeof(*link));
-    if (link) link->control = conn;
+    if (link) { link->control = conn; link->caps = caps.caps; }
     else IOServiceClose(conn);
     return link;
 }
 
-int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+static int begin_target(uint32_t flags, struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                     struct rn_target_ticket *ticket) {
     if (!ticket) return 0;
     *ticket = (struct rn_target_ticket){0};
     if (!link || !id || !addresses) return 0;
-    struct rn_uc_dcn_targets request = {id, 1920, 1080, 7680, RN_DCN_TARGET_BGRA8, 0, {0}};
+    if (flags && !(link->caps & RN_CAP_DCN_HOST_TARGETS)) return 0;
+    struct rn_uc_dcn_targets request = {id, 1920, 1080, 7680, RN_DCN_TARGET_BGRA8, flags, {0}};
     memcpy(request.gpu_va, addresses, sizeof(request.gpu_va));
     struct rn_uc_dcn_lease lease = {0};
     size_t size = sizeof(lease);
@@ -42,6 +53,16 @@ int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *ad
         lease.surface < RN_DCN_TARGET_FIRST || lease.surface >= RN_DCN_TARGET_FIRST + 3) return 0;
     *ticket = (struct rn_target_ticket){lease.token, lease.surface - RN_DCN_TARGET_FIRST, lease.reserved};
     return 1;
+}
+
+int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                    struct rn_target_ticket *ticket) {
+    return begin_target(0, link, id, addresses, ticket);
+}
+
+int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                           struct rn_target_ticket *ticket) {
+    return begin_target(RN_DCN_TARGET_HOST_VALID, link, id, addresses, ticket);
 }
 
 int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket,

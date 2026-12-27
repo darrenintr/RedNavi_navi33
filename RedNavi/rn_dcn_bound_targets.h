@@ -38,6 +38,11 @@ struct BoundTargets {
     uint32_t lastId = 0, lastSeed = 0, lastSurface = 0;
     uint32_t acquired = 0, ready = 0, aborted = 0, refused = 0, presented = 0;
     bool revoked = false;
+    // Native render slots always have an independent, synchronized host
+    // image. Only these completed slots may be displaced before consumption.
+    uint32_t nativePlanes = 0, nativeRequests = 0, pinMisses = 0;
+    uint32_t coherent = 0, nativeReady = 0, nativePresented = 0, nativeLatched = 0;
+    bool native(uint32_t s) const { return (coherent & bit(s)) != 0; }
 
     static bool target(uint32_t s) { return s >= first && s < first + 3; }
     static uint32_t bit(uint32_t s) { return target(s) ? 2u << (s - first) : 0; }
@@ -101,6 +106,7 @@ struct BoundTargets {
         for (auto &p : hostless) if (!p.seed && !p.rejected) p = {};
         // A CPU supersession may still be pending when the control client closes.
         blocked = 0;
+        coherent = 0;
         revoked = false;
     }
     bool writing(uint32_t id) const {
@@ -110,15 +116,21 @@ struct BoundTargets {
     bool begin(const rn_uc_dcn_targets &req, uint32_t front, uint32_t pending, rn_uc_dcn_lease &out) {
         const RenderRequest pass {req.iosurface_id, epoch, req.width, req.height, req.pitch,
                                   true, req.format == RN_DCN_TARGET_BGRA8, true, true};
-        if (revoked || req.reserved || !matches(req) || !pass.eligible()) return false;
+        const bool host = req.reserved == RN_DCN_TARGET_HOST_VALID;
+        if (revoked || (!host && req.reserved) || !matches(req) || !pass.eligible()) return false;
         if (writing(req.iosurface_id)) return false;
         auto *state = entry(req.iosurface_id);
-        if (!state || state->waiting) { ++refused; return false; }
-        uint32_t busy = bit(front) | bit(pending) | blocked | pool.reservedMask();
+        if ((!host && !state) || (state && state->waiting)) { ++refused; return false; }
+        uint32_t busy = bit(front) | bit(pending) | blocked | (pool.reservedMask() & ~coherent);
         for (unsigned i = 0; i < 3; ++i) if (leases[i]) busy |= 2u << i;
         auto lease = pool.begin(pass, busy);
         if (!lease) { ++refused; return false; }
-        state->id = req.iosurface_id;
+        const uint32_t mask = 1u << lease.slot;
+        if (host) coherent |= mask;
+        else {
+            coherent &= ~mask;
+            state->id = req.iosurface_id;
+        }
         leases[lease.slot - 1] = lease;
         writingId[lease.slot - 1] = req.iosurface_id;
         if (lastSurface == first + lease.slot - 1) lastSurface = 0;
@@ -134,7 +146,12 @@ struct BoundTargets {
         const bool accepted = pool.finish(lease, f.seed, publish);
         lease = {};
         uint32_t &id = writingId[f.surface - first];
-        if (accepted && publish) {
+        if (native(f.surface)) {
+            // No hostless entry for a native publication. Even after a mode
+            // transition the consumer can present the real IOSurface.
+            if (accepted && publish) { ++ready; ++nativeReady; }
+            else ++aborted;
+        } else if (accepted && publish) {
             *entry(id) = {id, f.seed, 0, true};
             ++ready;
         } else {
@@ -148,14 +165,16 @@ struct BoundTargets {
         id = 0;
         return !f.ready || (accepted && publish);
     }
-    uint32_t take(uint32_t id, uint32_t seed) {
+    uint32_t take(uint32_t id, uint32_t seed, bool eligiblePlane = true) {
+        if (!eligiblePlane) return 0;
         pool.observe(id);
         const uint32_t slot = pool.take(id, seed);
-        if (slot) entry(id)->waiting = false;
+        if (slot && !(coherent & (1u << slot))) entry(id)->waiting = false;
         return slot ? first + slot - 1 : 0;
     }
     void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
         lastId = id; lastSeed = seed; lastSurface = surface;
+        if (native(surface)) ++nativePresented;
         ++presented;
     }
     bool hostStale(uint32_t id, uint32_t seed) const {
@@ -167,6 +186,7 @@ struct BoundTargets {
     bool repeated(uint32_t id, uint32_t seed, uint32_t actual) const {
         if (!target(actual) || actual != lastSurface || !id || id != lastId || seed != lastSeed) return false;
         if (writing(id)) return false;
+        if (native(actual)) return true;
         for (const auto &p : hostless) if (p.id == id) return p.seed == seed && !p.waiting;
         return false;
     }

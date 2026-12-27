@@ -1,25 +1,27 @@
 # Navi 33 的 rn-m2v 桌面輸出
 
-這份實作針對 RX 7600（1002:7480）。現有桌面可繼續使用 CPU 掃描輸出。實體 DCN 路徑預設關閉。主機測試使用真正的 IOSurface，並以測試替身模擬 GPU 和顯示服務。
+這份實作針對 RX 7600（1002:7480）。現有桌面可繼續使用 CPU 掃描輸出。一般建置預設關閉 DCN 目標池。測試建置可啟用原生 WindowServer 路徑。它直接掃描 GPU 繪製的 VRAM，另保留一份完整 IOSurface 給截圖、其他讀者和 CPU 回退。
 
 ## 建置和相依性
 
 | 目標 | 包含內容 | 與既有驅動的關係 |
 | --- | --- | --- |
 | `make mtl-m2v` | 共用影像、待完成版本、局部回寫、同佇列交接與桌面 VCN | 沿用既有 Accel2／P4 的 CPU 輸出。桌面及通用探測版均不引入 DCN 傳輸庫 |
-| `make mtl-m2v-p0 RN_OUT_SUFFIX=-p0` | 另在桌面套件加入 `librn_targets.dylib` 和 `RNMetalDCNTargets`。保留 VCN | 只在核心提供新能力且合成器主動授權時可直接顯示。輸出在 `build/Release-p0/m2v-p0/unsigned` |
+| `make mtl-m2v-p0 RN_OUT_SUFFIX=-p0` | 另在桌面套件加入 `librn_targets.dylib` 和 `RNMetalDCNTargets`。保留 VCN | 需有新版核心、已核實的顯示角色及符合條件的 Metal 輸出。輸出在 `build/Release-p0/m2v-p0/unsigned` |
 | `make mtl-m2v-fsr314` | FX314 專用候選版 | 該配方獨立建置，沒有 VCN 或 DCN 傳輸庫。分段提交與插幀均保留正常發布順序 |
 
-外置來源由 `RN_M2V_DIR` 指定，預設為同層 `../rn-m2v`。保留其固定的上游版本與授權邊界。每次變更來源後要重新建置整對套件，核對來源清單、runtime 匯出、子程式庫和 Info.plist。P0 目標只產生未簽署候選版，不能直接安裝。需要簽署時，由部署流程以 `RN_M2V_DCN_TARGETS=1` 呼叫 `tools/rn_m2v_build.sh`，指定外置來源、獨立輸出路徑和簽署參數 `1`。沿用 AMFIAnchor 完整憑證鏈，先簽所有巢狀 dylib 再簽套件。本次沒有安裝、重啟、修改 EFI 或切換顯示。
+外置來源由 `RN_M2V_DIR` 指定，預設為同層 `../rn-m2v`。保留其固定的上游版本與授權邊界。每次變更來源後要重新建置整對套件，核對來源清單、runtime 匯出、子程式庫和 Info.plist。P0 目標只產生未簽署候選版，不能直接安裝。需要簽署時，由部署流程以 `RN_M2V_DCN_TARGETS=1` 呼叫 `tools/rn_m2v_build.sh`，指定外置來源、獨立輸出路徑和簽署參數 `1`。沿用 AMFIAnchor 完整憑證鏈，先簽所有巢狀 dylib 再簽套件。同時設定 `RN_M2V_INTEGRATED_FX=1` 可把已建好的 FSR 3.1.4 物件連至桌面套件。通用探測版仍使用獨立的預設 runtime，沒有顯示傳輸或 FX。
 
 ## 直接渲染至 DCN
 
-1. [P4](../../RedNavi/kern_probe.cpp) 需要符合桌面韌體設定的 Navi 33 建置、現有原生模式與 CPU flip 能力。新增的 `rednavi_navi33_render_targets=1` 預設關閉。Accel2 沿用既有的顯示擁有者登記、完整表面條件與 ID／seed 呈現協議，並在 Busy 時保留上一幀。舊 P4 沒有 `RN_CAP_DCN_TARGETS`，會維持主機路徑。
-2. 只有桌面配方識別的系統合成器會掛接目標池。[傳輸庫](../../RedNaviDisplay/rn_target_transport.c) 必須取得由核心核實的顯示角色。初次遇到的目的地照常呈現。上一幀曾被顯示、大小相同或使用 render-target usage 都不足以授權。
-3. 合成器須為這一次最終繪製呼叫外置 `plugin/target_output.h` 的 `rnFinalEncoder:contract:`，同時保證 `displayOnly`、`noOtherReaders` 和 `unmodifiedOutput`。限單一 BGRA8 1920×1080、列距 7680、完整 clear／store、無別名、裁切、縮放、轉換、截圖或插幀。後續要給主機讀取之前必須完整重畫。未確認原生 WindowServer 會提供此私有承諾，單靠更換套件或啟動參數不會使一般繪製自動走零拷貝。
+1. [P4](../../RedNavi/kern_probe.cpp) 使用 Navi 33 桌面韌體、原生顯示模式和 CPU 翻頁。`NAVI33_NATIVE_DCN=1` 令測試版預設只接受有完整主機副本的目標。開機參數 `rednavi_navi33_render_targets=0` 明確停用，值 2 只允許有主機副本的路徑，值 1 另允許私有的獨佔輸出。舊 P4 未宣告 `RN_CAP_DCN_HOST_TARGETS` 時，原生編碼器保留一般繪製。
+2. 桌面配方辨識系統 WindowServer 的實際執行檔，才將目標池掛到 Metal 裝置。[傳輸庫](../../RedNaviDisplay/rn_target_transport.c) 優先在 Accel2 開啟控制連線。P4 要求呼叫者是 Accel2 登記的顯示管線任務。Accel2 只為完整、無轉換、深度索引 0、1920×1080、每行 7680 bytes 的 BGRA 平面發出確認。首次看到的目的地走 CPU 路徑。每次呈現都重新檢查平面、IOSurface ID 和解鎖 seed。
+3. 原生 WindowServer 使用標準 `renderCommandEncoderWithDescriptor:`，無須呼叫外置私有介面。第一個編碼器的單一 BGRA8 輸出必須完整清除並儲存。允許以清除實作 DontCare。LOAD、裁切、縮放、解析、轉換、實際啟用 FX 或插幀的裝置不符合資格。若出現額外讀者、其他編碼器或無法直接回寫，先把內容寫回原有紋理，等 GPU 退休再取消租約。
+   - 合格幀在同一筆提交把渲染槽直接回寫至匯入的主機頁面一次，每幀 8,294,400 bytes。原有 GPU 鏡像及局部回寫基準失效，下一個讀者等候這一代完成並重新匯入。DCN 掃描同一塊 VRAM，省去 CPU 經 BAR 複製至掃描槽。這不代表所有 PCIe 傳輸都已消除。
+   - 只有另行實作的合成器能用 `rnFinalEncoder:contract:` 同時保證 `displayOnly`、`noOtherReaders` 和 `unmodifiedOutput`，從而略過主機回寫。WindowServer 不能靠表面名稱或尺寸取得此資格。
 4. 重用 `rn_m2v_target_new` 配置三個可原地繪製的 Private VRAM 目標。[核心登記](../../RedNavi/rn_dcn_target_binding.h) 只從同一任務的唯一工作 VM 查找實際 BO、映射偏移、連續範圍、對齊和所有權。GPU 虛擬位址只用於查詢。核心固定 BO，DCN 僅接收解出的 VRAM 位址。任一目標解除映射、工作連線結束或權限失效會撤銷綁定。
-5. [租約](../../RedNavi/rn_dcn_bound_targets.h) 4 至 6 和 CPU 槽 1 至 3 分開。新 ACQUIRE 請求長度為 48 bytes，lease.reserved 回傳 epoch，FINISH.reserved 必須為零。GPU 完成、實際 IOSurface 解鎖後才交付 READY。Accel2 對上正確 seed 才能呈現。仍在掃描、等待切換、已排定、被較新請求取代但未確認釋放、尚未消費或仍有 GPU 寫入的目標都不能重用。
-6. 無權、舊版、忙碌或格式不合時，正常編碼原畫面。GPU 已完成但交付失敗時，由獨立佇列完整讀回 8,294,400 bytes，寫回並重新解鎖後才交給 CPU。無法確認完成或回復失敗會回報錯誤並停用該池。模式切換和休眠撤銷舊代次。連線結束時需確認已離開掃描才能解釘。核心按目的地保留尚無有效主機畫面的 seed，32 筆用盡時拒絕新的直接目的地。
+5. [租約](../../RedNavi/rn_dcn_bound_targets.h) 4 至 6 和 CPU 槽 1 至 3 分開。新 ACQUIRE 請求長度為 48 bytes，lease.reserved 回傳 epoch，FINISH.reserved 必須為零。GPU 完成、實際 IOSurface 解鎖後才交付 READY。Accel2 對上正確 seed 才能呈現。仍在掃描、等待切換、已排定、被較新請求取代但未確認釋放或仍有 GPU 寫入的目標都不能重用。未消費的獨佔輸出也要保留。只有附帶完整主機畫面的 READY 幀可在未消費時被取代。
+6. 無權、舊版、忙碌或格式不合時，正常編碼原畫面。原生路徑交付失敗時使用同次提交已寫好的主機畫面。獨佔路徑在 GPU 已完成但交付失敗時，由獨立佇列完整讀回 8,294,400 bytes，寫回並重新解鎖後才交給 CPU。無法確認完成或回復失敗會回報錯誤並停用該池。模式切換和休眠撤銷舊代次。連線結束時需確認已離開掃描才能解釘。核心按目的地保留尚無有效主機畫面的 seed，32 筆用盡時拒絕新的直接目的地。
 
 ## 共用影像、局部回寫與交接
 
@@ -32,6 +34,10 @@
 
 `make test` 包含核心狀態機與 macOS 傳輸 ABI 測試。設有外置配方的 macOS 主機也會執行 `make test-m2v-p0`，以真實 IOSurface 驗證資格選擇、失敗、整幅回復和交接。主機測試不向實機提交顯示工作。
 
-`rn_m2v_ws_compositor BUNDLE --p0` 是需在獨立測試環境顯式執行的離屏 GPU 測試。傳入通用探測版套件的絕對路徑。測試驗證整幅綠底、右下角 576×360 紅區、第二個包裝讀取佇列上的藍色畫面和主機恢復。這次只編譯了此測試。既有[原地目標離屏驗證](direct-scanout.md)另有獨立紀錄。
+`rn_m2v_ws_compositor BUNDLE --p0` 是需在獨立測試環境顯式執行的離屏 GPU 測試。傳入通用探測版套件的絕對路徑。測試驗證整幅綠底、右下角 576×360 紅區、第二個包裝讀取佇列上的藍色畫面和主機恢復。既有[原地目標離屏驗證](direct-scanout.md)另有獨立紀錄。
 
 `rnOutputUsage:` 和 pacing 的 `region_exports`、`region_bytes`、`local_outputs`、`chained` 反映編碼選擇與邏輯位元組數。核心的 `navi33-render-targets` 依序記錄取得、完成、取消、拒絕、提交呈現和撤銷狀態。實體驗收仍須另核對 DCN latch、回退、GPU 傳輸、主機與 CPU 寫入量和實際畫面。實機工作需保留 SSH、獨立顯示和復原 EFI。
+
+外置測試 `tests/native_output.m` 使用 RX 7600 真實 GPU、標準編碼器和 IOSurface，只有顯示連線使用測試替身。依序驗證槽忙碌、完整繪製、追加編碼、交付拒絕及恢復，逐像素檢查主機與下一個 GPU 讀者。這項測試無法驗證 DCN。
+
+重啟後先確認載入的 P4、Accel2 及 WindowServer 所用的 Metal 映像 UUID。以同一段動畫前後的 `navi33-render-targets` 計數差值判讀。`native_planes` 是 Accel2 確認過的平面，`native_requests` 是合成器要求的租約，`pin_misses` 記錄 VM 或實體頁驗證失敗。`native_ready` 代表 GPU 完成並解鎖，`native_presented` 代表提交翻頁。只有 `native_latched` 增加才證明 DCN 已鎖存這類目標。另核對 Accel2 的 `rednavi-accel2-dcn-flips`、`rednavi-accel2-cpu-flips` 和佇列停滯計數。

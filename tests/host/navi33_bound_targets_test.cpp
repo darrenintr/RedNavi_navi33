@@ -25,6 +25,42 @@ int main() {
         targets.pins[i] = {int(i),req.gpu_va[i],base + i * span};
     }
     assert(targets.distinct(targets.pins));
+    assert(nativePlane(true,7680,7680,0,kPackedBgraPlane,1920,1080));
+    assert(!nativePlane(false,7680,7680,0,kPackedBgraPlane,1920,1080));
+    assert(!nativePlane(true,8192,7680,0,kPackedBgraPlane,1920,1080));
+    assert(!nativePlane(true,7680,7680,0,0x6c313072u,1920,1080));
+    assert(!nativePlane(true,7680,7680,1,kPackedBgraPlane,1920,1080));
+    {
+        auto native = targets;
+        auto pass = req;
+        pass.reserved = RN_DCN_TARGET_HOST_VALID;
+        rn_uc_dcn_lease lease{}, next{};
+        assert(!native.take(11,1,false) && !native.begin(pass,4,5,lease));
+        assert(!native.take(11,1,true) && native.begin(pass,4,5,lease));
+        assert(lease.surface == 6 && native.native(6) && !native.begin(pass,4,5,next));
+        assert(!native.take(11,2));
+        assert(native.finish({lease.token,6,2,1,0},true));
+        assert(!native.take(11,2,false) && !native.hostStale(11,2));
+        assert(native.take(11,2,true) == 6);
+        native.didPresent(11,2,6);
+        assert(native.nativeReady == 1 && native.nativePresented == 1);
+        assert(native.repeated(11,2,6) && !native.repeated(11,2,1));
+        native.supersede(4);
+        assert(!native.begin(pass,6,5,next));
+        native.latched();
+        for (uint32_t seed = 3; seed < 70; ++seed) {
+            assert(native.begin(pass,6,5,next) && next.surface == 4);
+            assert(!native.repeated(11,2,6));
+            assert(native.finish({next.token,4,seed,1,0},true));
+            assert(!native.hostStale(11,seed));
+        }
+        assert(!native.take(11,68) && native.take(11,69) == 4);
+        assert(native.begin(pass,6,4,next) && next.surface == 5);
+        native.invalidate();
+        assert(!native.finish({next.token,5,70,1,0},true) && !native.hostStale(11,70));
+        native.unbind();
+        assert(!native.native(4) && !native.native(5) && !native.native(6));
+    }
     assert(!targets.overlaps(0, start));
     assert(!targets.overlaps(start + targets.bytes, span - targets.bytes));
     assert(targets.overlaps(start - 1, 2));

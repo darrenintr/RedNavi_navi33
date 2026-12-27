@@ -3,6 +3,15 @@
 
 namespace rn_dcn_scanout {
 
+// Fourth argument of rednavi-dcn-present-surface. The display pipe, not
+// the producer, confirms the actual plane layout at every transaction.
+constexpr uintptr_t kPackedBgraPlane = 0x42475241u;
+inline bool nativePlane(bool whole, uint64_t sourcePitch, uint64_t pitch, uint64_t depth,
+                        uint32_t format, uint64_t width, uint64_t height) {
+    return whole && !depth && format == kPackedBgraPlane && sourcePitch == 7680 &&
+           pitch == 7680 && width == 1920 && height == 1080;
+}
+
 // Surface numbers 1 to kMaxSlots name the reserved VRAM buffers. Surface 0 is
 // owned by the framebuffer. The caller serializes changes with DCN flips.
 //

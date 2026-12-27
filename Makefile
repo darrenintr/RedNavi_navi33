@@ -229,6 +229,9 @@ P4_FLAGS := $(OUT)/.navi33-p4-flags
 # Keep debug symbols, but optimize the P4 probe in every configuration.
 # At -O0 its start() frame alone exceeds the 16 KiB x86_64 kernel stack.
 P4_PROBE_FLAGS := -Os -Wframe-larger-than=2048 -Werror=frame-larger-than
+ifeq ($(NAVI33_NATIVE_DCN),1)
+P4_PROBE_FLAGS += -DRN_ENABLE_NAVI33_NATIVE_DCN
+endif
 .PHONY: force-navi33-p4-flags
 force-navi33-p4-flags:
 
