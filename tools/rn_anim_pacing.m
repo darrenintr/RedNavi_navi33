@@ -58,6 +58,8 @@ typedef struct {
     uint64_t govTransitions, govTier, govTargetMhz;
     BOOL pacingValid;
     uint64_t pacingVblanks, pacingNewFrames, pacingRepeat1, pacingRepeat2, pacingRepeat3Plus, pacingMaxRepeat;
+    BOOL cpuCopyValid;
+    uint64_t cpuFlips, cpuWritten, cpuSkipped;
 } KernelSample;
 
 static uint64_t nowNs(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
@@ -109,6 +111,10 @@ static KernelSample sampleKernel(void) {
         s.pacingRepeat2 = dictU64(pacing, @"repeat_2");
         s.pacingRepeat3Plus = dictU64(pacing, @"repeat_3_plus");
         s.pacingMaxRepeat = dictU64(pacing, @"max_repeat");
+        s.cpuCopyValid = pacing[@"cpu_flips"] && pacing[@"cpu_written_bytes"] && pacing[@"cpu_skipped_bytes"];
+        s.cpuFlips = dictU64(pacing, @"cpu_flips");
+        s.cpuWritten = dictU64(pacing, @"cpu_written_bytes");
+        s.cpuSkipped = dictU64(pacing, @"cpu_skipped_bytes");
     }
     return s;
 }
@@ -159,6 +165,14 @@ static void reportKernel(KernelSample a, KernelSample b) {
         const uint64_t r1 = b.pacingRepeat1 - a.pacingRepeat1, r2 = b.pacingRepeat2 - a.pacingRepeat2, r3 = b.pacingRepeat3Plus - a.pacingRepeat3Plus;
         printf("kernel: %llu vblanks, %llu flip request generation changes, repeat buckets 1/2/3+: %llu/%llu/%llu, max counted repeat %llu\n",
                vblanks, fresh, r1, r2, r3, b.pacingMaxRepeat);
+    }
+    if (a.cpuCopyValid && b.cpuCopyValid && b.cpuFlips > a.cpuFlips &&
+        b.cpuWritten >= a.cpuWritten && b.cpuSkipped >= a.cpuSkipped) {
+        const uint64_t flips = b.cpuFlips - a.cpuFlips;
+        const uint64_t written = b.cpuWritten - a.cpuWritten, skipped = b.cpuSkipped - a.cpuSkipped;
+        printf("kernel: %llu CPU flip requests, %.2f MiB written/request, %.2f%% of visible bytes skipped\n",
+               flips, (double)written / flips / 1048576.0,
+               written + skipped ? 100.0 * skipped / (written + skipped) : 0.0);
     }
 }
 

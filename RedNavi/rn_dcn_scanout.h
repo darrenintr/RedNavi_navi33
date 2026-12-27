@@ -170,6 +170,15 @@ public:
         return best;
     }
 
+    // A destination rendered directly must survive until the consumer has
+    // matched its published seed, even if a later frame acquires first.
+    uint32_t reservedMask() const {
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < count; ++i)
+            if (slots[i].token) mask |= 1u << (i + 1);
+        return mask;
+    }
+
     void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
         presentedId = id;
         presentedSeed = seed;
@@ -211,6 +220,101 @@ inline uint32_t busyMask(uint32_t inUse, uint32_t pending, uint32_t armed = 0) {
     if (pending) mask |= 1u << pending;
     if (armed) mask |= 1u << armed;
     return mask;
+}
+
+struct CpuScanoutSlot {
+    uint32_t slot;   // 1..Queue::kMaxSlots (0 when unavailable)
+    uint32_t gen;    // Probe scanout generation (guards against modeset/takeover mid-copy)
+    uint64_t phys;   // Host physical BAR0 address of the inactive VRAM slot
+    uint64_t bytes;  // Active byte size of the slot for the current display mode
+};
+
+// Optional third argument to cpu-acquire. Older probes ignore it and leave
+// exclusive false. Keep CpuScanoutSlot unchanged for mixed kext versions.
+struct CpuScanoutLayout {
+    uint32_t width, height;
+    uint64_t pitch, depth;
+    bool exclusive;
+
+    bool matches(uint32_t w, uint32_t h, uint32_t p, uint32_t d) const {
+        return width == w && height == h && pitch == p && depth == d;
+    }
+};
+
+// Invalidation prevents presentation but cannot stop a CPU store already
+// executing outside modeLock. Keep the slot busy until flip or cancellation.
+// Older Accel2 clients cannot cancel after a mapping failure. Preserve their
+// previous replace-on-acquire behavior and never grant them partial copies.
+class CpuWriter {
+    uint32_t slot = 0, generation = 1, acquired = 0;
+    bool tracked = false;
+    bool exposed = false;
+public:
+    uint32_t busy() const { return tracked ? slot : 0; }
+    void invalidate() { ++generation; }
+
+    bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout) {
+        if (busy() || !out.slot || out.slot > Queue::kMaxSlots) return false;
+        slot = out.slot;
+        out.gen = acquired = generation;
+        tracked = layout != nullptr;
+        if (layout) layout->exclusive = !exposed;
+        return true;
+    }
+
+    bool expose(uint32_t surface) {
+        if (!surface || surface > Queue::kMaxSlots || surface == busy()) return false;
+        exposed = true;
+        return true;
+    }
+
+    bool finish(const CpuScanoutSlot &in, uint64_t skipped = 0) {
+        if (!slot || slot != in.slot || acquired != in.gen) return false;
+        slot = 0;
+        const bool valid = acquired == generation && (!skipped || (tracked && !exposed));
+        tracked = false;
+        return valid;
+    }
+};
+
+// Intervals between successful, non-reused requests from either producer.
+// A request can still be superseded before DCN latches it.
+struct SubmitStats {
+    uint64_t lastNs = 0;
+    uint32_t buckets[5] {};
+    uint32_t maxUs = 0;
+    uint64_t cpuFlips = 0, cpuWritten = 0, cpuSkipped = 0;
+
+    void record(uint64_t nowNs) {
+        const uint64_t prev = lastNs;
+        lastNs = nowNs;
+        if (!prev || nowNs <= prev || nowNs - prev > 50000000ull) return;
+        const uint64_t dt = nowNs - prev;
+        const uint32_t us = static_cast<uint32_t>(dt / 1000);
+        if (us > maxUs) maxUs = us;
+        ++buckets[dt <= 10500000 ? 0 : dt <= 12000000 ? 1 : dt <= 16700000 ? 2 : dt <= 25000000 ? 3 : 4];
+    }
+
+    void recordCpu(uint64_t nowNs, uint64_t visible, uint64_t skipped) {
+        record(nowNs);
+        ++cpuFlips;
+        cpuWritten += visible - skipped;
+        cpuSkipped += skipped;
+    }
+};
+
+// Pick an inactive scanout slot in 1..count whose bit is not set in `busy`
+// (bit s corresponds to surface s). Rotates round-robin after `lastSlot`.
+// Returns 0 when all slots are busy or count == 0.
+inline uint32_t pickCpuSlot(unsigned count, uint32_t busy, uint32_t lastSlot) {
+    if (count > Queue::kMaxSlots) count = Queue::kMaxSlots;
+    if (!count) return 0;
+    const unsigned start = (lastSlot >= 1u && lastSlot <= count) ? (lastSlot % count) : 0u;
+    for (unsigned i = 0; i < count; i++) {
+        const uint32_t candidate = ((start + i) % count) + 1u;
+        if (!(busy & (1u << candidate))) return candidate;
+    }
+    return 0;
 }
 
 // A known GPU destination may have stale host pixels after skipped readback.

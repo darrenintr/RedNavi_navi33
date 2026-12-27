@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "rn_dcn_bound_targets.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace rn_dcn_scanout;
+int main() {
+    static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
+    BoundTargets targets;
+    targets.init();
+    uint64_t off = 0;
+    const uint64_t base = 0x20000000, start = 0x100000, span = 1u << 24;
+    assert(targets.bounds(start + 4096, start, span, 4096, span + 4096, base, off));
+    assert(off == base + 8192);
+    assert(!targets.bounds(start - 1, start, span, 0, span, base, off));
+    assert(!targets.bounds(start + 1, start, span, 0, span, base, off));
+    assert(!targets.bounds(start, start, span, 1, span, base, off));
+    assert(!targets.bounds(start, start, span, 0, span, UINT64_MAX - 3, off));
+    assert(!targets.bounds(start + span - targets.bytes + 1, start, span, 0, span, base, off));
+    assert(!targets.bounds(UINT64_MAX, start, span, 0, span, base, off));
+    assert(!targets.bounds(start, start, targets.bytes - 1, 0, span, base, off));
+    rn_uc_dcn_targets req {11,1920,1080,7680,RN_DCN_TARGET_BGRA8,0,{}};
+    for (unsigned i = 0; i < 3; ++i) {
+        req.gpu_va[i] = start + i * span;
+        targets.pins[i] = {int(i),req.gpu_va[i],base + i * span};
+    }
+    assert(targets.distinct(targets.pins));
+    assert(!targets.overlaps(0, start));
+    assert(!targets.overlaps(start + targets.bytes, span - targets.bytes));
+    assert(targets.overlaps(start - 1, 2));
+    assert(targets.overlaps(start + targets.bytes - 1, 1));
+    assert(targets.overlaps(0, UINT64_MAX));
+    assert(!targets.overlaps(UINT64_MAX, 1));
+    targets.supersede(2);
+    targets.supersede(3);
+    targets.supersede(5);
+    assert(targets.blockedCpu == busyMask(2,3) && targets.blocked == targets.bit(5));
+    targets.latched();
+    assert(!targets.blockedCpu && !targets.blocked);
+    auto temp = targets.pins[1];
+    targets.pins[1].off = targets.pins[0].off + targets.bytes - 256;
+    assert(!targets.distinct(targets.pins));
+    targets.pins[1] = temp;
+    rn_uc_dcn_lease a{}, b{}, c{};
+    assert(!targets.begin(req,0,0,a)); // unknown destination
+    assert(!targets.take(req.iosurface_id,1));
+    auto wrong = req;
+    wrong.gpu_va[2] += 4096;
+    assert(!targets.begin(wrong,0,0,a));
+    wrong = req;
+    wrong.format = 0;
+    assert(!targets.begin(wrong,0,0,a));
+    assert(targets.begin(req,4,5,a) && a.surface == 6);
+    assert(!targets.finish({a.token,6,2,RN_DCN_FINISH_PENDING_GPU,0},true));
+    assert(!targets.finish({a.token + 1,6,2,1,0},true));
+    assert(!targets.take(11,2)); // never present in-flight work
+    assert(targets.finish({a.token,6,2,1,0},true));
+    assert(!targets.begin(req,4,5,b)); // ready but not consumed
+    assert(!targets.begin(req,0,0,b)); // no second READY for the same destination
+    assert(!targets.take(11,3) && targets.take(11,2) == 6);
+    targets.didPresent(11,2,6);
+    assert(targets.repeated(11,2,6) && !targets.repeated(11,3,6));
+    // Direct A -> CPU B -> old A must neither report reuse nor copy stale pages.
+    assert(!targets.repeated(11,2,1) && targets.hostStale(11,2));
+    assert(!targets.hostStale(11,3));
+    targets.blocked = targets.bit(4);
+    assert(!targets.begin(req,5,6,b));
+    targets.blocked = 0;
+    assert(targets.begin(req,5,6,b) && b.surface == 4);
+    assert(targets.writing(11) && !targets.repeated(11,2,6)); // new producer in flight
+    targets.invalidate();
+    assert(!targets.finish({b.token,4,3,1,0},true)); // GPU retired in a new mode
+    assert(!targets.take(11,3));
+    assert(targets.hostStale(11,3) && !targets.hostStale(11,4)); // until repair unlock
+    targets.blocked = 0;
+    assert(targets.begin(req,5,6,c) && c.token != b.token);
+    assert(!targets.finish({b.token,4,3,0,0},true));
+    assert(targets.finish({c.token,4,0,0,0},true));
+    assert(targets.begin(req,0,0,c));
+    assert(!targets.finish({c.token,c.surface,5,1,0},false)); // display role revoked
+    // One unchanged hostless generation must survive arbitrary traffic
+    // from another destination, even across mode invalidation.
+    uint32_t front = 0;
+    auto draw = [&](uint32_t id, uint32_t seed) {
+        req.iosurface_id = id;
+        rn_uc_dcn_lease ticket {};
+        targets.take(id, 0);
+        if (!targets.begin(req, front, 0, ticket)) return false;
+        assert(!targets.begin(req, front, 0, c));
+        assert(targets.finish({ticket.token,ticket.surface,seed,1,0},true));
+        front = targets.take(id,seed);
+        assert(front == ticket.surface);
+        targets.didPresent(id,seed,front);
+        return true;
+    };
+    for (uint32_t i=0;i<96;i++) {
+        assert(draw(12,i+1));
+        assert(targets.hostStale(11,2));
+    }
+    for (uint32_t id=13;id<43;id++) assert(draw(id,1));
+    assert(!draw(43,1) && targets.hostStale(11,2));
+    assert(draw(12,98));
+    targets.supersede(2);
+    targets.unbind();
+    assert(targets.blockedCpu == busyMask(2,0));
+    assert(targets.hostStale(11,2) && targets.hostStale(12,98));
+    assert(!targets.writing(11) && !targets.matches(req));
+    targets.revoked = true;
+    assert(!targets.begin(req,0,0,c));
+    std::puts("Navi 33 mapped render targets: bounds, leases, generation and CPU fallback passed");
+}

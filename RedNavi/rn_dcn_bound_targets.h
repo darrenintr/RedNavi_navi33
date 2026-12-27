@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+#include "rn_dcn_render_target.h"
+#include "rn_uapi.h"
+
+namespace rn_dcn_scanout {
+
+// The CPU slots retain their original addresses and numbers 1..3. These
+// separate scanout-only targets are linear ranges inside pinned private BOs.
+struct BoundTargets {
+    static constexpr uint32_t first = RN_DCN_TARGET_FIRST;
+    static constexpr uint64_t bytes = 7680ull * 1080u;
+    struct Pin {
+        int bo = -1;
+        uint64_t va = 0, off = 0;
+    };
+    Pin pins[3] {};
+    RenderTargets pool;
+    RenderLease leases[3] {};
+    uint32_t writingId[3] {};
+    // Remember published hostless generations independently of the current
+    // front. A CPU flip to B does not make the old host pages of A readable.
+    struct Published { uint32_t id, seed, rejected; bool waiting; };
+    Published hostless[32] {};
+    // Reserve one entry per destination before encoding. Never evict A
+    // because B was updated often. Exhaustion means ordinary host rendering.
+    Published *entry(uint32_t id) {
+        Published *empty = nullptr;
+        for (auto &p : hostless) {
+            if (p.id == id) return &p;
+            if (!p.id && !empty) empty = &p;
+        }
+        return empty;
+    }
+    uint32_t epoch = 1;
+    uint32_t blocked = 0; // submitted and superseded before latch confirmation
+    uint32_t blockedCpu = 0; // includes CPU flips superseded by private targets
+    uint32_t lastId = 0, lastSeed = 0, lastSurface = 0;
+    uint32_t acquired = 0, ready = 0, aborted = 0, refused = 0, presented = 0;
+    bool revoked = false;
+
+    static bool target(uint32_t s) { return s >= first && s < first + 3; }
+    static uint32_t bit(uint32_t s) { return target(s) ? 2u << (s - first) : 0; }
+    void supersede(uint32_t surface) {
+        blocked |= bit(surface);
+        if (surface >= 1 && surface <= 3) blockedCpu |= 1u << surface;
+    }
+    void latched() { blocked = blockedCpu = 0; }
+    bool overlaps(uint64_t va, uint64_t length) const {
+        if (!length) return false;
+        for (const auto &pin : pins) {
+            if (pin.bo < 0) continue;
+            if (va >= pin.va ? va - pin.va < bytes : pin.va - va < length) return true;
+        }
+        return false;
+    }
+    static bool bounds(uint64_t address, uint64_t va, uint64_t length, uint64_t offset,
+                       uint64_t size, uint64_t vram, uint64_t &out) {
+        if (!address || address < va || length < bytes || address - va > length - bytes ||
+            offset > size || length > size - offset || vram > UINT64_MAX - size) return false;
+        out = vram + offset + (address - va);
+        return out && !(out & 255u);
+    }
+    static bool distinct(const Pin (&p)[3]) {
+        for (unsigned i = 0; i < 3; ++i) {
+            if (p[i].bo < 0 || !p[i].off || p[i].off > UINT64_MAX - bytes) return false;
+            for (unsigned j = 0; j < i; ++j) {
+                if (p[i].off < p[j].off + bytes && p[j].off < p[i].off + bytes) return false;
+            }
+        }
+        return true;
+    }
+    bool matches(const rn_uc_dcn_targets &req) const {
+        for (unsigned i = 0; i < 3; ++i) if (req.gpu_va[i] != pins[i].va) return false;
+        return true;
+    }
+    void init() { pool.configure(epoch, busyMask(1,2,3), 0); }
+    // Do not reissue an outstanding GPU destination through a modeset. Old
+    // completions cancel their own token and force the producer to materialize.
+    void invalidate() {
+        if (!++epoch) ++epoch;
+        lastSurface = 0;
+        for (auto &p : hostless) p.waiting = false;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (leases[i]) {
+                pool.finish(leases[i], 0, false);
+                blocked |= 2u << i;
+            }
+        }
+        pool.configure(epoch, busyMask(1,2,3), 0);
+    }
+    // Unbinding does not regenerate host bytes. Keep stale generations and
+    // the monotonic token counter even if the display service reconnects.
+    void unbind() {
+        invalidate();
+        for (unsigned i = 0; i < 3; ++i) {
+            pins[i] = {};
+            leases[i] = {};
+            writingId[i] = 0;
+        }
+        for (auto &p : hostless) if (!p.seed && !p.rejected) p = {};
+        // A CPU supersession may still be pending when the control client closes.
+        blocked = 0;
+        revoked = false;
+    }
+    bool writing(uint32_t id) const {
+        if (id) for (uint32_t active : writingId) if (active == id) return true;
+        return false;
+    }
+    bool begin(const rn_uc_dcn_targets &req, uint32_t front, uint32_t pending, rn_uc_dcn_lease &out) {
+        const RenderRequest pass {req.iosurface_id, epoch, req.width, req.height, req.pitch,
+                                  true, req.format == RN_DCN_TARGET_BGRA8, true, true};
+        if (revoked || req.reserved || !matches(req) || !pass.eligible()) return false;
+        if (writing(req.iosurface_id)) return false;
+        auto *state = entry(req.iosurface_id);
+        if (!state || state->waiting) { ++refused; return false; }
+        uint32_t busy = bit(front) | bit(pending) | blocked | pool.reservedMask();
+        for (unsigned i = 0; i < 3; ++i) if (leases[i]) busy |= 2u << i;
+        auto lease = pool.begin(pass, busy);
+        if (!lease) { ++refused; return false; }
+        state->id = req.iosurface_id;
+        leases[lease.slot - 1] = lease;
+        writingId[lease.slot - 1] = req.iosurface_id;
+        if (lastSurface == first + lease.slot - 1) lastSurface = 0;
+        out = {lease.token, first + lease.slot - 1, epoch};
+        ++acquired;
+        return true;
+    }
+    bool finish(const rn_uc_dcn_finish &f, bool valid) {
+        if (!target(f.surface) || f.reserved || f.ready > RN_DCN_FINISH_READY) return false;
+        RenderLease &lease = leases[f.surface - first];
+        if (!lease || lease.token != f.token) return false;
+        const bool publish = f.ready && f.seed && valid && !revoked && lease.generation == epoch;
+        const bool accepted = pool.finish(lease, f.seed, publish);
+        lease = {};
+        uint32_t &id = writingId[f.surface - first];
+        if (accepted && publish) {
+            *entry(id) = {id, f.seed, 0, true};
+            ++ready;
+        } else {
+            auto *record = entry(id);
+            // An unlock can already have published the failed READY's
+            // seed. Suppress host reads until recovery publishes a new one.
+            if (f.seed) record->rejected = f.seed;
+            if (!record->seed && !record->rejected) *record = {};
+            ++aborted;
+        }
+        id = 0;
+        return !f.ready || (accepted && publish);
+    }
+    uint32_t take(uint32_t id, uint32_t seed) {
+        pool.observe(id);
+        const uint32_t slot = pool.take(id, seed);
+        if (slot) entry(id)->waiting = false;
+        return slot ? first + slot - 1 : 0;
+    }
+    void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
+        lastId = id; lastSeed = seed; lastSurface = surface;
+        ++presented;
+    }
+    bool hostStale(uint32_t id, uint32_t seed) const {
+        if (id && seed)
+            for (const auto &p : hostless)
+                if (id == p.id && (seed == p.seed || seed == p.rejected)) return true;
+        return false;
+    }
+    bool repeated(uint32_t id, uint32_t seed, uint32_t actual) const {
+        if (!target(actual) || actual != lastSurface || !id || id != lastId || seed != lastSeed) return false;
+        if (writing(id)) return false;
+        for (const auto &p : hostless) if (p.id == id) return p.seed == seed && !p.waiting;
+        return false;
+    }
+};
+}

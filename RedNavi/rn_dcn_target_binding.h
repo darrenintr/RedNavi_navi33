@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Included after IOAccelRedNaviClient. All target state except BO references
+// belongs to modeLock. No client, VM or BO lock is taken under modeLock.
+bool RedNaviProbe::canRenderLocked(const IOAccelRedNaviClient *client) const {
+    return renderEnabled && client && client->controlOnly && displayRoleTask &&
+        client->importTask == displayRoleTask && directScanoutPermittedLocked(client) &&
+        !directScanoutOwner && !legacyScanoutOwner && !armedFlip.valid &&
+        !directFlipFailed && !rendered.revoked && (!renderOwner || renderOwner == client) &&
+        navi33Card && navi33NativeReady && liveScanoutEnabled && liveSurface.valid &&
+        navi33Scan.known && navi33Scan.ownCount >= 2 && cpuScanoutFlipEnabled &&
+        navi33DepthIndex == 0 && !navi33Dpms.isAsleep() &&
+        liveSurface.width == 1920 && liveSurface.height == 1080 && liveSurface.pitchBytes == 7680;
+}
+
+// A pin protects the physical pages, not the identity of a GPU VA. Revoke
+// before removing any part of the three bindings, including sparse cuts.
+// Also close the race between resolving a new pool and publishing its pins.
+void RedNaviProbe::renderUnmap(task_t task, uint64_t va, uint64_t length) {
+    if (!modeLock || !task || task != __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE)) return;
+    RNLockGuard guard(modeLock);
+    if (task != displayRoleTask) return;
+    ++renderMapChanges;
+    if (renderOwner && !rendered.revoked && rendered.overlaps(va, length)) {
+        rendered.invalidate();
+        rendered.revoked = true;
+    }
+}
+
+bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
+                                    rn_dcn_scanout::BoundTargets::Pin (&pins)[3]) {
+    if (!task || !queueLock || !boLock) return false;
+    IOAccelRedNaviClient *work = nullptr;
+    {
+        RNLockGuard guard(queueLock);
+        // A GPU VA has meaning only in its originating VM. Never guess
+        // between two open work connections even if the number looks unique.
+        for (uint32_t i = 0; i < kMaxClients; ++i) {
+            auto *c = clients[i];
+            if (!c || c->controlOnly || c->vmSlot <= 0 || c->importTask != task) continue;
+            if (work) return false;
+            work = c;
+        }
+        if (!work) return false;
+        work->retain();
+    }
+    bool valid = false;
+    {
+        RNLockGuard guard(work->lock);
+        if (!work->closing && work->vmSlot > 0 && !work->dmaStalled &&
+            work->importTask == task && work->maps && work->boIdx) {
+            RNLockGuard bg(boLock);
+            for (unsigned i = 0; i < 3; ++i) {
+                const uint64_t address = in.gpu_va[i];
+                for (uint32_t j = 0; j < work->mapHighWater; ++j) {
+                    const auto &m = work->maps[j];
+                    if (!m.used || m.prt || address < m.va || address - m.va >= m.size) continue;
+                    const int idx = work->boOf(m.handle);
+                    if (idx < 0 || !work->boChargedVram(m.handle - 1)) break;
+                    const RNBo &bo = bos[idx];
+                    if (bo.fixed || bo.quarantined || bo.imported || bo.gart ||
+                        (bo.dom != RN_BO_VRAM && bo.dom != RN_BO_VRAM_VISIBLE)) break;
+                    uint64_t off = 0;
+                    if (!rendered.bounds(address, m.va, m.size, uint64_t(m.offsetPages) << 12,
+                                         bo.size, bo.vramOff, off)) break;
+                    pins[i] = {idx, address, off};
+                    break;
+                }
+            }
+            if (rendered.distinct(pins)) {
+                unsigned held = 0;
+                while (held < 3 && rn_bo_add_ref(&bos[pins[held].bo].extraRefs)) ++held;
+                valid = held == 3;
+                if (!valid)
+                    while (held) rn_bo_drop_ref(&bos[pins[--held].bo].extraRefs);
+            }
+        }
+    }
+    work->release();
+    return valid;
+}
+
+IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
+                                          const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out) {
+    out = {};
+    if (!modeLock || !client || !client->controlOnly || !client->importTask ||
+        current_task() != client->importTask) return kIOReturnNotPermitted;
+    if (!in.iosurface_id || in.reserved || in.format != RN_DCN_TARGET_BGRA8 ||
+        in.width != 1920 || in.height != 1080 || in.pitch != 7680) return kIOReturnBadArgument;
+    bool needsPins;
+    uint32_t epoch;
+    uint64_t maps;
+    {
+        RNLockGuard guard(modeLock);
+        if (!canRenderLocked(client)) return kIOReturnNotReady;
+        if (!directScanout.knows(in.iosurface_id)) return kIOReturnNotFound;
+        needsPins = !renderOwner;
+        epoch = rendered.epoch;
+        maps = renderMapChanges;
+        if (!needsPins && !rendered.matches(in)) return kIOReturnBadArgument;
+    }
+    rn_dcn_scanout::BoundTargets::Pin candidate[3] {};
+    if (needsPins && !pinRenderTargets(client->importTask, in, candidate)) return kIOReturnNotReady;
+    IOReturn rc = kIOReturnNotReady;
+    {
+        RNLockGuard guard(modeLock);
+        uint32_t base = 0;
+        if (epoch == rendered.epoch && canRenderLocked(client) && !cpuWriter.busy() &&
+            (!needsPins || maps == renderMapChanges) && needsPins == !renderOwner &&
+            directScanout.knows(in.iosurface_id) &&
+            ipBase(kRNHwIdDmu, &base, 2)) {
+            const int status = refreshNavi33Flip(base);
+            if (status == kScanOk || (status == kScanPending && navi33Scan.pendingSurface)) {
+                if (needsPins) {
+                    for (unsigned i = 0; i < 3; ++i) rendered.pins[i] = candidate[i];
+                    renderOwner = client;
+                    needsPins = false;
+                }
+                const auto inUse = navi33SurfaceAt(navi33Scan.inuseMc);
+                if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) rc = kIOReturnSuccess;
+            }
+        }
+    }
+    if (needsPins) for (const auto &pin : candidate) destroyBo(pin.bo);
+    return rc;
+}

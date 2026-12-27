@@ -182,7 +182,7 @@ $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/In
 	@echo "built $(ACCELKEXT)"
 
 # RedNaviAccel2 (M6): the same family dependency, but the family's own start() runs (docs/M6_ACCELERATOR_STUDY.md).
-$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_accel_perf_stats.h $(wildcard RedNaviAccel2/*.h)
+$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_accel_perf_stats.h RedNavi/rn_dcn_scanout.h $(wildcard RedNaviAccel2/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -459,6 +459,11 @@ $(OUT)/rn_efficiency_bench: tools/rn_efficiency_bench.m tools/rn_efficiency_benc
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -Ibuild/toolchain/vulkan-headers/include -Itools -framework Foundation -framework Metal -framework IOKit tools/rn_efficiency_bench.m -o $@
 
+# Host memory only, with the kernel's optimization level and integer stores.
+build/rn_scanout_bench: tools/rn_scanout_bench.cpp RedNaviAccel2/scanout_rows.h RedNaviAccel2/scanout_delta.h RedNavi/rn_dcn_scanout.h tools/rn_frame_stats.h
+	@mkdir -p build
+	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
+
 # Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
 $(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
 	@mkdir -p $(OUT)
@@ -615,6 +620,8 @@ clean:
 test:
 	@mkdir -p build
 ifeq ($(shell uname -s),Darwin)
+	clang -Wall -Wextra -Werror -IRedNavi tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
+	./build/rn_target_transport_test
 	$(MAKE) build/rn_surface_writers_test
 	./build/rn_surface_writers_test
 endif
@@ -662,6 +669,10 @@ endif
 	./build/rn_dcn_lab_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
 	./build/navi33_dcn_scanout_queue_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp -o build/navi33_render_target_test
+	./build/navi33_render_target_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp -o build/navi33_bound_targets_test
+	./build/navi33_bound_targets_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
 	./build/rn_sync_order_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test

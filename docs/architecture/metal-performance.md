@@ -3,6 +3,8 @@
 The first measurements cover residency and CPU publication. For the follow-up
 on PSO eviction, sparse Vulkan uploads, buffer hazards and the concurrent
 compositor, see [Cache and transfer follow-up](#cache-and-transfer-follow-up).
+For the final copy from a host IOSurface into a display slot, see
+[CPU scanout on Navi 33](cpu-scanout.md).
 
 ## What changed
 

@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+
+#include "scanout_rows.h"
+#include "../RedNavi/rn_dcn_scanout.h"
+
+namespace rn_scanout {
+
+// A single packed host image plus a byte per 64-byte line. A set bit means
+// that slot contains exactly these bytes, even when flips are superseded or the
+// scheduler skips a slot. Never read the WC destination or trust a seed/hash.
+// The caller serializes copies and fences once before publishing the slot.
+class ScanoutDelta {
+    static constexpr size_t kLine = 64;
+    static constexpr size_t kBlock = 8 * kLine;
+    static constexpr size_t kBudget = 16u << 20;
+    static constexpr unsigned kSlots = rn_dcn_scanout::Queue::kMaxSlots;
+    static_assert(kSlots <= 8, "one bit per slot");
+    uint32_t generation = 0;
+    uint64_t physical[kSlots] {};
+    uint8_t *image = nullptr;
+    size_t length = 0;
+    static constexpr unsigned kSamples = 32;
+    uint64_t samples[kSamples] {};
+    bool sampled = false;
+    bool valid = false;
+
+    // Samples can only select a full copy. Skipping a write always requires
+    // the exact comparison below. Track even bypassed frames so a continuous
+    // full-screen change never needs a periodic full shadow rebuild.
+    bool dense(const uint8_t *src, size_t bytes) {
+        if (bytes < kSamples * kBlock) return false;
+        unsigned changed = 0;
+        for (unsigned i = 0; i < kSamples; ++i) {
+            const size_t offset = (2 * i + 1) * bytes / (2 * kSamples);
+            uint64_t pair;
+            __builtin_memcpy(&pair, src + offset, sizeof(pair));
+            changed += pair != samples[i];
+            samples[i] = pair;
+        }
+        const bool full = sampled && changed >= kSamples / 2;
+        sampled = true;
+        return full;
+    }
+
+    static bool differentWord(const uint8_t *a, const uint8_t *b) {
+        uint64_t x, y;
+        __builtin_memcpy(&x, a, sizeof(x));
+        __builtin_memcpy(&y, b, sizeof(y));
+        return x != y;
+    }
+
+public:
+    static constexpr size_t storageBytes(size_t bytes) {
+        if (!bytes || bytes > kBudget || (bytes & 63u)) return 0;
+        const size_t total = bytes + bytes / kLine;
+        return total <= kBudget ? total : 0;
+    }
+
+    void invalidate() { valid = sampled = false; }
+
+    // Only for tightly packed, 1:1 frames in exclusively CPU-written slots.
+    // False leaves dst untouched and requires the normal full copy.
+    bool copy(uint8_t *dst, const uint8_t *src, size_t bytes,
+              const rn_dcn_scanout::CpuScanoutSlot &slot, uint8_t *storage,
+              size_t capacity, size_t &skipped) {
+        skipped = 0;
+#if defined(__x86_64__)
+        const size_t need = storageBytes(bytes);
+        if (!need || !storage || capacity < need || !dst || !src ||
+            (reinterpret_cast<uintptr_t>(dst) & 63u) || slot.bytes < bytes ||
+            !slot.slot || slot.slot > kSlots || !slot.phys) {
+            invalidate();
+            return false;
+        }
+        const unsigned index = slot.slot - 1;
+        if (generation != slot.gen || image != storage || length != bytes ||
+            (physical[index] && physical[index] != slot.phys)) {
+            invalidate();
+            for (auto &p : physical) p = 0;
+            generation = slot.gen;
+            image = storage;
+            length = bytes;
+        }
+        physical[index] = slot.phys;
+        if (dense(src, bytes)) {
+            valid = false;
+            return false;
+        }
+        const uint8_t bit = static_cast<uint8_t>(1u << index);
+        const uint64_t bits = 0x0101010101010101ull * bit;
+        uint8_t *owners = image + bytes;
+        if (!valid) {
+            __builtin_memcpy(image, src, bytes);
+            __builtin_memset(owners, bit, need - bytes);
+            streamLines(dst, image, bytes);
+            valid = true;
+            return true;
+        }
+        skipped = bytes;
+        for (size_t off = 0; off < bytes; off += kBlock) {
+            const size_t n = bytes - off < kBlock ? bytes - off : kBlock;
+            uint8_t *masks = owners + off / kLine;
+            const uint8_t *from = src + off;
+            uint8_t *ref = image + off;
+            // One comparison and one mask load cover eight clean lines.
+            // The final short group only uses its individual mask bytes.
+            const bool changed = __builtin_memcmp(from, ref, n) != 0;
+            if (n == kBlock) {
+                if (!changed) {
+                    uint64_t mask;
+                    __builtin_memcpy(&mask, masks, sizeof(mask));
+                    if ((mask & bits) == bits) continue;
+                    if (!(mask & bits)) {
+                        mask |= bits;
+                        __builtin_memcpy(masks, &mask, sizeof(mask));
+                        streamLines(dst + off, ref, kBlock);
+                        skipped -= kBlock;
+                        continue;
+                    }
+                } else if (differentWord(from, ref) && differentWord(from + kBlock - 8, ref + kBlock - 8)) {
+                    // Both ends changed. Refresh the entire group, including
+                    // any clean lines in between, without eight more compares.
+                    __builtin_memcpy(ref, from, kBlock);
+                    __builtin_memcpy(masks, &bits, sizeof(bits));
+                    streamLines(dst + off, ref, kBlock);
+                    skipped -= kBlock;
+                    continue;
+                }
+            }
+            // A boundary or a partially populated slot. Only change the
+            // snapshot for lines whose other slot proofs we revoke.
+            for (unsigned i = 0; i < n; i += kLine) {
+                uint8_t &mask = masks[i / kLine];
+                if (changed && __builtin_memcmp(from + i, ref + i, kLine)) {
+                    __builtin_memcpy(ref + i, from + i, kLine);
+                    mask = bit;
+                } else if (mask & bit) {
+                    continue;
+                } else {
+                    mask |= bit;
+                }
+                streamLines(dst + off + i, ref + i, kLine);
+                skipped -= kLine;
+            }
+        }
+        return true;
+#else
+        (void)dst; (void)src; (void)bytes; (void)slot; (void)storage; (void)capacity;
+        return false;
+#endif
+    }
+};
+}

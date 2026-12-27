@@ -31,7 +31,7 @@
 #include "IOAccelDisplayPipe.h"
 #include "IOAccelStatistics2.h"
 #include "IOAccelClasses.h"
-#include "scanout_rows.h"
+#include "scanout_delta.h"
 #include <IOKit/IORangeAllocator.h>
 #include "IOAccelTask.h"
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -1252,10 +1252,22 @@ long RedNaviDisplayPipe::destroyFramebufferResource(unsigned int index, IOAccelR
 // A display transaction copies plane 0, layer 0 to the live scanout. The
 // write-combined BAR stores must drain before the family retires it.
 static IOLock *gXferLock;
-static IOMemoryMap *gScanMap;
-static uint64_t gScanMapPhys, gScanMapBytes;
-static uint32_t gXferCount, gPresentedCount, gDirectCount;
+struct ScanMapEntry {
+    IOMemoryMap *map;
+    uint64_t phys;
+    uint64_t bytes;
+    uint64_t lastUse;
+};
+static constexpr unsigned kScanMapSlots = 4;
+static ScanMapEntry gScanMaps[kScanMapSlots];
+static uint64_t gScanMapTick;
+static uint32_t gXferCount, gPresentedCount, gDirectCount, gCpuFlipCount;
 static bool gStreamScanout;
+static bool gPextPacking;
+static bool gDeltaScanout;
+static rn_scanout::ScanoutDelta gDelta;
+static uint8_t *gDeltaStorage;
+static size_t gDeltaCapacity;
 static uint32_t gSubmitMode = 1;
 static void rnPublishCount(const char *name, uint32_t count) {
     if (gSelf) gSelf->setProperty(name, count, 32);
@@ -1265,15 +1277,79 @@ static void rnPublishFrameCount(const char *name, uint32_t count) {
     if (count == 1 || count % 8 == 0) rnPublishCount(name, count);
 }
 static uint8_t *scanoutCPU(uint64_t phys, uint64_t bytes) {    // caller holds gXferLock
-    if (gScanMap && (gScanMapPhys != phys || gScanMapBytes != bytes)) { gScanMap->release(); gScanMap = nullptr; }
-    if (!gScanMap) {
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, bytes, kIODirectionInOut);
-        if (!md) return nullptr;
-        gScanMap = md->map(kIOMapWriteCombineCache);
-        md->release();
-        gScanMapPhys = phys; gScanMapBytes = bytes;
+    if (!phys || !bytes) return nullptr;
+    unsigned victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (unsigned i = 0; i < kScanMapSlots; i++) {
+        ScanMapEntry &e = gScanMaps[i];
+        if (e.map && e.phys == phys && e.bytes == bytes) {
+            e.lastUse = ++gScanMapTick;
+            return reinterpret_cast<uint8_t *>(e.map->getVirtualAddress());
+        }
+        if (!e.map) {
+            victim = i;
+            oldest = 0;
+        } else if (e.lastUse < oldest) {
+            oldest = e.lastUse;
+            victim = i;
+        }
     }
-    return gScanMap ? reinterpret_cast<uint8_t *>(gScanMap->getVirtualAddress()) : nullptr;
+    ScanMapEntry &slot = gScanMaps[victim];
+    if (slot.map) {
+        slot.map->release();
+        slot = {};
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, bytes, kIODirectionInOut);
+    if (!md) return nullptr;
+    IOMemoryMap *map = md->map(kIOMapWriteCombineCache);
+    md->release();
+    if (!map) return nullptr;
+    slot = {map, phys, bytes, ++gScanMapTick};
+    return reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+}
+// All shadow access is serialized with the WC mappings by gXferLock.
+static void releaseScanoutDelta() {
+    gDelta = {};
+    if (gDeltaStorage) IOFree(gDeltaStorage, gDeltaCapacity);
+    gDeltaStorage = nullptr;
+    gDeltaCapacity = 0;
+}
+static bool copyScanoutDelta(uint8_t *dst, const uint8_t *src, size_t bytes,
+                             const rn_dcn_scanout::CpuScanoutSlot &slot, size_t &skipped) {
+    const size_t need = rn_scanout::ScanoutDelta::storageBytes(bytes);
+    if (!need) {
+        releaseScanoutDelta();
+        return false;
+    }
+    if (need > gDeltaCapacity) {
+        releaseScanoutDelta();
+        gDeltaStorage = static_cast<uint8_t *>(IOMalloc(need));
+        if (!gDeltaStorage) {
+            // Do not retry a large allocation on every display transaction.
+            gDeltaScanout = false;
+            rnNote("scanout shadow allocation failed, resuming full copies");
+            return false;
+        }
+        gDeltaCapacity = need;
+    }
+    return gDelta.copy(dst, src, bytes, slot, gDeltaStorage, gDeltaCapacity, skipped);
+}
+static void releaseScanoutMaps() {
+    auto clear = []() {
+        releaseScanoutDelta();
+        for (unsigned i = 0; i < kScanMapSlots; i++) {
+            if (gScanMaps[i].map) gScanMaps[i].map->release();
+            gScanMaps[i] = {};
+        }
+        gScanMapTick = 0;
+    };
+    if (gXferLock) {
+        IOLockLock(gXferLock);
+        clear();
+        IOLockUnlock(gXferLock);
+    } else {
+        clear();
+    }
 }
 // The family calls these around the transaction. Their being called at all says that the family reached this pipe; the
 // log says the transaction never got this far (2026-11-17).
@@ -1301,8 +1377,7 @@ long RedNaviDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *tx) {
     if (gSubmitMode == 2) return static_cast<long>(0xe0014042u);
     return static_cast<long>(0xe00002d8u);
 }
-// Count only frames whose pixels reached scanout. Attempts that fail or have no
-// IOSurface must not be reported as displayed frames.
+// CPU copies accepted for scanout. Only DCN's latched counter confirms a flip.
 static void rnPublishFrames(uint32_t n) {
     rnPublishFrameCount("rednavi-accel2-frames", n);
 }
@@ -1317,12 +1392,7 @@ static void rnPublishDisplayReady() {
     rnNote("rednavi-accel2-display-ready published: a frame reached scanout");
 }
 
-static constexpr uint32_t rnARGB2101010To8888(uint32_t p) {
-    // 'l10r' is full range. Expand A2 and take the high eight bits of each RGB channel.
-    return (p >> 30) * 0x55000000u | ((p >> 6) & 0x00ff0000u) |
-           ((p >> 4) & 0x0000ff00u) | ((p >> 2) & 0x000000ffu);
-}
-static_assert(rnARGB2101010To8888((2u << 30) | (1023u << 20) | (512u << 10) | 3u) == 0xaaff8000u,
+static_assert(rn_scanout::packArgb2101010ToBgra8((2u << 30) | (1023u << 20) | (512u << 10) | 3u) == 0xaaff8000u,
               "l10r to BGRA channel layout");
 
 long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) {
@@ -1400,9 +1470,11 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         // Busy means the probe retained a valid GPU frame because this
         // destination's host copy may be stale. Do not copy or restore it.
         if (present == kIOReturnSuccess || present == kIOReturnBusy) {
-            if (present == kIOReturnSuccess && !reused)
-                rnPublishFrameCount("rednavi-accel2-dcn-flips", ++gDirectCount);
-            rnPublishDisplayReady();
+            if (gDeltaStorage) releaseScanoutDelta();
+            if (present == kIOReturnSuccess) {
+                if (!reused) rnPublishFrameCount("rednavi-accel2-dcn-flips", ++gDirectCount);
+                rnPublishDisplayReady();
+            }
             IOLockUnlock(gXferLock);
             return 0;
         }
@@ -1415,7 +1487,44 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     uint64_t mapStart = 0;
     if (say) clock_get_uptime(&mapStart);
-    uint8_t *dst = phys ? scanoutCPU(phys, pitch * height) : nullptr;
+    const uint64_t frameBytes = pitch * height;
+    rn_dcn_scanout::CpuScanoutSlot cpuSlot {};
+    rn_dcn_scanout::CpuScanoutLayout layout {
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height), pitch, depthIdx, false
+    };
+    static const OSSymbol *cpuAcqSym, *cpuFlipSym, *cpuCancelSym;
+    bool useCpuFlip = false;
+    if (direct && probe) {
+        if (!cpuAcqSym) cpuAcqSym = OSSymbol::withCString("rednavi-dcn-cpu-acquire");
+        if (!cpuFlipSym) cpuFlipSym = OSSymbol::withCString("rednavi-dcn-cpu-flip");
+        if (!cpuCancelSym) cpuCancelSym = OSSymbol::withCString("rednavi-dcn-cpu-cancel");
+        const IOReturn acquired = cpuAcqSym && cpuFlipSym && cpuCancelSym ? probe->callPlatformFunction(
+                cpuAcqSym, false, &cpuSlot,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(frameBytes)),
+                &layout, nullptr) : kIOReturnNoMemory;
+        if (acquired == kIOReturnAborted) {
+            // Unknown pending flip or a stale snapshot. The framebuffer
+            // fallback would use the same unverified geometry and ownership.
+            gDelta.invalidate();
+            IOLockUnlock(gXferLock);
+            return 0;
+        }
+        if (acquired == kIOReturnSuccess) {
+            if (!cpuSlot.slot || cpuSlot.slot > rn_dcn_scanout::Queue::kMaxSlots ||
+                !cpuSlot.phys || cpuSlot.bytes < frameBytes) {
+                probe->callPlatformFunction(cpuCancelSym, false, &cpuSlot, nullptr, nullptr, nullptr);
+                IOLockUnlock(gXferLock);
+                return 0;
+            }
+            useCpuFlip = true;
+        }
+    }
+    uint8_t *dst = useCpuFlip ? scanoutCPU(cpuSlot.phys, frameBytes) : nullptr;
+    if (useCpuFlip && !dst) {
+        probe->callPlatformFunction(cpuCancelSym, false, &cpuSlot, nullptr, nullptr, nullptr);
+        useCpuFlip = false;
+    }
+    if (!dst && phys) dst = scanoutCPU(phys, frameBytes);
     IOReturn pr = md->prepare();
     IOMemoryMap *src = pr == kIOReturnSuccess ? md->map(kIOMapReadOnly) : nullptr;
     if (dst && src && src->getLength() >= static_cast<uint64_t>(sp) * sh) {
@@ -1424,15 +1533,26 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         const uint8_t *sb = reinterpret_cast<const uint8_t *>(src->getVirtualAddress());
         const size_t rowBytes = width * 4;
         const uint8_t *visible = sb + sy * sp + sx * 4;
+        const bool scaled = rw != width || rh != height;
         bool streamed = false;
-        if (rw == width && rh == height) {
+        size_t skipped = 0;
+        if (gDeltaScanout && useCpuFlip && layout.exclusive && packed32Fmt &&
+            !scaled && sp == rowBytes && pitch == rowBytes) {
+            streamed = copyScanoutDelta(dst, visible, frameBytes, cpuSlot, skipped);
+        } else if (gDeltaStorage) {
+            // Any other writer, format conversion, padding or scaling breaks
+            // the relationship between the shadow and the reserved slots.
+            if (!layout.exclusive) releaseScanoutDelta();
+            else gDelta.invalidate();
+        }
+        if (!streamed && !scaled) {
             if (convert10To8) {
-                streamed = gStreamScanout && rn_scanout::copyL10rToBgraRows(dst, pitch, visible, sp, width, height);
+                streamed = gStreamScanout && rn_scanout::copyL10rToBgraRows(dst, pitch, visible, sp, width, height, gPextPacking);
                 if (!streamed) {
                     for (uint64_t y = 0; y < height; y++) {
                         const uint32_t *s = reinterpret_cast<const uint32_t *>(visible + y * sp);
                         uint32_t *d = reinterpret_cast<uint32_t *>(dst + y * pitch);
-                        for (uint64_t x = 0; x < width; x++) d[x] = rnARGB2101010To8888(s[x]);
+                        for (uint64_t x = 0; x < width; x++) d[x] = rn_scanout::packArgb2101010ToBgra8(s[x]);
                     }
                 }
             } else {
@@ -1442,33 +1562,42 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                     else for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, visible + y * sp, rowBytes);
                 }
             }
-        } else {
-            // Accumulate the fractional source position to keep the nearest
-            // neighbour mapping without dividing for each output pixel.
-            const uint64_t xStep = rw / width, xRemainder = rw % width;
-            for (uint64_t y = 0; y < height; y++) {
-                const uint64_t yy = y * rh / height;
-                uint32_t *d = reinterpret_cast<uint32_t *>(dst + y * pitch);
-                const uint32_t *s = reinterpret_cast<const uint32_t *>(visible + yy * sp);
-                uint64_t xx = 0, fraction = 0;
-                for (uint64_t x = 0; x < width; x++) {
-                    d[x] = convert10To8 ? rnARGB2101010To8888(s[xx]) : s[xx];
-                    xx += xStep;
-                    fraction += xRemainder;
-                    if (fraction >= width) {
-                        fraction -= width;
-                        xx++;
-                    }
-                }
-            }
+        } else if (!streamed) {
+#if defined(__x86_64__)
+            streamed = gStreamScanout && rn_scanout::copyScaledRows(
+                dst, pitch, visible, sp, width, height, rw, rh, convert10To8, gPextPacking);
+#endif
+            if (!streamed)
+                rn_scanout::scaleRowsFallback(dst, pitch, visible, sp, width, height, rw, rh, convert10To8);
         }
         asm volatile("sfence" ::: "memory");
         uint64_t copyEnd = 0;
         if (say) clock_get_uptime(&copyEnd);
-        if (direct && probe->callPlatformFunction("rednavi-dcn-restore-surface", false, nullptr, nullptr, nullptr, nullptr) == kIOReturnIOError)
-            rnPublishCount("rednavi-accel2-restore-failures", 1);
-        rnPublishFrames(++gPresentedCount);
-        rnPublishDisplayReady();
+        bool cpuFlipped = false;
+        bool accepted = true;
+        if (useCpuFlip) {
+            const IOReturn flipRc = probe->callPlatformFunction(cpuFlipSym, false, &cpuSlot,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(skipped)), nullptr, nullptr);
+            if (flipRc == kIOReturnSuccess) {
+                cpuFlipped = true;
+                rnPublishFrameCount("rednavi-accel2-cpu-flips", ++gCpuFlipCount);
+            } else {
+                accepted = false;
+                gDelta.invalidate();
+                // Busy/aborted may mean another owner has taken over mid-copy.
+                if (flipRc == kIOReturnIOError &&
+                    probe->callPlatformFunction("rednavi-dcn-restore-surface", false, nullptr, nullptr, nullptr, nullptr) == kIOReturnIOError)
+                    rnPublishCount("rednavi-accel2-restore-failures", 1);
+            }
+        } else if (direct) {
+            const IOReturn restored = probe->callPlatformFunction("rednavi-dcn-restore-surface", false, nullptr, nullptr, nullptr, nullptr);
+            accepted = restored == kIOReturnSuccess;
+            if (restored == kIOReturnIOError) rnPublishCount("rednavi-accel2-restore-failures", 1);
+        }
+        if (accepted) {
+            rnPublishFrames(++gPresentedCount);
+            rnPublishDisplayReady();
+        }
         if (say) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
             uint64_t mapNs, copyNs;
             absolutetime_to_nanoseconds(copyStart - mapStart, &mapNs);
@@ -1478,15 +1607,20 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                 uint64_t y = (static_cast<uint64_t>(i) * 2654435761u) % height, x = (static_cast<uint64_t>(i) * 40503u) % width;
                 const uint64_t yy = sy + y * rh / height, xx = sx + x * rw / width;
                 uint32_t px = *reinterpret_cast<const uint32_t *>(sb + yy * sp + xx * 4);
-                if (convert10To8) px = rnARGB2101010To8888(px);
+                if (convert10To8) px = rn_scanout::packArgb2101010ToBgra8(px);
                 if (px & (depthIdx == 1u ? 0x3fffffffu : 0x00ffffffu)) nz++;
                 if (i == 0) v0 = px; else if (i == 1) v1 = px; else if (i == 2) v2 = px;
             }
             rnNote("  copied%s; %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", convert10To8 ? " l10r -> BGRA" : "", nz, v0, v1, v2);
-            rnNote("  scanout map %llu us, copy and drain %llu us (%s)", mapNs / 1000, copyNs / 1000,
-                   streamed ? "stream" : convert10To8 ? "l10r" : "legacy");
+            rnNote("  scanout map %llu us, copy and drain %llu us (%s, cpu-slot %u), skipped %llu bytes, accepted %d, scaled %d, pext %d",
+                   mapNs / 1000, copyNs / 1000, streamed ? "stream" : convert10To8 ? "l10r" : "legacy",
+                   cpuFlipped ? cpuSlot.slot : 0u, static_cast<uint64_t>(skipped), accepted, scaled,
+                   streamed && convert10To8 && gPextPacking);
         }
-    } else if (say) rnNote("  copy skipped: scanout map %p, surface prepare %x, map %p", (void *)dst, pr, (void *)src);
+    } else {
+        if (useCpuFlip) probe->callPlatformFunction(cpuCancelSym, false, &cpuSlot, nullptr, nullptr, nullptr);
+        if (say) rnNote("  copy skipped: scanout map %p, surface prepare %x, map %p", (void *)dst, pr, (void *)src);
+    }
     if (src) src->release();
     if (pr == kIOReturnSuccess) md->complete();
     IOLockUnlock(gXferLock);
@@ -1970,6 +2104,10 @@ bool RedNaviAccel2::start(IOService *provider) {
     pciID = rnReadPciDeviceId(provider);
     PE_parse_boot_argn("rednavi_accel2_wc", &stream, sizeof(stream));
     gStreamScanout = version_major >= 24 && pciID == 0x7480 && stream == 1;
+    gPextPacking = gStreamScanout && rn_scanout::preferPextPacking();
+    uint32_t delta = 0;
+    gDeltaScanout = gStreamScanout &&
+        PE_parse_boot_argn("rednavi_accel2_delta", &delta, sizeof(delta)) && delta == 1;
     PE_parse_boot_argn("rednavi_accel2_submit", &gSubmitMode, sizeof(gSubmitMode));
     // The probe kext brings the card up inside its own start() (PSP, SMU, GC, the queues) and registers its service at the very end. On the RX 7600 (2026-11-21), with this kext
     // installed, the probe's graphics ring was never executed (gfx-test ok 0, its scratch register never written, the MES graphics queue at step 4, so RADV saw no graphics queue);
@@ -2367,5 +2505,6 @@ bool RedNaviAccel2::configureDevice(IOPCIDevice *pci) {
 
 bool RedNaviAccel2::teardownDevice(IOPCIDevice *pci) {
     rnNote("teardownDevice(%s)", pci ? pci->getName() : "?");
+    releaseScanoutMaps();
     return gStage >= 2;
 }

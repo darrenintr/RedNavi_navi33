@@ -129,6 +129,102 @@ static void asyncPendingFenceSlots() {
     assert(!queue.slotFence(s1, owner, seq));
 }
 
+static void cpuScanoutSlotSelection() {
+    using rn_dcn_scanout::pickCpuSlot;
+    // Count == 0 returns 0 regardless of mask/lastSlot.
+    assert(pickCpuSlot(0, 0, 0) == 0);
+    assert(pickCpuSlot(0, 0, 2) == 0);
+
+    // 2-slot alternating when inUse is busy.
+    assert(pickCpuSlot(2, 0, 0) == 1);
+    assert(pickCpuSlot(2, busyMask(1, 0), 1) == 2);
+    assert(pickCpuSlot(2, busyMask(2, 0), 2) == 1);
+    assert(pickCpuSlot(2, busyMask(1, 2), 1) == 0);
+
+    // 3-slot round-robin when only inUse is busy.
+    assert(pickCpuSlot(3, busyMask(1, 0), 1) == 2);
+    assert(pickCpuSlot(3, busyMask(2, 0), 2) == 3);
+    assert(pickCpuSlot(3, busyMask(3, 0), 3) == 1);
+
+    // 3-slot with both inUse + pending busy picks the sole free 3rd slot.
+    assert(pickCpuSlot(3, busyMask(1, 2), 1) == 3);
+    assert(pickCpuSlot(3, busyMask(2, 3), 2) == 1);
+    assert(pickCpuSlot(3, busyMask(3, 1), 3) == 2);
+
+    // 3-slot with inUse + pending + superseded all busy returns 0.
+    assert(pickCpuSlot(3, busyMask(1, 2, 3), 1) == 0);
+    assert(pickCpuSlot(3, busyMask(2, 3, 1), 2) == 0);
+    assert(pickCpuSlot(3, busyMask(3, 1, 2), 3) == 0);
+
+    // Count > kMaxSlots is safely clamped to kMaxSlots (3).
+    assert(pickCpuSlot(5, busyMask(1, 2), 1) == 3);
+    assert(pickCpuSlot(5, busyMask(1, 2, 3), 1) == 0);
+
+    // Out-of-range / 0 lastSlot starts cleanly at slot 1.
+    assert(pickCpuSlot(3, 0, 0) == 1);
+    assert(pickCpuSlot(3, 0, 99) == 1);
+    assert(pickCpuSlot(3, busyMask(1, 0), 99) == 2);
+    std::puts("DCN scanout queue: CPU scanout slot selection checks passed");
+}
+
+static void cpuWriterHandoff() {
+    using namespace rn_dcn_scanout;
+    CpuWriter writer;
+    CpuScanoutSlot slot {2, 0, 8192, 4096};
+    CpuScanoutLayout layout {32, 32, 128, 0, false};
+    assert(writer.begin(slot, &layout) && layout.exclusive && writer.busy() == 2);
+    auto stale = slot;
+    ++stale.gen;
+    assert(!writer.finish(stale) && !writer.expose(2));
+    // A GPU takeover can use a different slot. A mode change invalidates
+    // the pending flip but cannot release an unfinished CPU write.
+    writer.invalidate();
+    assert(!writer.begin(stale, &layout));
+    Queue gpu;
+    gpu.setCount(3);
+    gpu.observe(77);
+    uint64_t token = 0;
+    assert(gpu.acquire(77, busyMask(1, 0, writer.busy()), token) == 3);
+    assert(!writer.finish(slot) && !writer.busy());
+    assert(writer.begin(slot, &layout) && layout.exclusive);
+    assert(writer.finish(slot, 4096) && !writer.finish(slot));
+    // A failed mapping cancels without a flip. A later writer can acquire.
+    assert(writer.begin(slot, &layout) && writer.finish(slot));
+    assert(writer.begin(slot, &layout) && writer.expose(1));
+    assert(!writer.finish(slot, 512) && !writer.busy());
+    assert(writer.begin(slot, &layout) && !layout.exclusive);
+    assert(writer.finish(slot));
+    // A legacy caller can abandon a mapping attempt without wedging the queue.
+    CpuWriter legacy;
+    assert(legacy.begin(slot, nullptr) && !legacy.busy());
+    assert(legacy.begin(slot, nullptr) && !legacy.finish(slot, 512));
+    assert(legacy.begin(slot, nullptr) && legacy.finish(slot));
+}
+
+static void cpuLayoutAndIntervals() {
+    rn_dcn_scanout::CpuScanoutLayout layout {1920, 1080, 7680, 0, false};
+    assert(layout.matches(1920, 1080, 7680, 0) && !layout.exclusive);
+    assert(!layout.matches(1920, 1080, 7680, 1));
+    assert(!layout.matches(1920, 1080, 8192, 0));
+    assert(!layout.matches(1280, 1620, 5120, 0)); // same byte count, stale geometry
+    rn_dcn_scanout::SubmitStats stats;
+    uint64_t t = 1;
+    constexpr uint64_t bytes = 1920 * 1080 * 4;
+    stats.recordCpu(t, bytes, 0);
+    stats.recordCpu(t += 10500000, bytes, bytes);
+    stats.record(t += 12000000);
+    stats.recordCpu(t += 16700000, bytes, 512);
+    stats.record(t += 25000000);
+    stats.record(t += 50000000);
+    stats.record(t += 50000001); // idle
+    stats.record(t); // a duplicate timestamp adds no interval
+    for (auto n : stats.buckets) assert(n == 1);
+    assert(stats.maxUs == 50000 && stats.cpuFlips == 3);
+    assert(stats.cpuWritten == 2 * bytes - 512 && stats.cpuSkipped == bytes + 512);
+    for (int i = 0; i < 1024; ++i) stats.recordCpu(t += 10000000, bytes, 0);
+    assert(stats.buckets[0] == 1025 && stats.cpuWritten == 1026 * bytes - 512);
+}
+
 int main() {
     assert(!rn_dcn_scanout::holdLastFrame(false, 1));
     assert(!rn_dcn_scanout::holdLastFrame(true, 0));
@@ -139,6 +235,9 @@ int main() {
     threeSlots();
     interleavedDestinations();
     asyncPendingFenceSlots();
+    cpuScanoutSlotSelection();
+    cpuWriterHandoff();
+    cpuLayoutAndIntervals();
     rn_dcn_scanout::AsyncHealth health;
     // A few startup misses should not affect the next measurement window.
     for (unsigned i = 0; i < 32; i++) assert(!health.shouldFallBack(i >= 15));
