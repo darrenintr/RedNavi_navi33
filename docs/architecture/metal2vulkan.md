@@ -157,7 +157,29 @@ shared events, some GPU IDs, binary archives and private SPI remain incomplete.
 The desktop adapter checks the RedNavi accelerator, gate 2, executable and
 shared controls. It accepts the system compositor and, for a decoder build,
 the eligible Chrome GPU helper. `RN_VT_DECODER_REGISTER=0` disables that helper
-path. The system handles `MTL_HUD_ENABLED`. The external adapter ignores
+path. Adapters with `plugin/game_client.h` also admit the non-root main player at
+`/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` after checking its running
+code against the Apple signing anchor, identifier `com.roblox.RobloxPlayer`
+and team `2CFABCH843`. Both class registration and device creation check the
+same policy. The global off switch and per-process exclusions still apply.
+Quit the player and its menu bar helper before retesting with both the HUD
+and MetalFX off. Open Roblox from Finder and check the new player log for
+`Metal renderer: AMD Radeon RX 7600` and a framebuffer creation message.
+
+For a pacing comparison, use the same experience, window size and refresh
+rate. Verify the loaded driver in both the player and WindowServer. A running
+compositor can retain the previous image after a bundle update. Exclude
+loading, focus changes and resizes. Compare the deltas of
+`navi33-present-pacing.new_frames`, `repeat_2` and `repeat_3_plus` over the
+foreground interval. At 100 Hz the two repeat counters cover intervals of
+roughly 30 to 60 ms. Count longer gaps separately. These counters describe
+system display requests. Check `navi33-scan-takeover.latched` for display
+updates and keep both measures separate from client FPS. With the original
+Mac Blue desktop visible, check the compositor's `x420_reuse_refresh`,
+`shared_copy` and `queued` in complete pacing spans. Both plane counters
+can stay zero when a fullscreen window hides the wallpaper.
+
+The system handles `MTL_HUD_ENABLED`. The external adapter ignores
 `RN_METAL_REQUEST` and `RN_MTL_EXPERIMENTAL_METAL4`.
 The panel's in-tree Metal 4 and MetalFX tests cover a different build.
 The experimental external `fx314` feature has a separate header and a

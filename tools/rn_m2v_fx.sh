@@ -38,7 +38,7 @@ cp ".upstream/$revision"/LICENSE* "$root/build/fsr314/FidelityFX-LICENSE.txt" "$
 flags=(-fobjc-arc -fobjc-arc-exceptions -mmacosx-version-min=26 -O2 -Wall -Werror -Wno-deprecated-declarations
        -framework Foundation -framework Metal -framework MetalFX -framework IOSurface -framework IOKit -lc++
        -I"$root/RedNaviFX" -I"$root/build/toolchain/vulkan-headers/include")
-clang "${flags[@]}" -DRN_M2V_DESKTOP=1 -DRN_M2V_FX314=1 -bundle plugin/{plugin,plugin_ws,display,commands,fx314}.m \
+clang "${flags[@]}" -DRN_M2V_DESKTOP=1 -DRN_M2V_FX314=1 -framework Security -bundle plugin/{plugin,plugin_ws,display,commands,fx314}.m \
       "$root/build/fsr314/RNFXVulkan.o" "$root/build/fsr314/libRNFSR314.a" "$mac/librn_m2v.dylib" -o "$mac/$name"
 imports=$(nm -u "$mac/$name")
 if grep -Eq 'IOConnect|IOServiceOpen|rn_bridge_scanout|rn_bridge_present|rn_m2v_target_' <<<"$imports"; then

@@ -35,8 +35,10 @@ The offscreen and caret test flags select that backend by default.
 Each external build also stages a side probe, checksums, `metal-coverage.json`,
 `encoder-boundaries.json` and a runtime entry report for each bundle.
 Use `RN_M2V_COVERAGE=1 make test-m2v` for an LLVM host coverage report.
-The targets leave the running driver alone. External desktop admission is limited
-to WindowServer and the eligible Chrome GPU helper with the decoder build.
+The targets leave the running driver alone. Desktop adapters with
+`plugin/game_client.h` admit the signed Roblox player in `/Applications` with
+MetalFX and the Metal HUD off. WindowServer and the eligible Chrome GPU helper
+in decoder builds retain their own admission checks.
 See [Metal2Vulkan integration and verification](docs/architecture/metal2vulkan.md)
 for dependencies, coverage boundaries and signing.
 
