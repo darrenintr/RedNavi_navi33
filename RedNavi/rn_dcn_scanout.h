@@ -40,10 +40,12 @@ private:
         uint32_t id, seed;
         uint64_t token;
         bool complete;
-        uint32_t fenceOwner;
-        uint32_t fenceSeq;
     };
     Slot slots[kMaxSlots] {};
+    // A presentation can be taken, superseded or cancelled independently
+    // of EOP. A mode reset clears the leases, never these physical writers.
+    struct Writer { uint32_t owner, seq; };
+    Writer writers[kMaxSlots] {};
     unsigned count = 2;
     uint32_t known[kDestinations] {};
     uint64_t knownTick[kDestinations] {};
@@ -113,13 +115,13 @@ public:
         // transfer and a surface the display owns are never available for reuse.
         unsigned best = kMaxSlots;
         for (unsigned i = 0; i < count; i++) {
-            if ((busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            if (writers[i].seq || (busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
             if (best == kMaxSlots || slots[i].token < slots[best].token) best = i;
         }
         if (best == kMaxSlots) return 0;
         token = ++nextToken;
         if (!token) token = ++nextToken;
-        slots[best] = {id, 0, token, false, 0, 0};
+        slots[best] = {id, 0, token, false};
         return best + 1;
     }
 
@@ -130,8 +132,6 @@ public:
         if (success) {
             slot.seed = seed;
             slot.complete = true;
-            slot.fenceOwner = 0;
-            slot.fenceSeq = 0;
         } else {
             slot = {};
         }
@@ -148,20 +148,34 @@ public:
         if (slot.token != token || slot.complete) return false;
         slot.seed = seed;
         slot.complete = true;
-        slot.fenceOwner = fenceOwner;
-        slot.fenceSeq = fenceSeq;
+        writers[surface - 1] = {fenceOwner, fenceSeq};
         return true;
     }
 
-    // Returns true and writes (owner, seq) when `surface` holds a pending GPU fence.
+    // Check each outstanding fence at most once per acquisition. Also
+    // return the busy mask for CPU writers after a direct client closes.
+    template<typename Reached>
+    uint32_t retireFences(Reached reached) {
+        uint32_t busy = 0;
+        for (unsigned i = 0; i < kMaxSlots; ++i) {
+            auto &w = writers[i];
+            if (!w.seq) continue;
+            if (reached(w.owner, w.seq)) w = {};
+            else busy |= 1u << (i + 1);
+        }
+        return busy;
+    }
+
+    // Only report the fence attached to a publication that can still be taken.
     bool slotFence(uint32_t surface, uint32_t &owner, uint32_t &seq) const {
         owner = 0;
         seq = 0;
         if (surface < 1 || surface > count) return false;
         const Slot &slot = slots[surface - 1];
-        if (!slot.complete || !slot.fenceSeq) return false;
-        owner = slot.fenceOwner;
-        seq = slot.fenceSeq;
+        const auto &w = writers[surface - 1];
+        if (!slot.complete || !w.seq) return false;
+        owner = w.owner;
+        seq = w.seq;
         return true;
     }
 
@@ -178,8 +192,8 @@ public:
                 best = i + 1;
         }
         if (best) {
-            if (outFenceOwner) *outFenceOwner = slots[best - 1].fenceOwner;
-            if (outFenceSeq) *outFenceSeq = slots[best - 1].fenceSeq;
+            if (outFenceOwner) *outFenceOwner = writers[best - 1].owner;
+            if (outFenceSeq) *outFenceSeq = writers[best - 1].seq;
             const uint64_t consumed = slots[best - 1].token;
             // CoreDisplay can present another IOSurface out of lease order.
             // Retire only older completed copies of this destination.
@@ -194,7 +208,7 @@ public:
     uint32_t reservedMask() const {
         uint32_t mask = 0;
         for (unsigned i = 0; i < count; ++i)
-            if (slots[i].token) mask |= 1u << (i + 1);
+            if (slots[i].token || writers[i].seq) mask |= 1u << (i + 1);
         return mask;
     }
 

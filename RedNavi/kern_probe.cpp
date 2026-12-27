@@ -956,8 +956,6 @@ class RedNaviProbe : public IOService {
     rn_dcn_scanout::ArmedFlip armedFlip {};
     bool hasArmedFlip {false};
     uint64_t armedFlipSinceNs {0};
-    uint32_t directSurfaceFenceOwner[rn_dcn_scanout::Queue::kMaxSlots] {};
-    uint32_t directSurfaceFenceSeq[rn_dcn_scanout::Queue::kMaxSlots] {};
     uint64_t gfxSubmitEpoch {0};
     bool navi33GfxPrioEnabled {false};
     uint32_t displayGfxWaiting {0};
@@ -980,7 +978,7 @@ class RedNaviProbe : public IOService {
     bool scanoutAccessPermitted(const IOAccelRedNaviClient *owner);
     bool snapshotTaskGfxFence(task_t task, uint32_t *outOwner, uint32_t *outSeq);
     void clearArmedFlipLocked();
-    void clearDirectSurfaceFencesLocked();
+    uint32_t retireDirectWritersLocked();
     void resetCpuScanoutLocked(bool clearLastSlot = false);
     IOReturn commitDirectFlipLocked(uint32_t id, uint32_t seed, uint32_t surface, bool skipPublish);
     void drainArmedDirectScanoutLocked(bool allowSync);
@@ -6269,6 +6267,16 @@ class IOAccelRedNaviClient : public IOUserClient {
             vmSlot = 0;
         }
         IOLockUnlock(gpuOwner->queueLock);
+        // A missing producer cannot later certify EOP. Settle only its
+        // observed completions before releasing its fence page, outside
+        // queueLock. Unconfirmed DMA keeps the affected slots unavailable.
+        if (unregistered && gpuOwner->navi33Card && !controlOnly && gpuIdle &&
+            ownerTag && fenceIdx >= 0 && gpuOwner->modeLock) {
+            RNLockGuard guard(gpuOwner->modeLock);
+            gpuOwner->directScanout.retireFences([this](uint32_t owner, uint32_t seq) {
+                return owner == ownerTag && reached(seq);
+            });
+        }
         bool vmGiveAcked = true;
         if (releaseSlot > 0) {
             wakeSharedWaiters();
@@ -11585,11 +11593,10 @@ void RedNaviProbe::clearArmedFlipLocked() {
     __atomic_store_n(&hasArmedFlip, false, __ATOMIC_RELEASE);
 }
 
-void RedNaviProbe::clearDirectSurfaceFencesLocked() {
-    for (uint32_t i = 0; i < rn_dcn_scanout::Queue::kMaxSlots; i++) {
-        directSurfaceFenceOwner[i] = 0;
-        directSurfaceFenceSeq[i] = 0;
-    }
+uint32_t RedNaviProbe::retireDirectWritersLocked() {
+    return directScanout.retireFences([this](uint32_t owner, uint32_t seq) {
+        return foreignReached(owner, seq);
+    });
 }
 
 IOReturn RedNaviProbe::commitDirectFlipLocked(uint32_t id, uint32_t seed, uint32_t surface, bool skipPublish) {
@@ -11657,20 +11664,7 @@ IOReturn RedNaviProbe::acquireDirectScanout(const IOAccelRedNaviClient *owner, c
     uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface,
                                              armedFlip.valid ? armedFlip.surface : 0u);
     busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), 0) | rendered.blockedCpu;
-    for (uint32_t s = 1; s <= directScanout.slotCount(); s++) {
-        uint32_t fOwner = 0, fSeq = 0;
-        if (directScanout.slotFence(s, fOwner, fSeq) && !foreignReached(fOwner, fSeq)) {
-            busy |= 1u << s;
-        }
-        if (directSurfaceFenceSeq[s - 1] != 0) {
-            if (foreignReached(directSurfaceFenceOwner[s - 1], directSurfaceFenceSeq[s - 1])) {
-                directSurfaceFenceOwner[s - 1] = 0;
-                directSurfaceFenceSeq[s - 1] = 0;
-            } else {
-                busy |= 1u << s;
-            }
-        }
-    }
+    busy |= retireDirectWritersLocked();
     out.surface = directScanout.acquire(in.iosurface_id, busy, out.token);
     if (!out.surface) {
         navi33Scan.leaseMisses++;
@@ -11800,10 +11794,6 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         if (reused) *reused = true;
         return recordDirectPresentation(kIOReturnSuccess);
     }
-    if (fenceSeq != 0 && surface >= 1 && surface <= rn_dcn_scanout::Queue::kMaxSlots) {
-        directSurfaceFenceOwner[surface - 1] = fenceOwner;
-        directSurfaceFenceSeq[surface - 1] = fenceSeq;
-    }
     if (fenceSeq != 0 && !foreignReached(fenceOwner, fenceSeq)) {
         if (asyncFlipEnabled && navi33IrqOwner && navi33IrqPlatform && navi33GfxIrq) {
             armedFlip.valid = true;
@@ -11842,7 +11832,6 @@ IOReturn RedNaviProbe::restoreDirectScanout() {
     RNLockGuard guard(modeLock);
     if (legacyScanoutOwner) return kIOReturnBusy;
     clearArmedFlipLocked();
-    clearDirectSurfaceFencesLocked();
     resetCpuScanoutLocked(false);
     if (!frontSurface && !navi33Scan.pendingSurface && !directFlipFailed) return kIOReturnSuccess;
     if (presentNavi33(0, true, false) != kScanRestored) return kIOReturnIOError;
@@ -11886,7 +11875,7 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 return kIOReturnAborted;
             const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
             const uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface)
-                                  | rendered.blockedCpu;
+                                  | rendered.blockedCpu | retireDirectWritersLocked();
             const uint32_t slot = rn_dcn_scanout::pickCpuSlot(navi33Scan.ownCount, busy, cpuLastSlot);
             if (slot != 0) {
                 const uint64_t off = navi33Scan.ownOff[slot - 1];
@@ -11954,7 +11943,6 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
                 }
             } else if (owner == directScanoutOwner) {
                 clearArmedFlipLocked();
-                clearDirectSurfaceFencesLocked();
                 if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
                 directScanout.clear();
                 directScanoutOwner = nullptr;
@@ -13981,7 +13969,6 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         frontSurface = 0;
         gpuFrameOwner = nullptr;
         clearArmedFlipLocked();
-        clearDirectSurfaceFencesLocked();
         rendered.invalidate();
         directScanout.clear();
         directScanout.setCount(navi33Scan.ownCount);
@@ -14313,7 +14300,6 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                             frontSurface = 0;
                                             gpuFrameOwner = nullptr;
                                             clearArmedFlipLocked();
-                                            clearDirectSurfaceFencesLocked();
                                             rendered.invalidate();
                                             directScanout.clear();
                                             directScanout.setCount(navi33Scan.ownCount);
@@ -14430,7 +14416,6 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                     frontSurface = 0;
                                     gpuFrameOwner = nullptr;
                                     clearArmedFlipLocked();
-                                    clearDirectSurfaceFencesLocked();
                                     rendered.invalidate();
                                     directScanout.clear();
                                     directScanout.setCount(navi33Scan.ownCount);

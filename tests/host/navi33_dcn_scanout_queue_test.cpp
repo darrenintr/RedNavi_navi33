@@ -127,6 +127,31 @@ static void asyncPendingFenceSlots() {
     assert(queue.take(42, 7, &owner, &seq) == s1);
     assert(owner == 3 && seq == 0x80000005u);
     assert(!queue.slotFence(s1, owner, seq));
+    // Taking a lease is not EOP. Even if the flip is cancelled, the
+    // writer still protects this physical slot across mode changes.
+    uint64_t t3 = 0;
+    assert(!queue.acquire(42,busyMask(2,3),t3));
+    queue.clear();
+    queue.setCount(1);
+    queue.observe(42);
+    assert(!queue.acquire(42,0,t3));
+    auto wrong = [](uint32_t o, uint32_t n) { return o == 4 && n == 0x80000005u; };
+    auto done = [](uint32_t o, uint32_t n) { return o == 3 && n == 0x80000005u; };
+    assert(queue.retireFences(wrong) == busyMask(1,0));
+    assert(!queue.acquire(42,0,t3));
+    assert(!queue.retireFences(done) && queue.acquire(42,0,t3) == 1);
+
+    // A later seed can consume an older publication without ever
+    // returning the earlier fence to the presentation caller.
+    queue.setCount(3);
+    assert(queue.finishPending(1,t3,10,3,0x80000005u));
+    assert(queue.acquire(42,0,t2) == 2);
+    assert(queue.finish(2,t2,11,true) && queue.take(42,11) == 2);
+    assert(!queue.take(42,10) && !queue.slotFence(1,owner,seq));
+    assert(queue.reservedMask() == busyMask(1,0));
+    assert(!queue.acquire(42,busyMask(2,3),t1));
+    assert(!queue.retireFences(done));
+    assert(queue.acquire(42,busyMask(2,3),t1) == 1);
 }
 
 static void cpuScanoutSlotSelection() {
