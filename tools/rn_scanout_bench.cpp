@@ -47,10 +47,18 @@ void compare(const char *name, A before, B after) {
     }
     for (auto &path : us) std::qsort(path, frames, sizeof(double), compareDouble);
     std::qsort(ratio, frames, sizeof(double), compareDouble);
-    std::printf("%-29s %7.1f/%7.1f   %7.1f/%7.1f   %5.1f%%\n", name,
-                percentile(us[0], frames, 50), percentile(us[0], frames, 95),
-                percentile(us[1], frames, 50), percentile(us[1], frames, 95),
+    std::printf("%-29s %7.1f/%7.1f/%7.1f   %7.1f/%7.1f/%7.1f   %5.1f%%\n", name,
+                percentile(us[0], frames, 50), percentile(us[0], frames, 95), percentile(us[0], frames, 99),
+                percentile(us[1], frames, 50), percentile(us[1], frames, 95), percentile(us[1], frames, 99),
                 (1.0 - percentile(ratio, frames, 50)) * 100.0);
+}
+
+void padded720p(const char *name, bool convert, bool pext) {
+    compare(name, [=](uint8_t *out) {
+        return rn_scanout::copyScaledRows(out, pitch, src, pitch, width, height, 1280, 720, convert, pext, false);
+    }, [=](uint8_t *out) {
+        return rn_scanout::copyScaledRows(out, pitch, src, pitch, width, height, 1280, 720, convert, pext);
+    });
 }
 
 void scale(size_t sw, size_t sh, bool convert) {
@@ -107,23 +115,31 @@ void run(size_t w, size_t h, bool moving = false) {
 }
 #endif
 
-int main() {
+int main(int argc, char **argv) {
 #if defined(__x86_64__)
-    std::puts("1920x1080, 3 rotating RAM slots, 12 warmups + 120 checked frames, p50/p95 us");
-    std::puts("edit size       full copy         adaptive       bytes/frame   saved");
-    run(0, 0);
-    run(1, 1);
-    run(64, 64);
-    run(32, 32, true);
-    run(960, 540);
-    run(1280, 720);
-    run(width, height);
+    const bool ratioOnly = argc == 2 && !std::strcmp(argv[1], "--padded-720p");
+    if (argc != 1 && !ratioOnly) return 2;
+    std::puts("1920x1080, 3 rotating RAM slots, 12 warmups + 120 checked frames");
+    if (!ratioOnly) {
+        std::puts("edit size       full copy         adaptive       bytes/frame   saved   (p50/p95 us)");
+        run(0, 0);
+        run(1, 1);
+        run(64, 64);
+        run(32, 32, true);
+        run(960, 540);
+        run(1280, 720);
+        run(width, height);
+    }
     uint32_t v = 0x1325f39a;
     for (size_t i = 0; i < sizeof(src); i += 4) {
         v = v * 1664525u + 1013904223u;
         std::memcpy(src + i, &v, 4);
     }
-    std::puts("1080p output                    reference         optimized       paired time saved");
+    std::puts("1080p output                    reference p50/p95/p99 us    optimized p50/p95/p99 us    paired time saved");
+    padded720p("padded 720p BGRA 3:2", false, false);
+    padded720p("padded 720p l10r 3:2", true, false);
+    if (rn_scanout::preferPextPacking()) padded720p("padded 720p PEXT 3:2", true, true);
+    if (ratioOnly) return 0;
     auto paired = [](uint8_t *out) {
         return rn_scanout::copyL10rToBgraRows(out, pitch, src, pitch, width, height);
     };
@@ -141,6 +157,7 @@ int main() {
     scale(3840, 2160, false);
     scale(1280, 720, true);
 #else
+    (void)argc; (void)argv;
     std::puts("scanout streaming benchmark requires x86_64");
 #endif
 }

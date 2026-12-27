@@ -81,6 +81,30 @@ static void checkScaling() {
     for (auto value : dst) assert(value == 0x39);
 }
 
+static void checkPadded720p() {
+    using namespace rn_scanout;
+    // A 7680-byte pitch does not make a 1280-pixel row native. Fill the
+    // padding with unrelated bytes and compare every channel of every pixel.
+    constexpr size_t sp = 7680, dp = sp + 64, height = 1080;
+    alignas(64) static uint8_t src[sp * 720 + 3], dst[dp * height], expected[dp * height];
+    for (size_t i = 0; i < sizeof(src); ++i) src[i] = static_cast<uint8_t>(i * 79 + i / 11);
+    for (unsigned pass = 0; pass < (preferPextPacking() ? 3u : 2u); ++pass) {
+        std::memset(expected, 0xb9, sizeof(expected));
+        for (size_t y = 0; y < height; ++y) for (size_t x = 0; x < 1920; ++x) {
+            uint32_t pixel;
+            std::memcpy(&pixel, src + 3 + (y * 720 / height) * sp + (x * 1280 / 1920) * 4, 4);
+            if (pass) pixel = packArgb2101010ToBgra8(pixel);
+            std::memcpy(expected + y * dp + 4 * x, &pixel, 4);
+        }
+        for (unsigned fast = 0; fast < 2; ++fast) {
+            std::memset(dst, 0xb9, sizeof(dst));
+            assert(copyScaledRows(dst, dp, src + 3, sp, 1920, height, 1280, 720, pass != 0, pass == 2, fast));
+            __asm__ volatile("sfence" ::: "memory");
+            assert(!std::memcmp(dst, expected, sizeof(dst)));
+        }
+    }
+}
+
 static void checkDelta() {
     using rn_scanout::ScanoutDelta;
     constexpr size_t bytes = 512 * 4 + 64;
@@ -259,6 +283,7 @@ int main() {
 #if defined(__x86_64__)
     checkConversion();
     checkScaling();
+    checkPadded720p();
     checkDelta();
     checkDenseRecovery();
     checkRotatingEdits();
@@ -270,5 +295,9 @@ int main() {
     assert(!rn_scanout::copyPackedRows(out + 4, 192, source, 151, 128, 5));
     assert(!rn_scanout::copyPackedRows(out, 192, source, 151, 132, 5));
     assert(!rn_scanout::copyPackedRows(out, 192, source, 60, 128, 5));
+    assert(!rn_scanout::copyPackedRows(nullptr, 192, source, 151, 128, 5));
+    assert(!rn_scanout::copyPackedRows(out, 192, nullptr, 151, 128, 5));
+    assert(!rn_scanout::copyPackedRows(out, 192, source, SIZE_MAX, 128, 2));
+    assert(!rn_scanout::copyPackedRows(out, SIZE_MAX - 63, source, 151, 128, 2));
     assert(!std::memcmp(expected, out, sizeof(out)));
 }

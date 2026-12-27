@@ -41,8 +41,9 @@ template<uint64_t (*convert)(uint64_t) = nullptr>
 inline bool copyPackedRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                            size_t bytes, size_t rows) {
 #if defined(__x86_64__)
-    if (!bytes || !rows || ((reinterpret_cast<uintptr_t>(dst) | dstPitch | bytes) & 63u) ||
-        bytes > dstPitch || bytes > srcPitch) return false;
+    if (!dst || !src || !bytes || !rows || ((reinterpret_cast<uintptr_t>(dst) | dstPitch | bytes) & 63u) ||
+        bytes > dstPitch || bytes > srcPitch || dstPitch > SIZE_MAX / rows || srcPitch > SIZE_MAX / rows)
+        return false;
     for (size_t y = 0; y < rows; ++y)
         streamLines<convert>(dst + y * dstPitch, src + y * srcPitch, bytes);
     return true;
@@ -115,31 +116,56 @@ constexpr uint64_t scaleStep(size_t srcWidth, size_t width) {
     return ((uint64_t(srcWidth) << 32) + width - 1) / width;
 }
 
+// For 3:2 enlargement floor(2*x/3) maps ABCD to AABCCD. Convert each
+// input pair just once, then duplicate in registers. Whole output lines
+// imply a multiple of 48 output pixels and 32 source pixels at this ratio.
+template<uint64_t (*convert)(uint64_t)>
+inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth) {
+    uint64_t *out = reinterpret_cast<uint64_t *>(dst);
+    for (size_t x = 0; x < srcWidth; x += 4, out += 3) {
+        uint64_t ab, cd;
+        __builtin_memcpy(&ab, src + 4 * x, sizeof(ab));
+        __builtin_memcpy(&cd, src + 4 * x + 8, sizeof(cd));
+        if constexpr (convert != nullptr) {
+            ab = convert(ab);
+            cd = convert(cd);
+        }
+        const uint64_t aa = (ab << 32) | static_cast<uint32_t>(ab);
+        const uint64_t bc = (ab >> 32) | (cd << 32);
+        __asm__ volatile("movnti %1, %0" : "=m"(out[0]) : "r"(aa));
+        __asm__ volatile("movnti %1, %0" : "=m"(out[1]) : "r"(bc));
+        __asm__ volatile("movnti %1, %0" : "=m"(out[2]) : "r"(cd));
+    }
+}
+
 template<uint64_t (*convert)(uint64_t)>
 inline void streamScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
-                             size_t width, size_t height, size_t srcWidth, size_t srcHeight) {
+                             size_t width, size_t height, size_t srcWidth, size_t srcHeight,
+                             bool threeHalves) {
     const uint64_t step = scaleStep(srcWidth, width);
     for (size_t y = 0; y < height; ++y) {
         const uint8_t *row = src + (y * srcHeight / height) * srcPitch;
-        if (srcWidth == width) streamLines<convert>(dst + y * dstPitch, row, width * 4);
+        if (threeHalves) streamThreeHalves<convert>(dst + y * dstPitch, row, srcWidth);
+        else if (srcWidth == width) streamLines<convert>(dst + y * dstPitch, row, width * 4);
         else streamLines<convert, true>(dst + y * dstPitch, row, width * 4, step);
     }
 }
 
 inline bool copyScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                            size_t width, size_t height, size_t srcWidth, size_t srcHeight,
-                           bool convert, bool usePext) {
+                           bool convert, bool usePext, bool specialize = true) {
     if (!dst || !src || !width || width > 65536 || !height || height > UINT32_MAX ||
         !srcWidth || srcWidth > UINT32_MAX || !srcHeight || srcHeight > UINT32_MAX ||
         ((reinterpret_cast<uintptr_t>(dst) | dstPitch | (width * 4)) & 63u) ||
         dstPitch < width * 4 || srcPitch < srcWidth * 4 ||
         dstPitch > SIZE_MAX / height || srcPitch > SIZE_MAX / srcHeight) return false;
+    const bool ratio = specialize && srcWidth * 3 == width * 2;
     if (!convert)
-        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     else if (usePext)
-        streamScaledRows<packArgb2101010Pext>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<packArgb2101010Pext>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     else
-        streamScaledRows<packArgb2101010Pair>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<packArgb2101010Pair>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     return true;
 }
 #endif
