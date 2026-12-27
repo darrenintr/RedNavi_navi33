@@ -38,24 +38,48 @@ clear, so new Accel2 always copies the whole frame with that probe.
   Vertical-only scaling reuses the packed row loop. Wider outputs and
   layouts unsuitable for complete 64-byte stores use the scalar fallback.
   Unscaled BGRA frames continue through the existing packed copy loop.
+  For exact 3:2 horizontal enlargement, four pixels ABCD map to AABCCD.
+  Two packed loads and three integer stores replace six indexed loads.
+  This also works for a padded 1280×720 source with a 7680-byte pitch.
+  At exactly 3:2 on both axes the converted path streams one conversion
+  of row A to both copies of A in AAB. BGRA uses one row at a time.
+  Scaling remains ineligible for a native in-place DCN target.
 * `rednavi_accel2_delta=1` opts into partial writes. The default is off.
   It requires the RX 7600 streaming path, matching P4 and Accel2 support,
   exclusive CPU slots, identical packed formats and tightly packed 1:1
   geometry. Exporting a reserved scanout buffer disables reuse for the
   rest of the probe's lifetime because a mapping may outlive its handle.
 * One host image and one slot mask byte per 64-byte line cost 8,424,000
-  bytes at 1080p, an increase of 113,400 bytes over the 512-byte masks.
-  The cap remains 16 MiB. Unsupported sizes or allocation failure use
-  full copies. A skipped line must match the reference exactly and have
-  the destination slot's bit set. Eight clean lines can be checked together.
+  bytes at 1080p. The 1080p allocation also holds up to 256 offsets and
+  exact 64-byte lines for each of three slots, for a total of 8,476,224
+  bytes. The cap remains 16 MiB. Unsupported sizes or allocation failure
+  use full copies. A line can be skipped when it matches the reference
+  exactly and the destination slot's bit is set, or when its offset and
+  all 64 bytes match that slot's retained line. The first recurring line
+  enables the remaining history entries. Every visit replaces the list,
+  including after bulk overwrites. Eight clean lines can be checked together.
   A change to both end words refreshes all eight. Edges and partly populated
-  slots are handled line by line. Replacing a line resets its mask and
-  streams from the new snapshot. No comparison reads the write-combined BAR.
+  slots are handled line by line. Replacing a line resets its mask.
+  No comparison reads the write-combined BAR.
   A generation or address change, conversion, scaling or rejected flip
   discards prior matches.
 * Changes in at least 16 of 32 sampled words force a full copy and invalidate
-  the reference. Sampling can never authorize a skipped write. Both paths
-  finish their integer streaming stores with a single fence before the flip.
+  the reference. At 1080p each band uses a different horizontal position.
+  The old spacing hit only four columns. Sampling can never authorize a
+  skipped write. Both paths finish their integer streaming stores with
+  a single fence before the flip.
+* Only a successful tracked CPU flip can return an optional publication
+  number. For exact native-sized BGRA, Accel2 may compare the full host
+  source with the shadow before asking for another slot. A changed line
+  can rule out a match cheaply. A moving edit or a failed full comparison
+  suppresses the precheck until the copy loop sees an unchanged image.
+  After the fence P4 must still confirm the same publication, live layout
+  and pending or scanned address with no conflicting writer. A confirmed
+  repeat takes no lease and issues no flip. An older P4 returns no number.
+  No content check reads WC memory or relies on the IOSurface unlock seed.
+
+See [Navi 33 display replay](navi33-display-replay.md) for the newer Linux
+traffic and scheduler experiment. The measurements below predate it.
 
 ## Host measurements
 

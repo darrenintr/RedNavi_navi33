@@ -32,7 +32,9 @@
 
 ## 驗證及讀數
 
-`make test` 包含核心狀態機與 macOS 傳輸 ABI 測試。設有外置配方的 macOS 主機也會執行 `make test-m2v-p0`，以真實 IOSurface 驗證資格選擇、失敗、整幅回復和交接。主機測試不向實機提交顯示工作。
+`make test` 包含核心狀態機與傳輸 ABI 測試。Linux 的 IOKit 替身與 macOS 測試共用正式 C 傳輸和 UAPI 結構。單獨執行 `make test-display-host` 不需要 Vulkan。設有外置配方的 macOS 主機也會執行 `make test-m2v-p0`，以真實 IOSurface 驗證資格選擇、失敗、整幅回復和交接。主機測試不向實機提交顯示工作。
+
+[顯示重播與驗收](navi33-display-replay.md) 說明如何核對三層 Accel2 UUID、區分 CPU 寫入與原生鎖存、重播多種桌面更新，以及檢查斷線後的槽位生命週期。下列實機紀錄保留當時的版本與測試條件。
 
 `rn_m2v_ws_compositor BUNDLE --p0` 是需在獨立測試環境顯式執行的離屏 GPU 測試。傳入通用探測版套件的絕對路徑。測試驗證整幅綠底、右下角 576×360 紅區、第二個包裝讀取佇列上的藍色畫面和主機恢復。既有[原地目標離屏驗證](direct-scanout.md)另有獨立紀錄。
 
