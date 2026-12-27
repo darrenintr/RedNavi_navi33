@@ -989,7 +989,7 @@ class RedNaviProbe : public IOService {
     IOReturn recordDirectPresentation(IOReturn result);
     IOReturn restoreDirectScanout();
     IOReturn acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out, uint64_t needBytes,
-                                   rn_dcn_scanout::CpuScanoutLayout *layout, rn_dcn_scanout::CpuRepeat *repeat);
+                                   rn_dcn_scanout::CpuScanoutLayout *layout, rn_dcn_scanout::CpuAcquireOptions *options);
     IOReturn flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped, uint64_t *receipt);
     void closeScanout(const IOUserClient *owner);
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
@@ -4880,7 +4880,7 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
         return acquireCpuScanoutSlot(static_cast<rn_dcn_scanout::CpuScanoutSlot *>(p1),
                                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2)),
                                      static_cast<rn_dcn_scanout::CpuScanoutLayout *>(p3),
-                                     static_cast<rn_dcn_scanout::CpuRepeat *>(p4));
+                                     static_cast<rn_dcn_scanout::CpuAcquireOptions *>(p4));
     if (name && name->isEqualTo("rednavi-dcn-cpu-flip"))
         return flipCpuScanoutSlot(static_cast<const rn_dcn_scanout::CpuScanoutSlot *>(p1),
                                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2)),
@@ -11848,16 +11848,19 @@ void RedNaviProbe::resetCpuScanoutLocked(bool clearLastSlot) {
 
 IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out, uint64_t needBytes,
                                              rn_dcn_scanout::CpuScanoutLayout *layout,
-                                             rn_dcn_scanout::CpuRepeat *repeat) {
+                                             rn_dcn_scanout::CpuAcquireOptions *options) {
     if (!out) return kIOReturnBadArgument;
     *out = {};
     if (layout) layout->exclusive = false;
-    if (repeat) repeat->confirmed = false;
+    if (options) options->confirmed = false;
     if (!modeLock) return kIOReturnUnsupported;
     constexpr int attempts = 20;
     for (int attempt = 0; attempt < attempts; attempt++) {
         {
             RNLockGuard guard(modeLock);
+            if (options && options->croppedId && renderEnabled &&
+                !rendered.hostOnly(options->croppedId, options->croppedSeed))
+                return kIOReturnAborted;
             if (!navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
                 !navi33Aperture || !cpuScanoutFlipEnabled)
                 return kIOReturnUnsupported;
@@ -11881,12 +11884,12 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
             const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
             const uint32_t writers = retireDirectWritersLocked();
             const uint32_t actual = st == kScanPending ? navi33Scan.pendingSurface : inUse;
-            if (repeat && layout && layout->matches(1920,1080,7680,0) &&
+            if (options && options->publication && layout && layout->matches(1920,1080,7680,0) &&
                 needBytes == rn_dcn_scanout::BoundTargets::bytes && !armedFlip.valid &&
-                cpuWriter.confirms(repeat->publication, actual) && !(writers & (1u << actual))) {
+                cpuWriter.confirms(options->publication, actual) && !(writers & (1u << actual))) {
                 // Acknowledge the existing publication without leasing,
                 // modifying or counting another frame on the active slot.
-                repeat->confirmed = true;
+                options->confirmed = true;
                 ++navi33Scan.submits.cpuRepeats;
                 publishNavi33ScanMaybe(false);
                 return kIOReturnSuccess;

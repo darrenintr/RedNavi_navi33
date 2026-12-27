@@ -48,6 +48,7 @@ public:
 
     // Observe only after the consumer actually sees the original destination.
     void observe(uint32_t id) { queue.observe(id); }
+    void forget(uint32_t id) { queue.forget(id); }
     bool knows(uint32_t id) const { return queue.knows(id); }
     // The real display has already qualified the plane. Queue::take
     // observes it exactly once, including on the first CPU presentation.

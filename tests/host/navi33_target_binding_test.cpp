@@ -145,6 +145,13 @@ int main() {
     assert(acquire() == kIOReturnNotFound && !probe.q.entries && !probe.refreshes);
     noPins();
     assert(!probe.rendered.take(17,1,true));
+    // A later non-native presentation of the same ID retracts the old
+    // observation, without losing the general HiDPI destination.
+    assert(probe.rendered.plan(17,2,false).hostValid);
+    assert(probe.directScanout.knows(17));
+    assert(acquire() == kIOReturnNotFound && !probe.q.entries && !probe.refreshes);
+    noPins();
+    assert(!probe.rendered.plan(17,3,true).surface);
     req.reserved = 0;
     assert(acquire() == kIOReturnNotPermitted);
     req.reserved = RN_DCN_TARGET_HOST_VALID;
@@ -194,7 +201,9 @@ int main() {
     const auto initial = out;
     const auto lookups = probe.q.entries, reads = probe.refreshes;
     assert(acquire() == kIOReturnNotReady && probe.refreshes == reads);
+    assert(!probe.rendered.plan(17,1,false).hostValid); // writing, even while ineligible
     assert(probe.rendered.finish({initial.token,6,1,RN_DCN_FINISH_READY,0},true));
+    assert(acquire() == kIOReturnNotFound && probe.refreshes == reads);
     assert(!probe.rendered.take(17,2) && probe.rendered.take(17,1) == 6);
     ++req.gpu_va[1];
     assert(acquire() == kIOReturnBadArgument);

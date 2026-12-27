@@ -70,6 +70,8 @@ static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets re
     auto repeat = targets.plan(id,2,true);
     assert(repeat.repeat && repeat.hostValid && repeat.surface == a.surface);
     assert(!targets.plan(id,2,false).surface);
+    assert(!targets.begin(req,0,0,b)); // last plane is no longer eligible
+    assert(targets.plan(id,2,true).repeat); // requalification keeps the resident frame
     // Two CPU requests, then a private request overtake each other.
     // Even with a system front all three old addresses remain reserved.
     targets.supersede(1);
@@ -110,6 +112,7 @@ static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets re
     targets.didPresent(id + 1,6,a.surface);
     assert(!targets.plan(id + 1,6,false).surface);
     assert(!targets.plan(id + 1,6,false).hostValid);
+    assert(!targets.hostOnly(id + 1,0) && !targets.hostOnly(id + 1,6) && targets.hostOnly(id + 1,7));
     assert(targets.plan(id + 1,6,true).repeat);
     targets.latched(a.surface);
     assert(targets.nativeLatched == 1); // exclusive is counted separately

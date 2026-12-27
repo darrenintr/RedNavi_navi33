@@ -1523,7 +1523,11 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         if (!cpuAcqSym) cpuAcqSym = OSSymbol::withCString("rednavi-dcn-cpu-acquire");
         if (!cpuFlipSym) cpuFlipSym = OSSymbol::withCString("rednavi-dcn-cpu-flip");
         if (!cpuCancelSym) cpuCancelSym = OSSymbol::withCString("rednavi-dcn-cpu-cancel");
-        rn_dcn_scanout::CpuRepeat repeat {};
+        rn_dcn_scanout::CpuAcquireOptions options {};
+        if (!fullSurfaceDirect) {
+            options.croppedId = surf->getSurfaceID();
+            options.croppedSeed = surf->getUnlockSeed();
+        }
         if (gDeltaScanout && previous && nativePlane && gDelta.quiet()) {
             // An exact host comparison is safe even when all three WC
             // slots are busy. P4 still has to confirm the resident output.
@@ -1531,13 +1535,13 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             if (!sb) return finishTransaction();
             if (gDelta.identical(sb, frameBytes)) {
                 asm volatile("sfence" ::: "memory");
-                repeat.publication = previous;
+                options.publication = previous;
             }
         }
         const IOReturn acquired = cpuAcqSym && cpuFlipSym && cpuCancelSym ? probe->callPlatformFunction(
                 cpuAcqSym, false, &cpuSlot,
                 reinterpret_cast<void *>(static_cast<uintptr_t>(frameBytes)),
-                &layout, repeat.publication ? &repeat : nullptr) : kIOReturnNoMemory;
+                &layout, (options.publication || options.croppedId) ? &options : nullptr) : kIOReturnNoMemory;
         if (acquired == kIOReturnAborted) {
             // Unknown pending flip or a stale snapshot. The framebuffer
             // fallback would use the same unverified geometry and ownership.
@@ -1545,7 +1549,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             return finishTransaction();
         }
         if (acquired == kIOReturnSuccess) {
-            if (repeat.confirmed && repeat.publication == previous && previous && !cpuSlot.slot) {
+            if (options.confirmed && options.publication == previous && previous && !cpuSlot.slot) {
                 gDeltaReceipt = previous;
                 rnPublishDisplayReady();
                 return finishTransaction();

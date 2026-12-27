@@ -101,6 +101,14 @@ static void interleavedDestinations() {
     lru.observe(100); // touch 100 so 101 becomes the LRU victim
     lru.observe(200);
     assert(lru.knows(100) && lru.knows(200) && !lru.knows(101));
+    lru.forget(100);
+    lru.forget(0);
+    lru.forget(777);
+    assert(!lru.knows(100) && lru.knows(131) && lru.knows(200));
+    lru.observe(131);
+    lru.observe(300);
+    lru.observe(400);
+    assert(lru.knows(131) && !lru.knows(102) && lru.knows(103));
 }
 
 static void asyncPendingFenceSlots() {

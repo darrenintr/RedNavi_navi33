@@ -182,9 +182,11 @@ struct BoundTargets {
         ++presented;
     }
     bool hostStale(uint32_t id, uint32_t seed) const {
-        if (id && seed)
+        // A missing seed cannot prove a new host generation after a
+        // display-only write. Retain the old frame until a real unlock.
+        if (id)
             for (const auto &p : hostless)
-                if (id == p.id && (seed == p.seed || seed == p.rejected)) return true;
+                if (id == p.id && (!seed || seed == p.seed || seed == p.rejected)) return true;
         return false;
     }
     bool repeated(uint32_t id, uint32_t seed, uint32_t actual) const {
@@ -199,14 +201,19 @@ struct BoundTargets {
         bool repeat;      // verify front/pending before acknowledging reuse
         bool hostValid;   // safe CPU fallback if submission or reuse fails
     };
+    bool hostOnly(uint32_t id, uint32_t seed) {
+        pool.forget(id);
+        return !writing(id) && !hostStale(id, seed);
+    }
     Presentation plan(uint32_t id, uint32_t seed, bool eligiblePlane) {
-        if (eligiblePlane) ++nativePlanes;
+        if (!eligiblePlane) return {0, false, hostOnly(id, seed)};
+        ++nativePlanes;
         // The unlock seed can be visible before FINISH. Neither contract
         // permits reading the host or repeating during this window.
         if (writing(id)) return {0, false, false};
-        const uint32_t surface = take(id, seed, eligiblePlane);
+        const uint32_t surface = take(id, seed);
         if (surface) return {surface, false, native(surface)};
-        if (eligiblePlane && repeated(id, seed, lastSurface))
+        if (repeated(id, seed, lastSurface))
             return {lastSurface, true, native(lastSurface)};
         return {0, false, !hostStale(id, seed)};
     }

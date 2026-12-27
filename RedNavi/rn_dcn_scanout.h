@@ -90,9 +90,25 @@ public:
         knownTick[victim] = ++nextKnownTick;
     }
     bool knows(uint32_t id) const {
-        if (id)
-            for (uint32_t value : known) if (value == id) return true;
+        if (id) for (uint32_t value : known) {
+            if (!value) break;
+            if (value == id) return true;
+        }
         return false;
+    }
+    // Retract only the observation. Neither a pending write nor a READY
+    // ticket is retired by a change of plane geometry.
+    void forget(uint32_t id) {
+        for (unsigned i = 0; i < kDestinations && known[i]; ++i) {
+            if (known[i] != id) continue;
+            unsigned last = i;
+            while (last + 1 < kDestinations && known[last + 1]) ++last;
+            known[i] = known[last];
+            knownTick[i] = knownTick[last];
+            known[last] = 0;
+            knownTick[last] = 0;
+            return;
+        }
     }
 
     // busy: bit s set when surface s belongs to the display (scanned out now or
@@ -277,9 +293,12 @@ struct CpuScanoutLayout {
 // Optional kernel-to-kernel extension. Older probes ignore both pointers,
 // so the caller never obtains a nonzero publication from them. A receipt
 // proves residency only. Accel2 must independently compare every source byte.
-struct CpuRepeat {
+struct CpuAcquireOptions {
     uint64_t publication;
     bool confirmed;
+    // A real source crop bypasses the direct queue. Check the host
+    // generation and withdraw any older native observation under modeLock.
+    uint32_t croppedId, croppedSeed;
 };
 
 // Invalidation prevents presentation but cannot stop a CPU store already
