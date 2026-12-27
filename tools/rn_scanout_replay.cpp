@@ -15,13 +15,16 @@ namespace {
 using namespace rn_dcn_scanout;
 using rn_scanout::ScanoutDelta;
 constexpr size_t width = 1920, height = 1080, pitch = width * 4, bytes = pitch * height;
-constexpr size_t capacity = ScanoutDelta::storageBytes(bytes);
+constexpr size_t capacity = ScanoutDelta::preferredStorage(bytes);
 static_assert(bytes == BoundTargets::bytes && capacity <= (16u << 20));
 constexpr unsigned warmup = 12;
 enum Scene { Still, Small, Scroll, Motion, Three, Burst };
 const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4"};
-enum Path { Full, Delta, Repeat, Paths };
-const char *const paths[] = {"full", "delta", "repeat"};
+enum Path { Full, Delta, Repeat, Sparse, Paths };
+const char *const paths[] = {"full", "delta", "repeat", "sparse"};
+constexpr size_t capacityFor(Path path) {
+    return path == Full ? 0 : path == Sparse ? capacity : ScanoutDelta::storageBytes(bytes);
+}
 alignas(64) uint8_t source[bytes], reference[bytes], prior[3][bytes];
 struct Buffers {
     alignas(64) uint8_t slots[3][bytes], shadow[capacity];
@@ -83,7 +86,7 @@ struct Replay {
     template<bool count>
     void step(Path path, bool edge, bool record) {
         if (edge) latch();
-        if (path == Repeat && receipt && delta.quiet()) {
+        if (path >= Repeat && receipt && delta.quiet()) {
             rn_scanout::DeltaWork match;
             const bool same = delta.identical(source,bytes,count ? &match : nullptr);
             if (record && count) {
@@ -110,11 +113,11 @@ struct Replay {
         size_t skipped = 0;
         rn_scanout::DeltaWork work;
         auto *out = data->slots[slot - 1];
-        if (path == Full || !delta.copy<count>(out,source,bytes,dst,data->shadow,capacity,skipped,&work))
+        if (path == Full || !delta.copy<count>(out,source,bytes,dst,data->shadow,capacityFor(path),skipped,&work))
             require(rn_scanout::copyPackedRows(out,pitch,source,pitch,pitch,height));
         __asm__ volatile("sfence" ::: "memory");
         require(skipped <= bytes && writer.finish(dst,skipped,
-                path == Repeat && delta.quiet() ? &receipt : nullptr));
+                path >= Repeat && delta.quiet() ? &receipt : nullptr));
         if (pending) targets.supersede(pending);
         last = pending = slot;
         if (record) {
@@ -164,7 +167,7 @@ void run(Scene scene, unsigned frames, unsigned trial) {
         paint(scene,f);
         std::memcpy(reference,source,bytes);
         for (unsigned order = 0; order < Paths; ++order) {
-            // Cycle all six orders so a given path isn't always preceded
+            // Rotate and reverse the order so a path isn't always preceded
             // by the same source-cache warmup, even for periodic inputs.
             unsigned p = ((f & 1 ? Paths - order : order) + f / 2 + trial) % Paths;
             const auto start = std::chrono::steady_clock::now();
@@ -184,7 +187,7 @@ void run(Scene scene, unsigned frames, unsigned trial) {
                     trial,scenes[scene],paths[p],frames,percentile(times,frames,50),
                     percentile(times,frames,95),percentile(times,frames,99),
                     size_t(t.written),size_t(t.sampled),size_t(t.compared),size_t(t.shadow),
-                    t.fullCopies,t.redundant,t.flips,t.waits,p == Full ? 0 : capacity);
+                    t.fullCopies,t.redundant,t.flips,t.waits,capacityFor(Path(p)));
     }
     std::fflush(stdout);
 }

@@ -1318,7 +1318,7 @@ static void releaseScanoutDelta() {
 }
 static bool copyScanoutDelta(uint8_t *dst, const uint8_t *src, size_t bytes,
                              const rn_dcn_scanout::CpuScanoutSlot &slot, size_t &skipped) {
-    const size_t need = rn_scanout::ScanoutDelta::storageBytes(bytes);
+    const size_t need = rn_scanout::ScanoutDelta::preferredStorage(bytes);
     if (!need) {
         releaseScanoutDelta();
         return false;

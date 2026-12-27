@@ -183,6 +183,72 @@ static void checkDenseRecovery() {
     }
     assert(bypassed && skipped == bytes);
 }
+
+static void checkRotatingEdits() {
+    using rn_scanout::ScanoutDelta;
+    constexpr size_t pitch = 7680, bytes = pitch * 1080;
+    constexpr size_t base = ScanoutDelta::storageBytes(bytes);
+    constexpr size_t capacity = base + 3 * 256 * (64 + sizeof(uint32_t));
+    static_assert(capacity <= (16u << 20));
+    static_assert(ScanoutDelta::preferredStorage(bytes) == capacity);
+    static_assert(!ScanoutDelta::preferredStorage(SIZE_MAX));
+    alignas(64) static uint8_t out[3][bytes], source[bytes + 1], storage[capacity + 2];
+    uint8_t *const src = source + 1;
+    storage[0] = storage[capacity + 1] = 0x73;
+    ScanoutDelta delta;
+    rn_scanout::DeltaWork work;
+    unsigned generation = 1;
+    auto step = [&](unsigned slot, size_t limit, uint64_t remap = 0) {
+        rn_dcn_scanout::CpuScanoutSlot dst {slot, generation, slot * bytes + remap, bytes};
+        size_t skipped;
+        if (!delta.copy<true>(out[slot - 1], src, bytes, dst, storage + 1, limit, skipped, &work)) {
+            assert(!skipped);
+            assert(rn_scanout::copyPackedRows(out[slot - 1], pitch, src, pitch, pitch, 1080));
+        }
+        __asm__ volatile("sfence" ::: "memory");
+        assert(!std::memcmp(out[slot - 1], src, bytes));
+        assert(storage[0] == 0x73 && storage[capacity + 1] == 0x73);
+        return bytes - skipped;
+    };
+    auto patch = [&](unsigned value) {
+        for (unsigned y = 508; y < 572; ++y)
+            std::memset(src + pitch * y + 928 * 4, value, 64 * 4);
+    };
+    for (unsigned f = 0; f < 18; ++f) {
+        patch(1 + f % 3);
+        const auto written = step(1 + f % 3, capacity);
+        if (f >= 9) assert(!written); // same pixels already in this exact slot
+    }
+    patch(1);
+    src[571 * pitch + 992 * 4 - 1] ^= 0x80; // one bit at the end of the last saved line
+    assert(step(1, capacity) == 64);
+    patch(2);
+    assert(step(2, base) == 64 * 64 * 4); // basic storage remains a safe fallback
+    patch(3);
+    step(3, capacity);
+    for (unsigned f = 0; f < 9; ++f) {
+        patch(8 + f);
+        assert(step(1 + f % 3, capacity) == 64 * 64 * 4);
+        assert(work.shadow == 64 * 64 * 4 + 64); // no recurrence, only one extra line
+    }
+    for (unsigned f = 0; f < 60; ++f) {
+        // Reorder edits, exceed the sparse limit, then overwrite whole groups.
+        // No previous record may survive a bulk write to that slot.
+        if (f % 7 == 0) std::memset(src + 508 * pitch, f, 70 * pitch);
+        if (f % 9 == 0) std::memset(src, f, bytes);
+        patch(1 + f % 3);
+        if (f % 5) src[64 + 512 * (f % 100)] ^= 0x85;
+        step(1 + (f * 7 + f / 4) % 3, f % 13 ? capacity : base);
+    }
+    ++generation;
+    std::memset(out[0], 0xbc, bytes);
+    assert(step(1, capacity) == bytes);
+    std::memset(out[0], 0x35, bytes);
+    assert(step(1, capacity, 4096) == bytes);
+    delta.invalidate();
+    std::memset(out[2], 0x56, bytes);
+    assert(step(3, capacity) == bytes);
+}
 #endif
 
 int main() {
@@ -195,6 +261,7 @@ int main() {
     checkScaling();
     checkDelta();
     checkDenseRecovery();
+    checkRotatingEdits();
     // Odd source pitch and crop, two WC lines per row, one untouched line of padding.
     assert(rn_scanout::copyPackedRows(out, 192, source + 3, 151, 128, 5));
     __asm__ volatile("sfence" ::: "memory");

@@ -33,6 +33,34 @@ class ScanoutDelta {
     bool unchanged = false;
     size_t lastChange = 0;
 
+    // The latest image alone forgets a small recurring edit when another
+    // slot displays a different version of it. Retain up to 16 KiB of exact
+    // line contents per slot, plus their offsets, in the same allocation.
+    // Entry j only matches candidate j of the next update of this slot.
+    // Reordering or overflow can only cost a write, never justify a skip.
+    static constexpr unsigned kHistoryLines = 256;
+    static constexpr size_t kEntry = sizeof(uint32_t) + kLine;
+    static constexpr size_t kHistory = kHistoryLines * kEntry;
+    unsigned saved[kSlots] {};
+
+    template<bool measure>
+    static bool remember(uint8_t *entry, bool prior, uint32_t offset,
+                         const uint8_t *line, DeltaWork *work) {
+        uint8_t *data = entry + sizeof(offset);
+        if (prior) {
+            uint32_t previous;
+            __builtin_memcpy(&previous, entry, sizeof(previous));
+            if (previous == offset) {
+                if constexpr (measure) work->compared += kLine;
+                if (!__builtin_memcmp(data, line, kLine)) return true;
+            }
+        }
+        if constexpr (measure) work->shadow += kLine;
+        __builtin_memcpy(entry, &offset, sizeof(offset));
+        __builtin_memcpy(data, line, kLine);
+        return false;
+    }
+
     // Samples can only select a full copy. Skipping a write always requires
     // the exact comparison below. Track even bypassed frames so a continuous
     // full-screen change never needs a periodic full shadow rebuild.
@@ -63,6 +91,12 @@ public:
         if (!bytes || bytes > kBudget || (bytes & 63u)) return 0;
         const size_t total = bytes + bytes / kLine;
         return total <= kBudget ? total : 0;
+    }
+
+    static constexpr size_t preferredStorage(size_t bytes) {
+        const size_t base = storageBytes(bytes);
+        return bytes == 7680u * 1080u && base && base <= kBudget - kSlots * kHistory
+            ? base + kSlots * kHistory : base;
     }
 
     void invalidate() { valid = sampled = false; }
@@ -119,6 +153,9 @@ public:
         const uint8_t bit = static_cast<uint8_t>(1u << index);
         const uint64_t bits = 0x0101010101010101ull * bit;
         uint8_t *owners = image + bytes;
+        const size_t preferred = preferredStorage(bytes);
+        const bool history = preferred > need && capacity >= preferred;
+        if (!valid || !history) for (auto &count : saved) count = 0;
         if (!valid) {
             lastChange = 0;
             if constexpr (measure) work->shadow += bytes;
@@ -130,6 +167,7 @@ public:
         }
         skipped = bytes;
         bool equal = true;
+        unsigned kept = 0, limit = history ? 1 : 0;
         for (size_t off = 0; off < bytes; off += kBlock) {
             const size_t n = bytes - off < kBlock ? bytes - off : kBlock;
             uint8_t *masks = owners + off / kLine;
@@ -184,10 +222,24 @@ public:
                 } else {
                     mask |= bit;
                 }
+                if (kept < limit) {
+                    uint8_t *entry = storage + need + index * kHistory + kept * kEntry;
+                    const bool prior = kept < saved[index];
+                    ++kept;
+                    if (remember<measure>(entry, prior, static_cast<uint32_t>(off + i), ref + i, work)) {
+                        // Spend more than one line of bookkeeping only
+                        // after the first edit actually recurs in this slot.
+                        limit = kHistoryLines;
+                        continue;
+                    }
+                }
                 streamLines(dst + off + i, ref + i, kLine);
                 skipped -= kLine;
             }
         }
+        // Replace the complete list, even on a clean frame or bulk write.
+        // A line overwritten by a fast 512-byte store loses its old proof.
+        saved[index] = kept;
         unchanged = equal;
         return true;
 #else
