@@ -5,6 +5,13 @@
 
 namespace rn_scanout {
 #if defined(__x86_64__)
+// A specialization keeps the identity path free of indirect calls without
+// a constexpr address comparison on sanitizer-instrumented functions.
+template<uint64_t (*convert)(uint64_t)>
+inline uint64_t convertPair(uint64_t word) { return convert(word); }
+template<>
+inline uint64_t convertPair<nullptr>(uint64_t word) { return word; }
+
 // The copy paths supply whole, aligned WC lines. The unscaled instantiations
 // use one 64-bit source load per store and have no resampling arithmetic.
 template<uint64_t (*convert)(uint64_t) = nullptr, bool scaleX = false>
@@ -27,7 +34,7 @@ inline void streamLines(uint8_t *dst, const uint8_t *src, size_t bytes, uint64_t
             } else {
                 __builtin_memcpy(&word, src + i + 8 * j, sizeof(word));
             }
-            if constexpr (convert != nullptr) word = convert(word);
+            word = convertPair<convert>(word);
             __asm__ volatile("movnti %1, %0" : "=m"(out[i / 8 + j]) : "r"(word));
         }
     }
@@ -126,10 +133,8 @@ inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth)
         uint64_t ab, cd;
         __builtin_memcpy(&ab, src + 4 * x, sizeof(ab));
         __builtin_memcpy(&cd, src + 4 * x + 8, sizeof(cd));
-        if constexpr (convert != nullptr) {
-            ab = convert(ab);
-            cd = convert(cd);
-        }
+        ab = convertPair<convert>(ab);
+        cd = convertPair<convert>(cd);
         const uint64_t aa = (ab << 32) | static_cast<uint32_t>(ab);
         const uint64_t bc = (ab >> 32) | (cd << 32);
         __asm__ volatile("movnti %1, %0" : "=m"(out[0]) : "r"(aa));

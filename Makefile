@@ -807,10 +807,41 @@ HOST_SHIM_FLAGS := -dynamiclib
 HOST_SHIM_NM := nm -gU
 HOST_SHIM_PREFIX := _
 endif
-test:
-	@mkdir -p build
-	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(HOST_OS)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
-	./build/rn_target_transport_test
+
+.PHONY: test-display-host test-display-sanitize
+# Standalone host contracts require no device, firmware or Vulkan SDK.
+DISPLAY_OUT ?= build
+DISPLAY_SAN := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+ifeq ($(HOST_OS),Linux)
+DISPLAY_SAN += -no-pie
+endif
+test-display-host:
+	@mkdir -p $(DISPLAY_OUT)
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(HOST_OS)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/rn_target_transport_test
+	$(DISPLAY_OUT)/rn_target_transport_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/scanout_rows_test
+	$(DISPLAY_OUT)/scanout_rows_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_dcn_scanout_queue_test
+	$(DISPLAY_OUT)/navi33_dcn_scanout_queue_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_render_target_test
+	$(DISPLAY_OUT)/navi33_render_target_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_bound_targets_test
+	$(DISPLAY_OUT)/navi33_bound_targets_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_target_binding_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_target_binding_test
+	$(DISPLAY_OUT)/navi33_target_binding_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_present_pacing_test
+	$(DISPLAY_OUT)/navi33_present_pacing_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_dcn_display_features_test
+	$(DISPLAY_OUT)/navi33_dcn_display_features_test
+	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
+	python3 -m unittest discover -s tests/host -p rn_display_replay_test.py
+
+test-display-sanitize:
+	$(MAKE) test-display-host DISPLAY_OUT=build/display-sanitize DISPLAY_FLAGS="$(DISPLAY_SAN)"
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -fno-builtin $(DISPLAY_SAN) tools/rn_scanout_replay.cpp -o build/display-sanitize/replay
+	build/display-sanitize/replay 24 1 > /dev/null
+
+test: test-display-host
 ifeq ($(HOST_OS),Darwin)
 	$(MAKE) test-panel
 ifeq ($(RN_MTL_BACKEND),m2v)
@@ -823,8 +854,6 @@ endif
 	$(MAKE) build/rn_surface_writers_test
 	./build/rn_surface_writers_test
 endif
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
-	./build/scanout_rows_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi tests/host/rn_uapi_contract_test.c -o build/rn_uapi_contract_test
 	./build/rn_uapi_contract_test
 	python3 mesa-bridge/refresh_patch.py --check
@@ -865,14 +894,6 @@ endif
 	./build/rn_fb_attr_policy_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test
 	./build/rn_dcn_lab_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
-	./build/navi33_dcn_scanout_queue_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp -o build/navi33_render_target_test
-	./build/navi33_render_target_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp -o build/navi33_bound_targets_test
-	./build/navi33_bound_targets_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_target_binding_test.cpp -o build/navi33_target_binding_test
-	./build/navi33_target_binding_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
 	./build/rn_sync_order_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test
@@ -993,8 +1014,6 @@ endif
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
-	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
-	python3 -m unittest discover -s tests/host -p rn_display_replay_test.py
 	python3 -m unittest discover -s tests/host -p rn_m2v_build_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
@@ -1118,14 +1137,10 @@ endif
 	./build/navi33_gfx_cg_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_accel_perf_stats_test.cpp -o build/rn_accel_perf_stats_test
 	./build/rn_accel_perf_stats_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp -o build/navi33_present_pacing_test
-	./build/navi33_present_pacing_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -Itools tests/host/rn_frame_stats_test.c -o build/rn_frame_stats_test
 	./build/rn_frame_stats_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
 	./build/navi33_pm_suspend_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test
-	./build/navi33_dcn_display_features_test
 	$(CC) -std=c11 -Wall -Wextra -Werror $(HOST_ENCODE_HEADERS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(HOST_SHIM_FLAGS) -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
