@@ -48,6 +48,10 @@ public:
 
     // Observe only after the consumer actually sees the original destination.
     void observe(uint32_t id) { queue.observe(id); }
+    bool knows(uint32_t id) const { return queue.knows(id); }
+    // The real display has already qualified the plane. Queue::take
+    // observes it exactly once, including on the first CPU presentation.
+    uint32_t observeAndTake(uint32_t id, uint32_t seed) { return queue.take(id, seed); }
 
     // Empty lease means encode the original IOSurface render pass unchanged.
     RenderLease begin(const RenderRequest &r, uint32_t displayBusy) {

@@ -854,6 +854,8 @@ endif
 	./build/navi33_render_target_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp -o build/navi33_bound_targets_test
 	./build/navi33_bound_targets_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_target_binding_test.cpp -o build/navi33_target_binding_test
+	./build/navi33_target_binding_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
 	./build/rn_sync_order_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test

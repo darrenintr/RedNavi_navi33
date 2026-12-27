@@ -167,8 +167,7 @@ struct BoundTargets {
     }
     uint32_t take(uint32_t id, uint32_t seed, bool eligiblePlane = true) {
         if (!eligiblePlane) return 0;
-        pool.observe(id);
-        const uint32_t slot = pool.take(id, seed);
+        const uint32_t slot = pool.observeAndTake(id, seed);
         if (slot && !(coherent & (1u << slot))) entry(id)->waiting = false;
         return slot ? first + slot - 1 : 0;
     }

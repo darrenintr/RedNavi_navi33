@@ -87,22 +87,52 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
     if (!renderExclusive && in.reserved != RN_DCN_TARGET_HOST_VALID) return kIOReturnNotPermitted;
     if (!in.iosurface_id || in.reserved > RN_DCN_TARGET_HOST_VALID || in.format != RN_DCN_TARGET_BGRA8 ||
         in.width != 1920 || in.height != 1080 || in.pitch != 7680) return kIOReturnBadArgument;
-    bool needsPins;
+    // Check both observations before the expensive first pin. The general
+    // direct queue also knows scaled surfaces and old Accel2 destinations.
+    auto admitted = [&]() -> IOReturn {
+        if (!canRenderLocked(client) || cpuWriter.busy() || rendered.writing(in.iosurface_id))
+            return kIOReturnNotReady;
+        if (!directScanout.knows(in.iosurface_id) || !rendered.pool.knows(in.iosurface_id))
+            return kIOReturnNotFound;
+        return kIOReturnSuccess;
+    };
+    using Pin = rn_dcn_scanout::BoundTargets::Pin;
+    auto acquireLocked = [&](const Pin *pins) -> IOReturn {
+        uint32_t base = 0;
+        if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnNotReady;
+        const int status = refreshNavi33Flip(base);
+        if (status != kScanOk && !(status == kScanPending && navi33Scan.pendingSurface))
+            return kIOReturnNotReady;
+        if (pins) {
+            for (unsigned i = 0; i < 3; ++i) rendered.pins[i] = pins[i];
+            renderOwner = client;
+        }
+        const auto inUse = navi33SurfaceAt(navi33Scan.inuseMc);
+        if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) return kIOReturnSuccess;
+        if (pins) {
+            renderOwner = nullptr;
+            for (auto &pin : rendered.pins) pin = {};
+        }
+        return kIOReturnNotReady;
+    };
+
     uint32_t epoch;
     uint64_t maps;
     {
         RNLockGuard guard(modeLock);
         if (in.reserved == RN_DCN_TARGET_HOST_VALID && client->importTask == displayRoleTask)
             ++rendered.nativeRequests;
-        if (!canRenderLocked(client)) return kIOReturnNotReady;
-        if (!directScanout.knows(in.iosurface_id)) return kIOReturnNotFound;
-        needsPins = !renderOwner;
+        const IOReturn rc = admitted();
+        if (rc != kIOReturnSuccess) return rc;
+        // No VM work or lock handoff on an existing binding. Keep the
+        // geometry, owner, address and live display checks on every lease.
+        if (renderOwner)
+            return rendered.matches(in) ? acquireLocked(nullptr) : kIOReturnBadArgument;
         epoch = rendered.epoch;
         maps = renderMapChanges;
-        if (!needsPins && !rendered.matches(in)) return kIOReturnBadArgument;
     }
-    rn_dcn_scanout::BoundTargets::Pin candidate[3] {};
-    if (needsPins && !pinRenderTargets(client->importTask, in, candidate)) {
+    Pin candidate[3] {};
+    if (!pinRenderTargets(client->importTask, in, candidate)) {
         RNLockGuard guard(modeLock);
         ++rendered.pinMisses;
         return kIOReturnNotReady;
@@ -110,23 +140,10 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
     IOReturn rc = kIOReturnNotReady;
     {
         RNLockGuard guard(modeLock);
-        uint32_t base = 0;
-        if (epoch == rendered.epoch && canRenderLocked(client) && !cpuWriter.busy() &&
-            (!needsPins || maps == renderMapChanges) && needsPins == !renderOwner &&
-            directScanout.knows(in.iosurface_id) &&
-            ipBase(kRNHwIdDmu, &base, 2)) {
-            const int status = refreshNavi33Flip(base);
-            if (status == kScanOk || (status == kScanPending && navi33Scan.pendingSurface)) {
-                if (needsPins) {
-                    for (unsigned i = 0; i < 3; ++i) rendered.pins[i] = candidate[i];
-                    renderOwner = client;
-                    needsPins = false;
-                }
-                const auto inUse = navi33SurfaceAt(navi33Scan.inuseMc);
-                if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) rc = kIOReturnSuccess;
-            }
-        }
+        if (!renderOwner && epoch == rendered.epoch && maps == renderMapChanges &&
+            admitted() == kIOReturnSuccess)
+            rc = acquireLocked(candidate);
     }
-    if (needsPins) for (const auto &pin : candidate) destroyBo(pin.bo);
+    if (rc != kIOReturnSuccess) for (const auto &pin : candidate) destroyBo(pin.bo);
     return rc;
 }
