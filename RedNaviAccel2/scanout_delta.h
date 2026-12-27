@@ -30,7 +30,7 @@ class ScanoutDelta {
     uint64_t samples[kSamples] {};
     bool sampled = false;
     bool valid = false;
-    bool unchanged = false;
+    bool tryRepeat = false;
     size_t lastChange = 0;
 
     // The latest image alone forgets a small recurring edit when another
@@ -101,17 +101,17 @@ public:
 
     void invalidate() { valid = sampled = false; }
 
-    // Avoid an extra scan on changing content. Even a long quiet streak
-    // is only a hint to try an exact match, never a reason to skip by itself.
-    bool quiet() const { return valid && unchanged; }
-    bool identical(const uint8_t *src, size_t bytes, DeltaWork *work = nullptr) const {
-        if (!quiet() || !src || length != bytes) return false;
-        // A recurring edit can reject a repeat cheaply. A match here
-        // cannot authorize anything, including a single skipped line.
-        if (work) work->sampled += 8;
-        if (differentWord(src + lastChange, image + lastChange)) return false;
+    // Try even the first repeat. An edit to the previous dirty line costs
+    // only a short negative check. On a miss or a change of location, wait
+    // until the ordinary copy loop observes an unchanged frame again.
+    bool mayRepeat() const { return valid && tryRepeat; }
+    bool identical(const uint8_t *src, size_t bytes, DeltaWork *work = nullptr) {
+        if (!mayRepeat() || !src || length != bytes) return false;
+        if (work) work->compared += kLine;
+        if (__builtin_memcmp(src + lastChange, image + lastChange, kLine)) return false;
         if (work) work->compared += bytes;
-        return !__builtin_memcmp(src, image, bytes);
+        tryRepeat = !__builtin_memcmp(src, image, bytes);
+        return tryRepeat;
     }
 
     // Only for tightly packed, 1:1 frames in exclusively CPU-written slots.
@@ -121,7 +121,6 @@ public:
               const rn_dcn_scanout::CpuScanoutSlot &slot, uint8_t *storage,
               size_t capacity, size_t &skipped, DeltaWork *work = nullptr) {
         skipped = 0;
-        unchanged = false;
         if constexpr (measure) {
             if (!work) { invalidate(); return false; }
             *work = {};
@@ -162,11 +161,12 @@ public:
             __builtin_memcpy(image, src, bytes);
             __builtin_memset(owners, bit, need - bytes);
             streamLines(dst, image, bytes);
-            valid = true;
+            valid = tryRepeat = true;
             return true;
         }
         skipped = bytes;
         bool equal = true;
+        const size_t previousChange = lastChange;
         unsigned kept = 0, limit = history ? 1 : 0;
         for (size_t off = 0; off < bytes; off += kBlock) {
             const size_t n = bytes - off < kBlock ? bytes - off : kBlock;
@@ -240,7 +240,8 @@ public:
         // Replace the complete list, even on a clean frame or bulk write.
         // A line overwritten by a fast 512-byte store loses its old proof.
         saved[index] = kept;
-        unchanged = equal;
+        if (equal) tryRepeat = true;
+        else if (previousChange != lastChange) tryRepeat = false;
         return true;
 #else
         (void)dst; (void)src; (void)bytes; (void)slot; (void)storage; (void)capacity;

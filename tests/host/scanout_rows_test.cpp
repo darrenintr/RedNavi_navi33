@@ -132,20 +132,30 @@ static void checkDelta() {
         assert(storage[need] == 0xff);
     };
     update(1, 0);
-    assert(!delta.quiet() && !delta.identical(src + 1,bytes));
+    assert(delta.mayRepeat() && delta.identical(src + 1,bytes));
     update(3, 0);
-    assert(delta.quiet() && delta.identical(src + 1,bytes));
+    assert(delta.mayRepeat() && delta.identical(src + 1,bytes));
     assert(!delta.identical(src + 1,bytes - 64) && !delta.identical(nullptr,bytes));
     src[bytes] ^= 1;
-    assert(!delta.identical(src + 1,bytes)); // last byte, outside any hint
+    rn_scanout::DeltaWork match;
+    assert(!delta.identical(src + 1,bytes,&match)); // last byte, outside any hint
+    assert(match.compared == bytes + 64 && !delta.mayRepeat());
+    assert(!delta.identical(src + 1,bytes,&match) && match.compared == bytes + 64);
     src[bytes] ^= 1;
     update(1, bytes);
+    assert(delta.mayRepeat());
     update(2, 0);
     src[512] ^= 1; // last byte of the first block
     src[bytes] ^= 2;
     update(3, bytes - 128);
-    assert(!delta.quiet());
+    assert(!delta.mayRepeat()); // dirty line moved, avoid a speculative extra scan
     update(2, bytes - 128);
+    assert(delta.mayRepeat() && delta.identical(src + 1,bytes));
+    src[bytes] ^= 0x80;
+    match = {};
+    assert(!delta.identical(src + 1,bytes,&match));
+    assert(match.compared == 64 && delta.mayRepeat()); // cheap rejection, keep checking
+    src[bytes] ^= 0x80;
     update(3, bytes);
     src[513] ^= 4;
     update(1, bytes - 192);

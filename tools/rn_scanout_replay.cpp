@@ -18,8 +18,8 @@ constexpr size_t width = 1920, height = 1080, pitch = width * 4, bytes = pitch *
 constexpr size_t capacity = ScanoutDelta::preferredStorage(bytes);
 static_assert(bytes == BoundTargets::bytes && capacity <= (16u << 20));
 constexpr unsigned warmup = 12;
-enum Scene { Still, Small, Scroll, Motion, Three, Burst };
-const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4"};
+enum Scene { Still, Small, Scroll, Motion, Three, Burst, Moving, Tail };
+const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4", "move64", "tail1"};
 enum Path { Full, Delta, Repeat, Sparse, Paths };
 const char *const paths[] = {"full", "delta", "repeat", "sparse"};
 constexpr size_t capacityFor(Path path) {
@@ -30,11 +30,24 @@ struct Buffers {
     alignas(64) uint8_t slots[3][bytes], shadow[capacity];
 } ram[Paths];
 
-void require(bool ok) {
-    if (!ok) std::abort();
+void require(bool ok, int line = __builtin_LINE()) {
+    if (ok) return;
+    std::fprintf(stderr,"scanout replay check failed at line %d\n",line);
+    std::abort();
 }
 
 void paint(Scene scene, unsigned frame) {
+    if (scene == Moving) {
+        auto square = [](unsigned f, int value) {
+            size_t x = 11 * f % (width - 63), y = 7 * f % (height - 63);
+            for (unsigned row = 0; row < 64; ++row)
+                std::memset(source + (y + row) * pitch + x * 4, value, 64 * 4);
+        };
+        if (!frame) std::memset(source,0,bytes);
+        else square(frame - 1,0);
+        square(frame,0xc5);
+        return;
+    }
     if (!frame) {
         uint32_t random = 0x753171abu;
         for (size_t i = 0; i < bytes; i += 4) {
@@ -43,6 +56,10 @@ void paint(Scene scene, unsigned frame) {
         }
     }
     if (scene == Still) return;
+    if (scene == Tail) {
+        source[bytes - 1] = uint8_t(frame);
+        return;
+    }
     if (scene == Scroll) {
         uint8_t top[8 * pitch];
         std::memcpy(top,source,sizeof(top));
@@ -87,7 +104,7 @@ struct Replay {
     template<bool count>
     void step(Path path, bool edge, bool record) {
         if (edge) latch();
-        if (path >= Repeat && receipt && delta.quiet()) {
+        if (path >= Repeat && receipt && delta.mayRepeat()) {
             rn_scanout::DeltaWork match;
             const bool same = delta.identical(source,bytes,count ? &match : nullptr);
             if (record && count) {
@@ -118,7 +135,7 @@ struct Replay {
             require(rn_scanout::copyPackedRows(out,pitch,source,pitch,pitch,height));
         __asm__ volatile("sfence" ::: "memory");
         require(skipped <= bytes && writer.finish(dst,skipped,
-                path >= Repeat && delta.quiet() ? &receipt : nullptr));
+                path >= Repeat && delta.mayRepeat() ? &receipt : nullptr));
         if (pending) targets.supersede(pending);
         last = pending = slot;
         if (record) {
@@ -175,7 +192,12 @@ void run(Scene scene, unsigned frames, unsigned trial) {
     } else if (scene == Small) {
         require(optimized.written == frames * 64u * 64u * 4u);
     } else if (scene == Burst) {
-        require(optimized.flips == frames / 4 * 2 + (frames % 4 < 2 ? frames % 4 : 2));
+        require(optimized.flips == (frames + 3) / 4);
+    } else if (scene == Moving || scene == Tail) {
+        // Even an edit at the last pixel must not keep triggering a
+        // second full-frame comparison on every transaction.
+        require(optimized.flips == frames && optimized.compared <= totals[Delta].compared + frames * 128u);
+        if (scene == Tail) require(optimized.written == frames * 64u);
     }
     Replay runs[Paths] {};
     std::vector<double> us[Paths];
@@ -225,7 +247,7 @@ int main(int argc, char **argv) {
               "shadow_B,full_copies,redundant_copies,submits,wait_events,shadow_capacity_B,"
               "warmup_written_B,warmup_shadow_B");
     for (int t = 0; t < trials; ++t)
-        for (unsigned i = Still; i <= Burst; ++i) run(Scene(i),unsigned(frames),unsigned(t));
+        for (unsigned i = Still; i <= Tail; ++i) run(Scene(i),unsigned(frames),unsigned(t));
     return 0;
 #else
     (void)argc; (void)argv;

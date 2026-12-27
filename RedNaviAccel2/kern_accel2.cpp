@@ -1518,7 +1518,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             options.croppedId = surf->getSurfaceID();
             options.croppedSeed = surf->getUnlockSeed();
         }
-        if (gDeltaScanout && previous && plane.native && gDelta.quiet()) {
+        if (gDeltaScanout && previous && plane.native && gDelta.mayRepeat()) {
             // An exact host comparison is safe even when all three WC
             // slots are busy. P4 still has to confirm the resident output.
             sb = mapSource();
@@ -1610,7 +1610,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             uint64_t receipt = 0;
             const IOReturn flipRc = probe->callPlatformFunction(cpuFlipSym, false, &cpuSlot,
                 reinterpret_cast<void *>(static_cast<uintptr_t>(skipped)),
-                plane.native && layout.exclusive && gDelta.quiet() ? &receipt : nullptr, nullptr);
+                plane.native && layout.exclusive && gDelta.mayRepeat() ? &receipt : nullptr, nullptr);
             if (flipRc == kIOReturnSuccess) {
                 cpuFlipped = true;
                 gDeltaReceipt = receipt;
