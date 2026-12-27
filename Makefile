@@ -26,7 +26,8 @@ FBKEXT := $(OUT)/RedNaviFB.kext
 ACCELKEXT := $(OUT)/RedNaviAccel.kext
 ACCEL2KEXT := $(OUT)/RedNaviAccel2.kext
 CXX := clang++
-HOST_CXX ?= $(CXX)
+HOST_OS := $(shell uname -s)
+HOST_CXX ?= $(if $(filter Linux,$(HOST_OS)),g++,$(CXX))
 ARCH := -arch x86_64
 CXXFLAGS := $(ARCH) $(OPT) -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -mkernel \
 	-nostdinc -isystem $(SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
@@ -793,12 +794,24 @@ clean:
 	rm -rf build
 
 # Host tests for the pure contracts (macOS or Linux, never in the kernel).
-# Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
+# Only host fixtures use these Linux declarations and ELF symbol names.
+# Both platforms compile the production shim and check the same exports.
+ifeq ($(HOST_OS),Linux)
+HOST_VK_HEADERS := -D_GNU_SOURCE -include linux/types.h
+HOST_ENCODE_HEADERS := -D_POSIX_C_SOURCE=200809L
+HOST_SHIM_FLAGS := -D_GNU_SOURCE -include tests/host/stubs/rn_loader_linux.h -fPIC -shared
+HOST_SHIM_NM := nm -D --defined-only
+HOST_SHIM_PREFIX :=
+else
+HOST_SHIM_FLAGS := -dynamiclib
+HOST_SHIM_NM := nm -gU
+HOST_SHIM_PREFIX := _
+endif
 test:
 	@mkdir -p build
-	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(shell uname -s)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(HOST_OS)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
 	./build/rn_target_transport_test
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(HOST_OS),Darwin)
 	$(MAKE) test-panel
 ifeq ($(RN_MTL_BACKEND),m2v)
 	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
@@ -1077,17 +1090,17 @@ endif
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_rlc_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_imu_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
-	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
+	$(HOST_CXX) -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 	$(CC) -std=c11 -Wall -Wextra -Werror -DRN_HAVE_FFMPEG_HEADERS=0 -IRedNaviVideo tests/host/rn_vk_video_test.c RedNaviVideo/rn_vk_video.c -ldl -lpthread -o build/rn_vk_video_test
 	./build/rn_vk_video_test
-	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
+	$(CC) -std=c11 -Wall -Wextra $(HOST_VK_HEADERS) -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
 	./build/rn_caps_test
 	env -u RN_MTL_TILE_SHADERS ./build/rn_caps_test --interlock-only
 	RN_MTL_TILE_SHADERS=1 ./build/rn_caps_test --interlock-only
-	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
+	$(CC) -std=c11 -Wall -Wextra $(HOST_VK_HEADERS) -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
 	./build/rn_image_cache_budget_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_admission_test.c RedNaviMTL/rn_admission.c -o build/rn_admission_test
 	./build/rn_admission_test
@@ -1113,11 +1126,11 @@ endif
 	./build/navi33_pm_suspend_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test
 	./build/navi33_dcn_display_features_test
-	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
+	$(CC) -std=c11 -Wall -Wextra -Werror $(HOST_ENCODE_HEADERS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
-	@for sym in _vkCreateInstance _vkCreateDevice _vkQueueSubmit2 _vkCmdBeginRendering _vkCopyMemoryToImage _vkCmdPushDescriptorSet _vkCreateMetalSurfaceEXT _vkCreateMacOSSurfaceMVK _vkCreateSwapchainKHR; do \
-		nm -gU build/libvulkan.1.test.dylib | grep -q " $$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(HOST_SHIM_FLAGS) -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
+	@for sym in vkCreateInstance vkCreateDevice vkQueueSubmit2 vkCmdBeginRendering vkCopyMemoryToImage vkCmdPushDescriptorSet vkCreateMetalSurfaceEXT vkCreateMacOSSurfaceMVK vkCreateSwapchainKHR; do \
+		$(HOST_SHIM_NM) build/libvulkan.1.test.dylib | grep -q " $(HOST_SHIM_PREFIX)$$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
 	done
 	@rm -f build/libvulkan.1.test.dylib
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_air_abi_test.c -o build/rn_air_abi_test

@@ -173,7 +173,9 @@ struct HwLut {
 inline bool buildHwLut(const uint16_t *r, const uint16_t *g, const uint16_t *b,
                        uint32_t count, HwLut *out) {
     if (!out || !r || !g || !b || count < 2u || count > kMaxInputEntries) return false;
-    memset(out, 0, sizeof(*out));
+    // Keep the zero template off the kernel stack even with -fno-builtin.
+    static constexpr HwLut empty {false, false};
+    *out = empty;
     if (isIdentityLut(r, g, b, count)) {
         out->bypass = true;
         return true;

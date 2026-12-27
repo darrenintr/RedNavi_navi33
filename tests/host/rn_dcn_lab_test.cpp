@@ -4,10 +4,14 @@
 
 // rn_drm_uapi.h (reached through rn_uapi.h) declares anonymous unions that -pedantic rejects; it is the shared
 // user-interface header and is compiled by the kernel too, so the test looks past that one warning.
+#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
 #include "rn_dcn_lab.h"
+#if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
 
 #include <cstdint>
 #include <cstdio>
