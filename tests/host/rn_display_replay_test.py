@@ -20,6 +20,7 @@ def snapshot():
     for group, fields in replay.FIELDS.items():
         result[group] = dict.fromkeys(fields, 10)
     result[replay.TARGETS]["epoch"] = 3
+    result[replay.TARGETS].update(dict.fromkeys(replay.TARGET_STATE, 0))
     result.update(dict.fromkeys(replay.ACCEL, 10))
     return result
 
@@ -99,6 +100,33 @@ class DisplayReplayTest(unittest.TestCase):
         del self.b[replay.PACING]["cpu_skipped_bytes"]
         self.assertIsNone(replay.compare(self.a,self.b)["cpu_1080p_accounting_ok"])
 
+    def test_state_can_recover_without_counter_reset(self):
+        self.a[replay.TARGETS].update(revoked=1, awaiting_producer=1, unknown_hosts=3)
+        self.b[replay.TARGETS].update(native_latched=11, unknown_hosts=2)
+        report = replay.compare(self.a,self.b)
+        self.assertEqual(report["native_latch"], "confirmed")
+        self.assertTrue(report["identified_window"])
+        self.assertEqual(report["reset_or_change"], [])
+        self.assertEqual(report["target_state"]["awaiting_producer"], {"before": 1, "after": 0})
+        self.assertEqual(report["target_state"]["unknown_hosts"], {"before": 3, "after": 2})
+        self.assertNotIn("revoked", report["delta"])
+        self.b[replay.TARGETS]["unknown_hosts"] = 33
+        del self.a[replay.TARGETS]["revoked"]
+        report = replay.compare(self.a,self.b)
+        self.assertIsNone(report["target_state"]["unknown_hosts"]["after"])
+        self.assertIn("after.unknown_hosts", report["invalid"])
+        self.assertIn("before.revoked", report["missing"])
+
+    def test_unidentified_delta_cannot_prove_latch(self):
+        a = {replay.TARGETS: {"native_latched": 1}}
+        b = {replay.TARGETS: {"native_latched": 10}}
+        result = replay.compare(a,b)
+        self.assertEqual(result["delta"]["native_latched"], 9)
+        self.assertFalse(result["identified_window"])
+        self.assertEqual(result["native_latch"], "unknown")
+        a["IORegistryEntryID"] = b["IORegistryEntryID"] = 555
+        self.assertEqual(replay.compare(a,b)["native_latch"], "confirmed")
+
     def test_other_cpu_stores_are_sampled_separately(self):
         fb, rejected = replay.ACCEL_BYTES
         self.a["accel2_entry_id"] = self.b["accel2_entry_id"] = 77
@@ -146,7 +174,16 @@ class DisplayReplayTest(unittest.TestCase):
         self.assertEqual(snap["boot_session"], "test-boot")
         self.assertEqual(snap["accel2_entry_id"], self.a["IORegistryEntryID"])
         self.assertEqual(snap[replay.TARGETS]["epoch"], 3)
+        self.assertEqual(snap[replay.TARGETS]["awaiting_producer"], 0)
         self.assertEqual(snap[replay.ACCEL[1]], 10)
+
+    def test_capture_rejects_malformed_registry_group(self):
+        self.a[replay.TARGETS] = "not a dictionary"
+        raw = plistlib.dumps([self.a])
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                replay.subprocess, "check_output", side_effect=[raw,"test-boot\n"]):
+            with self.assertRaisesRegex(ValueError,"invalid registry group"):
+                replay.capture()
 
 
 if __name__ == "__main__":

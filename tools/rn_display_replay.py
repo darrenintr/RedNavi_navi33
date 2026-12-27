@@ -25,6 +25,7 @@ IDENTITY = ("boot_session", "IORegistryEntryID", "fb-width", "fb-height", "fb-pi
             "fb-refresh", "fb-depth-index", "fb-current-mode")
 ACCEL_BYTES = ("rednavi-accel2-framebuffer-bytes", "rednavi-accel2-rejected-bytes")
 ACCEL = ("rednavi-accel2-dcn-flips", "rednavi-accel2-cpu-flips") + ACCEL_BYTES
+TARGET_STATE = {"revoked": 1, "exclusive_enabled": 1, "awaiting_producer": 1, "unknown_hosts": 32}
 
 
 def one_entry(value):
@@ -63,7 +64,9 @@ def capture():
         ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=10).strip()
     for group, fields in FIELDS.items():
         if group in p4:
-            names = fields + (("epoch",) if group == TARGETS else ())
+            if not isinstance(p4[group], dict):
+                raise ValueError(f"invalid registry group {group}")
+            names = fields + (("epoch", *TARGET_STATE) if group == TARGETS else ())
             result[group] = {k: p4[group][k] for k in names if k in p4[group]}
     try:
         accel = registry("-c", "RedNaviAccel2")
@@ -84,6 +87,7 @@ def compare(before, after):
     """Never subtract across an observed reset, mode switch or counter wrap."""
     missing, invalid, resets = [], [], []
     changes = {}
+    states = {}
     for key in IDENTITY:
         if key not in before and key not in after:
             continue
@@ -119,6 +123,18 @@ def compare(before, after):
             invalid.append(group)
             a = b = {}
         if group == TARGETS:
+            for name, limit in TARGET_STATE.items():
+                # These can decrease during normal recovery. Keep each end
+                # of the observation window even if the epoch changed.
+                states[name] = {}
+                for side, sample in (("before", a), ("after", b)):
+                    value = sample.get(name)
+                    if name not in sample:
+                        missing.append(f"{side}.{name}")
+                    elif not unsigned(value, 32) or value > limit:
+                        invalid.append(f"{side}.{name}")
+                        value = None
+                    states[name][side] = value
             if "epoch" in a or "epoch" in b:
                 if (not unsigned(a.get("epoch"), 32) or not unsigned(b.get("epoch"), 32)
                         or not a["epoch"] or a["epoch"] != b["epoch"]):
@@ -139,7 +155,10 @@ def compare(before, after):
         changes.update(dict.fromkeys(ACCEL))
 
     latched = changes["native_latched"]
-    native = "unknown" if latched is None else "confirmed" if latched > 0 else "none"
+    # Retain numeric deltas in stripped legacy files, but a bare counter
+    # pair without even a boot or service identity cannot prove residency.
+    identified = not resets and bool(before.get("boot_session") or before.get("IORegistryEntryID"))
+    native = "unknown" if latched is None or not identified else "confirmed" if latched > 0 else "none"
     check = None
     written, skipped, flips = (changes[k] for k in ("cpu_written_bytes", "cpu_skipped_bytes", "cpu_flips"))
     if (before.get("fb-width"), before.get("fb-height"), before.get("fb-pitch")) == (1920, 1080, 7680):
@@ -147,7 +166,9 @@ def compare(before, after):
             check = written + skipped == flips * 8294400
     return {
         "native_latch": native,
+        "identified_window": identified,
         "delta": changes,
+        "target_state": states,
         "interval_ns": elapsed if not resets else None,
         "cpu_1080p_accounting_ok": check,
         # Do not add independently sampled Accel2 stores to P4's bytes.

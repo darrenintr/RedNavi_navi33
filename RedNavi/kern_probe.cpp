@@ -6296,7 +6296,10 @@ class IOAccelRedNaviClient : public IOUserClient {
             int unpin[3] = {-1,-1,-1};
             {
                 RNLockGuard guard(gpuOwner->modeLock);
-                gpuOwner->rendered.producerDrained(ownerTag, unpin);
+                if (gpuOwner->rendered.producerTag == ownerTag) {
+                    gpuOwner->rendered.producerDrained(ownerTag, unpin);
+                    gpuOwner->publishNavi33ScanMaybe(true);
+                }
             }
             for (int index : unpin) if (index >= 0) gpuOwner->destroyBo(index);
         }
@@ -11975,6 +11978,7 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
                     rendered.revoked = true;
                     directFlipFailed = true;
                 }
+                publishNavi33ScanMaybe(true);
             } else if (owner == directScanoutOwner) {
                 clearArmedFlipLocked();
                 if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
@@ -12229,13 +12233,14 @@ void RedNaviProbe::publishNavi33Scan() {
         const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked",
                                      "native_ready", "native_presented", "native_latched", "exclusive_enabled",
                                      "native_planes", "native_requests", "pin_misses",
-                                     "native_acquired", "epoch"};
+                                     "native_acquired", "epoch", "awaiting_producer", "unknown_hosts"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
                                    renderExclusive ? 1u : 0u, rendered.nativePlanes,
                                    rendered.nativeRequests, rendered.pinMisses,
-                                   rendered.nativeAcquired, rendered.epoch};
+                                   rendered.nativeAcquired, rendered.epoch,
+                                   rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));
