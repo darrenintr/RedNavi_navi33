@@ -63,7 +63,20 @@ static VkFence fences[] = {1, 2, 3, 4};
 static int swapchain_check_extent(struct rn_wsi_metal_swapchain *s) {
     assert(s == &sc); return extent;
 }
+// Simulate Darwin's relative wait in the deterministic host scheduler.
+// The first wake is spurious. The second wait must use the remaining budget.
+static uint64_t fake_ns;
+static uint64_t rn_wsi_now_ns(void) { return fake_ns; }
+static int wait_relative(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *rel) {
+    assert(cond == &sc.avail_cond && lock == &sc.lock);
+    assert(rel->tv_sec == 0 && rel->tv_nsec == 1000 - (long)fake_ns);
+    if (!fake_ns) { fake_ns = 250; return 0; }
+    fake_ns += (uint64_t)rel->tv_nsec;
+    return ETIMEDOUT;
+}
+#define pthread_cond_timedwait_relative_np wait_relative
 /* ACQUIRE */
+#undef pthread_cond_timedwait_relative_np
 /* RELEASE */
 
 static VkResult wait_for_fences(int dev, unsigned n, VkFence *f, bool all, uint64_t ns) {
@@ -156,6 +169,12 @@ static void done(void) {
 }
 int main(void) {
     uint32_t index;
+    reset(true, false);
+    for (unsigned i = 0; i < sc.image_count; ++i) sc.images[i].acquired = true;
+    assert(rn_wsi_metal_swapchain_acquire_ex(&sc, 1000, &index) == RN_WSI_ERROR_TIMEOUT);
+    assert(fake_ns == 1000);
+    done();
+
     reset(true, false);
     c.rn_async_tail = c.rn_async_head = WSI_METAL_ASYNC_QUEUE_CAP - 1;
     assert(!submit(0, 0) && !submit(1, 0) && !submit(2, 0));
