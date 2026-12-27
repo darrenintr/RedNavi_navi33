@@ -126,8 +126,8 @@ constexpr uint64_t scaleStep(size_t srcWidth, size_t width) {
 // For 3:2 enlargement floor(2*x/3) maps ABCD to AABCCD. Convert each
 // input pair just once, then duplicate in registers. Whole output lines
 // imply a multiple of 48 output pixels and 32 source pixels at this ratio.
-template<uint64_t (*convert)(uint64_t)>
-inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth) {
+template<uint64_t (*convert)(uint64_t), bool duplicate = false>
+inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth, size_t pitch = 0) {
     uint64_t *out = reinterpret_cast<uint64_t *>(dst);
     for (size_t x = 0; x < srcWidth; x += 4, out += 3) {
         uint64_t ab, cd;
@@ -140,13 +140,33 @@ inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth)
         __asm__ volatile("movnti %1, %0" : "=m"(out[0]) : "r"(aa));
         __asm__ volatile("movnti %1, %0" : "=m"(out[1]) : "r"(bc));
         __asm__ volatile("movnti %1, %0" : "=m"(out[2]) : "r"(cd));
+        if constexpr (duplicate) {
+            uint64_t *below = out + pitch / sizeof(*out);
+            __asm__ volatile("movnti %1, %0" : "=m"(below[0]) : "r"(aa));
+            __asm__ volatile("movnti %1, %0" : "=m"(below[1]) : "r"(bc));
+            __asm__ volatile("movnti %1, %0" : "=m"(below[2]) : "r"(cd));
+        }
     }
 }
 
-template<uint64_t (*convert)(uint64_t)>
+template<uint64_t (*convert)(uint64_t), bool shareRows = false>
 inline void streamScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                              size_t width, size_t height, size_t srcWidth, size_t srcHeight,
                              bool threeHalves) {
+    // For exact 3:2 on both axes, rows AB become AAB. On converted
+    // images compute row A once and stream the same registers into two
+    // aligned WC rows. Never use one destination row as a source.
+    if constexpr (shareRows) {
+        if (threeHalves && srcHeight * 3 == height * 2) {
+            for (size_t y = 0; y < srcHeight; y += 2) {
+                uint8_t *out = dst + y / 2 * 3 * dstPitch;
+                const uint8_t *row = src + y * srcPitch;
+                streamThreeHalves<convert, true>(out, row, srcWidth, dstPitch);
+                streamThreeHalves<convert>(out + 2 * dstPitch, row + srcPitch, srcWidth);
+            }
+            return;
+        }
+    }
     const uint64_t step = scaleStep(srcWidth, width);
     for (size_t y = 0; y < height; ++y) {
         const uint8_t *row = src + (y * srcHeight / height) * srcPitch;
@@ -168,9 +188,9 @@ inline bool copyScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, si
     if (!convert)
         streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     else if (usePext)
-        streamScaledRows<packArgb2101010Pext>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
+        streamScaledRows<packArgb2101010Pext, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     else
-        streamScaledRows<packArgb2101010Pair>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
+        streamScaledRows<packArgb2101010Pair, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
     return true;
 }
 #endif

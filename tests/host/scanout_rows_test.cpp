@@ -53,7 +53,9 @@ static void checkScaling() {
     const bool havePext = preferPextPacking();
     struct Size { size_t sw, sh, w, h; };
     constexpr Size sizes[] = {{1, 1, 16, 13}, {32, 7, 32, 13}, {81, 15, 48, 7}, {37, 11, 96, 13},
-                              {64, 15, 96, 1}, {39, 13, 16, 13}, {17, 1, 96, 5}};
+                              {64, 15, 96, 1}, {39, 13, 16, 13}, {17, 1, 96, 5},
+                              {32, 2, 48, 3}, {64, 8, 96, 12}, {32, 8, 48, 11}, {64, 8, 96, 13},
+                              {63, 8, 96, 12}, {65, 8, 96, 12}};
     for (auto size : sizes) for (unsigned pass = 0; pass < (havePext ? 3u : 2u); ++pass) {
         const auto [sw, sh, w, h] = size;
         std::memset(expected, 0xcc, sizeof(expected));

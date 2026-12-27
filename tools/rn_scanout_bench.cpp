@@ -61,6 +61,19 @@ void padded720p(const char *name, bool convert, bool pext) {
     });
 }
 
+// Isolate vertical reuse from horizontal specialization. Include the
+// unconverted control even though production does not pair BGRA rows.
+template<uint64_t (*convert)(uint64_t)>
+void rowPair(const char *name) {
+    compare(name, [](uint8_t *out) {
+        rn_scanout::streamScaledRows<convert>(out, pitch, src, pitch, width, height, 1280, 720, true);
+        return true;
+    }, [](uint8_t *out) {
+        rn_scanout::streamScaledRows<convert, true>(out, pitch, src, pitch, width, height, 1280, 720, true);
+        return true;
+    });
+}
+
 void scale(size_t sw, size_t sh, bool convert) {
     char name[64];
     std::snprintf(name, sizeof(name), "scale %zux%zu %s", sw, sh, convert ? "l10r to BGRA" : "BGRA");
@@ -118,9 +131,10 @@ void run(size_t w, size_t h, bool moving = false) {
 int main(int argc, char **argv) {
 #if defined(__x86_64__)
     const bool ratioOnly = argc == 2 && !std::strcmp(argv[1], "--padded-720p");
-    if (argc != 1 && !ratioOnly) return 2;
+    const bool pairsOnly = argc == 2 && !std::strcmp(argv[1], "--paired-rows");
+    if (argc != 1 && !ratioOnly && !pairsOnly) return 2;
     std::puts("1920x1080, 3 rotating RAM slots, 12 warmups + 120 checked frames");
-    if (!ratioOnly) {
+    if (!ratioOnly && !pairsOnly) {
         std::puts("edit size       full copy         adaptive       bytes/frame   saved   (p50/p95 us)");
         run(0, 0);
         run(1, 1);
@@ -136,6 +150,12 @@ int main(int argc, char **argv) {
         std::memcpy(src + i, &v, 4);
     }
     std::puts("1080p output                    reference p50/p95/p99 us    optimized p50/p95/p99 us    paired time saved");
+    if (pairsOnly) {
+        rowPair<nullptr>("paired rows BGRA control");
+        rowPair<rn_scanout::packArgb2101010Pair>("paired rows l10r");
+        if (rn_scanout::preferPextPacking()) rowPair<rn_scanout::packArgb2101010Pext>("paired rows PEXT");
+        return 0;
+    }
     padded720p("padded 720p BGRA 3:2", false, false);
     padded720p("padded 720p l10r 3:2", true, false);
     if (rn_scanout::preferPextPacking()) padded720p("padded 720p PEXT 3:2", true, true);
