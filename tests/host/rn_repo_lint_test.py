@@ -2,11 +2,13 @@
 # Copyright (c) 2026 Helemen7 and RedNavi contributors
 """Unit tests for tools/rn_repo_lint.py."""
 
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -27,6 +29,41 @@ class RepoLintTest(unittest.TestCase):
         self.assertTrue(rn_repo_lint.check_file_path_rules("docs/vbios.rom"))
         self.assertFalse(rn_repo_lint.check_file_path_rules("tests/compile/psp_fw.h"))
         self.assertFalse(rn_repo_lint.check_file_path_rules("RedNavi/rn_uapi.h"))
+
+    def test_vcn_requires_both_a_pinned_manifest_and_exact_library(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = rn_repo_lint.VCN_PREFIX
+            os.makedirs(os.path.join(td, prefix))
+            rel = prefix + "libvulkan_radeon.dylib"
+            path = os.path.join(td, rel)
+            manifest = os.path.join(td, rn_repo_lint.VCN_MANIFEST)
+
+            def write_fixture(data):
+                entry = hashlib.sha256(data).hexdigest() + "  libvulkan_radeon.dylib\n"
+                with open(manifest, "wb") as fp:
+                    fp.write(entry.encode())
+                with open(path, "wb") as fp:
+                    fp.write(data)
+                return hashlib.sha256(entry.encode()).hexdigest()
+
+            pin = write_fixture(b"\0original")
+            with mock.patch.object(rn_repo_lint, "VCN_MANIFEST_SHA256", pin):
+                self.assertFalse(rn_repo_lint.check_file_path_rules(rel, td))
+                other = prefix + "other.dylib"
+                os.rename(path, os.path.join(td, other))
+                self.assertTrue(rn_repo_lint.check_file_path_rules(other, td))
+                os.symlink("other.dylib", path)
+                self.assertTrue(rn_repo_lint.check_file_path_rules(rel, td))
+                os.unlink(path)
+                with open(path, "wb") as fp:
+                    fp.write(b"\0changed")
+                self.assertTrue(rn_repo_lint.check_file_path_rules(rel, td))
+                write_fixture(b"\0changed")
+                self.assertTrue(rn_repo_lint.check_file_path_rules(rel, td))
+                self.assertTrue(rn_repo_lint.check_file_contents(td, rn_repo_lint.VCN_MANIFEST))
+                os.unlink(manifest)
+                self.assertTrue(rn_repo_lint.check_file_path_rules(rel, td))
+                self.assertTrue(rn_repo_lint.check_file_path_rules("RedNavi/libvulkan_radeon.dylib", td))
 
     def test_rejects_personal_paths_and_allows_shared(self):
         with tempfile.TemporaryDirectory() as td:

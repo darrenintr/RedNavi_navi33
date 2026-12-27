@@ -6,7 +6,7 @@
 Enforces the mechanical rules previously scattered across AGENTS.md and
 CONTRIBUTING.md:
 - No tracked firmware binaries, generated firmware headers outside tests/compile,
-  raw VBIOS/EDID/ACPI dumps, compiled binaries, or .DS_Store files.
+  raw VBIOS/EDID/ACPI dumps, unpinned compiled binaries, or .DS_Store files.
 - No personal machine paths (/Users/<user>/, C:\\Users\\, D:\\GIT\\, etc.).
 - No committed agent session/tool-error artifacts.
 - No incompatible-license (PolyForm-Noncommercial) or copied NullMoth (nvmtl_)
@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -96,8 +97,34 @@ def is_binary_bytes(data):
 
 ALLOWED_CAPTURE_BINS = {"amdgpu_discovery.bin"}
 
+# Only the three VCN runtime files shipped in 59c6874. Pin the manifest
+# itself so replacing both a library and its local checksum cannot pass.
+VCN_PREFIX = "prebuilt/vcn-macos-x86_64/"
+VCN_MANIFEST = VCN_PREFIX + "SHA256SUMS"
+VCN_MANIFEST_SHA256 = "bf6cdab2679f259453619bb44a9a92b3d85d986e64c2c98c0ec3d783844bb554"
 
-def check_file_path_rules(rel):
+
+def pinned_vcn_library(root, rel):
+    if not root or not rel.startswith(VCN_PREFIX):
+        return False
+    full = os.path.join(root, rel)
+    manifest = os.path.join(root, VCN_MANIFEST)
+    if os.path.islink(full) or os.path.islink(manifest):
+        return False
+    try:
+        with open(manifest, "rb") as fp:
+            sums = fp.read()
+        if hashlib.sha256(sums).hexdigest() != VCN_MANIFEST_SHA256:
+            return False
+        with open(full, "rb") as fp:
+            digest = hashlib.sha256(fp.read()).hexdigest()
+    except OSError:
+        return False
+    entry = digest + "  " + rel[len(VCN_PREFIX):]
+    return entry.encode("utf-8") in sums.splitlines()
+
+
+def check_file_path_rules(rel, root=None):
     errors = []
     base = os.path.basename(rel)
     if base in FORBIDDEN_BASENAMES:
@@ -106,6 +133,8 @@ def check_file_path_rules(rel):
     for ext in FORBIDDEN_EXTS:
         if low.endswith(ext):
             if ext == ".bin" and rel.startswith("docs/logs/") and base in ALLOWED_CAPTURE_BINS:
+                break
+            if ext == ".dylib" and pinned_vcn_library(root, rel):
                 break
             errors.append("%s: forbidden binary/firmware/dump extension %s" % (rel, ext))
             break
@@ -165,6 +194,8 @@ def check_file_contents(root, rel, require_spdx=False):
     except OSError as exc:
         return ["%s: cannot read (%s)" % (rel, exc)]
 
+    if rel == VCN_MANIFEST and (os.path.islink(full) or hashlib.sha256(raw).hexdigest() != VCN_MANIFEST_SHA256):
+        return ["%s: VCN runtime manifest differs from the pinned version" % rel]
     if is_binary_bytes(raw):
         return errors
 
@@ -244,7 +275,7 @@ def lint_all(root=ROOT, skip_docs=False):
     for rel in files:
         if skip_docs and (rel.startswith("docs/") and rel.endswith(".md")):
             continue
-        errors.extend(check_file_path_rules(rel))
+        errors.extend(check_file_path_rules(rel, root))
         errors.extend(check_file_contents(root, rel, require_spdx=False))
     return errors, len(files)
 
@@ -269,7 +300,7 @@ def lint_diff(rev_range, root=ROOT):
         if not os.path.exists(os.path.join(root, rel)):
             continue
         checked += 1
-        errors.extend(check_file_path_rules(rel))
+        errors.extend(check_file_path_rules(rel, root))
         errors.extend(check_file_contents(root, rel, require_spdx=status.startswith("A")))
     return errors, checked
 
