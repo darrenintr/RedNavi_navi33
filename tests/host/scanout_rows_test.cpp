@@ -284,6 +284,20 @@ static void checkRotatingEdits() {
     delta.invalidate();
     std::memset(out[2], 0x56, bytes);
     assert(step(3, capacity) == bytes);
+
+    // Four stationary two-pixel separators covered all 32 samples when
+    // they were equally spaced through this packed 1080p image.
+    delta.invalidate();
+    for (unsigned f = 0; f < 5; ++f) {
+        std::memset(src, f, bytes);
+        for (unsigned y = 0; y < 1080; ++y)
+            for (unsigned x = 240; x < 1920; x += 480)
+                std::memset(src + pitch * y + 4 * x, 0x91, 8);
+        assert(step(1 + f % 3, capacity) == bytes);
+        if (f) assert(work.sampled == 256 && !work.compared && !work.shadow);
+    }
+    assert(step(3,capacity) == bytes && work.shadow == bytes); // rebuild after motion stops
+    assert(step(3,capacity) == 0);
 }
 #endif
 

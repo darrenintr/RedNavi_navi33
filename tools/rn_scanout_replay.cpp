@@ -18,8 +18,8 @@ constexpr size_t width = 1920, height = 1080, pitch = width * 4, bytes = pitch *
 constexpr size_t capacity = ScanoutDelta::preferredStorage(bytes);
 static_assert(bytes == BoundTargets::bytes && capacity <= (16u << 20));
 constexpr unsigned warmup = 12;
-enum Scene { Still, Small, Scroll, Motion, Three, Burst, Moving, Tail };
-const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4", "move64", "tail1"};
+enum Scene { Still, Small, Scroll, Motion, Three, Burst, Moving, Tail, Dividers };
+const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4", "move64", "tail1", "dividers"};
 enum Path { Full, Delta, Repeat, Sparse, Paths };
 const char *const paths[] = {"full", "delta", "repeat", "sparse"};
 constexpr size_t capacityFor(Path path) {
@@ -37,6 +37,13 @@ void require(bool ok, int line = __builtin_LINE()) {
 }
 
 void paint(Scene scene, unsigned frame) {
+    if (scene == Dividers) {
+        std::memset(source,frame,bytes);
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 240; x < width; x += 480)
+                std::memset(source + y * pitch + x * 4,0x91,8);
+        return;
+    }
     if (scene == Moving) {
         auto square = [](unsigned f, int value) {
             size_t x = 11 * f % (width - 63), y = 7 * f % (height - 63);
@@ -131,7 +138,8 @@ struct Replay {
         size_t skipped = 0;
         rn_scanout::DeltaWork work;
         auto *out = data->slots[slot - 1];
-        if (path == Full || !delta.copy<count>(out,source,bytes,dst,data->shadow,capacityFor(path),skipped,&work))
+        if (path == Full || !delta.copy<count>(out,source,bytes,dst,data->shadow,capacityFor(path),
+                                               skipped,&work,path == Sparse))
             require(rn_scanout::copyPackedRows(out,pitch,source,pitch,pitch,height));
         __asm__ volatile("sfence" ::: "memory");
         require(skipped <= bytes && writer.finish(dst,skipped,
@@ -183,7 +191,7 @@ void run(Scene scene, unsigned frames, unsigned trial) {
     require(totals[Full].written == bytes * frames);
     require(optimized.warmupWritten <= totals[Delta].warmupWritten);
     require(optimized.written <= totals[Delta].written && !optimized.waits);
-    if (scene == Motion || scene == Scroll) {
+    if (scene == Motion || scene == Scroll || scene == Dividers) {
         require(optimized.fullCopies == frames && !optimized.compared && !optimized.shadow);
         require(optimized.sampled == frames * 256u);
     } else if (scene == Still || scene == Three) {
@@ -247,7 +255,7 @@ int main(int argc, char **argv) {
               "shadow_B,full_copies,redundant_copies,submits,wait_events,shadow_capacity_B,"
               "warmup_written_B,warmup_shadow_B");
     for (int t = 0; t < trials; ++t)
-        for (unsigned i = Still; i <= Tail; ++i) run(Scene(i),unsigned(frames),unsigned(t));
+        for (unsigned i = Still; i <= Dividers; ++i) run(Scene(i),unsigned(frames),unsigned(t));
     return 0;
 #else
     (void)argc; (void)argv;

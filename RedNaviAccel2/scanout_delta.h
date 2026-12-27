@@ -64,11 +64,19 @@ class ScanoutDelta {
     // Samples can only select a full copy. Skipping a write always requires
     // the exact comparison below. Track even bypassed frames so a continuous
     // full-screen change never needs a periodic full shadow rebuild.
-    bool dense(const uint8_t *src, size_t bytes) {
+    bool dense(const uint8_t *src, size_t bytes, bool spread) {
         if (bytes < kSamples * kBlock) return false;
         unsigned changed = 0;
+        const size_t span = bytes / kSamples;
         for (unsigned i = 0; i < kSamples; ++i) {
-            const size_t offset = (2 * i + 1) * bytes / (2 * kSamples);
+            // At 1080p, equal spacing visits just four x coordinates.
+            // Permute the position within each band so narrow stationary
+            // separators cannot hide motion in all 32 bands. No extra reads.
+            size_t offset = i * span + span / 2;
+            if (spread && bytes == 7680u * 1080u) {
+                const unsigned phase = (13 * i + 7) % kSamples;
+                offset = i * span + ((2 * phase + 1) * (span / (2 * kSamples)) & ~size_t(7));
+            }
             uint64_t pair;
             __builtin_memcpy(&pair, src + offset, sizeof(pair));
             changed += pair != samples[i];
@@ -119,7 +127,7 @@ public:
     template<bool measure = false>
     bool copy(uint8_t *dst, const uint8_t *src, size_t bytes,
               const rn_dcn_scanout::CpuScanoutSlot &slot, uint8_t *storage,
-              size_t capacity, size_t &skipped, DeltaWork *work = nullptr) {
+              size_t capacity, size_t &skipped, DeltaWork *work = nullptr, bool spreadSamples = true) {
         skipped = 0;
         if constexpr (measure) {
             if (!work) { invalidate(); return false; }
@@ -145,7 +153,7 @@ public:
         physical[index] = slot.phys;
         if constexpr (measure)
             if (bytes >= kSamples * kBlock) work->sampled = sizeof(samples);
-        if (dense(src, bytes)) {
+        if (dense(src, bytes, spreadSamples)) {
             valid = false;
             return false;
         }
@@ -244,7 +252,7 @@ public:
         else if (previousChange != lastChange) tryRepeat = false;
         return true;
 #else
-        (void)dst; (void)src; (void)bytes; (void)slot; (void)storage; (void)capacity;
+        (void)dst; (void)src; (void)bytes; (void)slot; (void)storage; (void)capacity; (void)spreadSamples;
         return false;
 #endif
     }
