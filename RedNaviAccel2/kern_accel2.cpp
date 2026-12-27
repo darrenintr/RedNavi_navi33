@@ -187,8 +187,7 @@ struct rnRegionHead {
     int16_t bounds[4];      // x, y, w, h
     int16_t rect[4];        // the first visible rectangle: x, y, w, h
 };
-static rnRegionHead gRegion;
-static bool gRegionValid;
+static rn_dcn_scanout::VisibleShape gRegion;
 
 // The memory of a plane. Nothing is allocated: the pixels of the surface are read by the CPU in performTransaction, the GPU never touches
 // this memory. The two answer success, because the memory of a plane has to be wired for the transaction end (IOAccelVidMemory::wire
@@ -286,13 +285,12 @@ long RedNaviSurface::set_shape_backing_length_ext(eIOAccelSurfaceShapeBits bits,
     rnNote("RedNaviSurface::set_shape_backing_length_ext(%d, %u, %llu, %u, %llu, %p, %llu)", (int)bits, a, b, c, d, (void *)e, f);
     if (e) {
         const rnRegionHead *r = reinterpret_cast<const rnRegionHead *>(e);
-        gRegion.num_rects = r->num_rects;
-        for (int i = 0; i < 4; i++) gRegion.bounds[i] = r->bounds[i];
-        if (r->num_rects > 0) { for (int i = 0; i < 4; i++) gRegion.rect[i] = r->rect[i]; }
-        else { for (int i = 0; i < 4; i++) gRegion.rect[i] = 0; }
-        gRegionValid = r->num_rects > 0;
+        const int16_t empty[4] {};
+        const int16_t *first = r->num_rects ? r->rect : nullptr;
+        gRegion.update(r->bounds, first);
+        if (!first) first = empty;
         rnNote("  the region: %u rectangle(s), the bounds %d %d %d %d, the first %d %d %d %d", r->num_rects,
-               r->bounds[0], r->bounds[1], r->bounds[2], r->bounds[3], r->rect[0], r->rect[1], r->rect[2], r->rect[3]);
+               r->bounds[0], r->bounds[1], r->bounds[2], r->bounds[3], first[0], first[1], first[2], first[3]);
     }
     const long status = IOAccelSurface::set_shape_backing_length_ext(bits, a, b, c, d, e, f);
     rnNote("RedNaviSurface::set_shape_backing_length_ext -> 0x%x", (unsigned)status);
@@ -1431,25 +1429,13 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
     uint64_t depthIdx = 0;
     const bool depthKnown = geometryNumber("fb-depth-index", &depthIdx);
-    // CoreDisplay can submit a 10-bit desktop even while the scanout stays at depth 0.
-    const bool convert10To8 = depthIdx == 0u && fmt == rn_dcn_scanout::kL10r;
-    // The part of the surface that is shown: the whole surface when it has the size of the display, the visible rectangle of the
-    // shape when it is bigger (the surface of the display update is 8192 by 4320 and the display is 1920 by 1080).
-    // Transaction dirty bits describe damage, not a crop. The last global
-    // shape isn't keyed by IOSurface and must not trim a matching 1:1 plane.
-    uint64_t sx = 0, sy = 0, rw = sw, rh = sh;
-    if (sw != width || sh != height) {
-        if (!gRegionValid) {
-            if (say) rnNote("  the surface is %ux%u and the display %llux%llu and no visible rectangle is known: not copied", sw, sh, width, height);
-            return 0;
-        }
-        sx = static_cast<uint64_t>(static_cast<int32_t>(gRegion.rect[0] - gRegion.bounds[0]));
-        sy = static_cast<uint64_t>(static_cast<int32_t>(gRegion.rect[1] - gRegion.bounds[1]));
-        rw = static_cast<uint64_t>(static_cast<uint16_t>(gRegion.rect[2]));
-        rh = static_cast<uint64_t>(static_cast<uint16_t>(gRegion.rect[3]));
-        if (say) rnNote("  the visible rectangle of the shape: %llu by %llu at %llu %llu of the surface %ux%u", rw, rh, sx, sy, sw, sh);
-    }
-    const rn_dcn_scanout::PlaneSource source {sw, sh, sp, fmt, sx, sy, rw, rh, convert10To8};
+    // The display update may be a 1920x1080 window of an 8192x4320
+    // surface. CoreDisplay can also submit l10r at scanout depth zero.
+    const auto source = gRegion.source(sw, sh, sp, fmt, width, height, depthIdx);
+    const uint64_t sx = source.x, sy = source.y, rw = source.w, rh = source.h;
+    const bool convert10To8 = source.converted;
+    if (say && (sw != width || sh != height))
+        rnNote("  the visible rectangle of the shape: %llu by %llu at %llu %llu of the surface %ux%u", rw, rh, sx, sy, sw, sh);
     const auto plane = rn_dcn_scanout::transactionPlane(source, width, height, pitch, depthIdx, depthKnown);
     if (!plane.supported) {
         if (say) rnNote("  unsupported surface format, pitch or source window: not copied");

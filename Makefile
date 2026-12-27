@@ -825,7 +825,7 @@ test-display-host:
 	$(DISPLAY_OUT)/navi33_dcn_scanout_queue_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_render_target_test
 	$(DISPLAY_OUT)/navi33_render_target_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_bound_targets_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp $(if $(filter Linux,$(HOST_OS)),-pthread) $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_bound_targets_test
 	$(DISPLAY_OUT)/navi33_bound_targets_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_target_binding_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_target_binding_test
 	$(DISPLAY_OUT)/navi33_target_binding_test

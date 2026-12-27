@@ -13,6 +13,37 @@ struct PlaneSource {
     bool converted;
 };
 
+// The first rectangle of IOAccelDeviceRegion is in device coordinates.
+// Its two signed 16-bit origins have a nonnegative difference of at most
+// 65535. Publish all four effective components together, without a lock
+// across the transaction or any access to a missing first rectangle.
+class VisibleShape {
+    alignas(8) uint64_t window = 0;
+public:
+    void update(const int16_t *bounds, const int16_t *rect) {
+        uint64_t value = 0;
+        if (bounds && rect && rect[0] >= bounds[0] && rect[1] >= bounds[1]) {
+            value = uint64_t(rect[0] - bounds[0]) | (uint64_t(rect[1] - bounds[1]) << 16) |
+                    (uint64_t(uint16_t(rect[2])) << 32) | (uint64_t(uint16_t(rect[3])) << 48);
+        }
+        __atomic_store_n(&window, value, __ATOMIC_RELEASE);
+    }
+
+    PlaneSource source(uint32_t sw, uint32_t sh, uint32_t pitch, uint32_t format,
+                       uint64_t width, uint64_t height, uint64_t depth) const {
+        PlaneSource src {sw,sh,pitch,format,0,0,sw,sh,!depth && format == kL10r};
+        // The global shape is not keyed by IOSurface. Do not mistake
+        // transaction damage or a previous surface's shape for a crop.
+        if (sw == width && sh == height) return src;
+        const uint64_t value = __atomic_load_n(&window, __ATOMIC_ACQUIRE);
+        src.x = uint16_t(value);
+        src.y = uint16_t(value >> 16);
+        src.w = uint16_t(value >> 32);
+        src.h = uint16_t(value >> 48);
+        return src;
+    }
+};
+
 // A padded or scaled surface can be eligible for the general GPU copy.
 // Only the exact 1:1 layout can attest an in-place render target.
 inline bool nativePlane(const PlaneSource &src, uint64_t width, uint64_t height,

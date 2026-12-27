@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "rn_dcn_bound_targets.h"
+#include <thread> // Linux system types precede the DRM UAPI integer aliases.
 #include <cassert>
 #include <cstdio>
+#include "rn_dcn_bound_targets.h"
 
 using namespace rn_dcn_scanout;
 
@@ -71,6 +72,52 @@ static void planeEligibility() {
     check({1920,1080,7680,l10r,0,0,1920,1080,false},true,true,false,1);
     check({1920,1080,7680,l10r,0,0,1920,1080,false},false,false,false);
     check({1920,1080,7680,0,0,0,1920,1080,false},false,false,false);
+
+    // Use the actual source selection made before transactionPlane.
+    // Empty shapes cannot qualify a scaled surface. A different surface's
+    // shape or a small damage rectangle cannot crop a matching 1:1 image.
+    VisibleShape shape;
+    auto padded = [&] { return shape.source(1280,720,7680,bgra,1920,1080,0); };
+    auto same = [&] { return shape.source(1920,1080,7680,bgra,1920,1080,0); };
+    check(padded(),false,false,false);
+    check(same(),true,true,true);
+    const int16_t bounds[] = {-100,-40,1280,720}, full[] = {-100,-40,1280,720};
+    const int16_t damage[] = {-77,-33,64,64}, negative[] = {-101,-40,1280,720};
+    shape.update(bounds,full);
+    check(padded(),true,true,false);
+    shape.update(bounds,damage);
+    assert(padded().x == 23 && padded().y == 7 && padded().w == 64 && padded().h == 64);
+    check(padded(),true,false,false);
+    check(same(),true,true,true);
+    check(shape.source(1920,1080,7680,l10r,1920,1080,0),true,true,false);
+    check(shape.source(1920,1080,7680,l10r,1920,1080,1),true,true,false,1);
+    shape.update(bounds,negative);
+    check(padded(),false,false,false);
+    shape.update(bounds,nullptr);
+    check(padded(),false,false,false);
+    check(same(),true,true,true);
+    const int16_t origin[] = {INT16_MIN,INT16_MIN,1,1}, far[] = {INT16_MAX,INT16_MAX,1,1};
+    shape.update(origin,far);
+    assert(padded().x == 65535 && padded().y == 65535);
+    check(padded(),false,false,false);
+}
+
+static void concurrentShapes() {
+    VisibleShape shape;
+    const int16_t bounds[] = {-150,-300,1920,1080};
+    const int16_t a[] = {-90,60,1200,710}, b[] = {50,0,1680,720};
+    shape.update(bounds,a);
+    std::thread writer([&] {
+        for (unsigned i = 0; i < 1000000; ++i) shape.update(bounds,(i & 1) ? b : a);
+    });
+    for (unsigned i = 0; i < 1000000; ++i) {
+        const auto s = shape.source(1920,1080,7680,kPackedBgraPlane,1280,720,0);
+        assert((s.x == 60 && s.y == 360 && s.w == 1200 && s.h == 710) ||
+               (s.x == 200 && s.y == 300 && s.w == 1680 && s.h == 720));
+    }
+    writer.join();
+    const auto last = shape.source(1920,1080,7680,kPackedBgraPlane,1280,720,0);
+    assert(last.x == 200 && last.y == 300 && last.w == 1680 && last.h == 720);
 }
 
 static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets req) {
@@ -196,6 +243,7 @@ static void connectionOrder(const BoundTargets &base, rn_uc_dcn_targets req) {
 
 int main() {
     planeEligibility();
+    concurrentShapes();
     static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
     BoundTargets targets;
     targets.init();
