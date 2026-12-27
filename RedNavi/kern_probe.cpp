@@ -979,7 +979,8 @@ class RedNaviProbe : public IOService {
     bool scanoutAccessPermitted(const IOAccelRedNaviClient *owner);
     bool snapshotTaskGfxFence(task_t task, uint32_t *outOwner, uint32_t *outSeq);
     void clearArmedFlipLocked();
-    uint32_t retireDirectWritersLocked();
+    uint32_t retireDirectWritersLocked(uint32_t occupied = 0);
+    bool directFenceReachedLocked(uint32_t surface, uint32_t owner, uint32_t seq);
     void resetCpuScanoutLocked(bool clearLastSlot = false);
     IOReturn commitDirectFlipLocked(uint32_t id, uint32_t seed, uint32_t surface, bool skipPublish);
     void drainArmedDirectScanoutLocked(bool allowSync);
@@ -11607,9 +11608,15 @@ void RedNaviProbe::clearArmedFlipLocked() {
     __atomic_store_n(&hasArmedFlip, false, __ATOMIC_RELEASE);
 }
 
-uint32_t RedNaviProbe::retireDirectWritersLocked() {
+uint32_t RedNaviProbe::retireDirectWritersLocked(uint32_t occupied) {
     return directScanout.retireFences([this](uint32_t owner, uint32_t seq) {
         return foreignReached(owner, seq);
+    }, occupied);
+}
+
+bool RedNaviProbe::directFenceReachedLocked(uint32_t surface, uint32_t owner, uint32_t seq) {
+    return directScanout.fenceReached(surface, owner, seq, [this](uint32_t tag, uint32_t value) {
+        return foreignReached(tag, value);
     });
 }
 
@@ -11634,7 +11641,7 @@ void RedNaviProbe::drainArmedDirectScanoutLocked(bool allowSync) {
         clearArmedFlipLocked();
         return;
     }
-    if (!foreignReached(armedFlip.fenceOwner, armedFlip.fenceSeq)) {
+    if (!directFenceReachedLocked(armedFlip.surface, armedFlip.fenceOwner, armedFlip.fenceSeq)) {
         if (armedFlipSinceNs && rn_now_ns() > armedFlipSinceNs + 2000000000ull) {
             clearArmedFlipLocked();
         }
@@ -11678,7 +11685,7 @@ IOReturn RedNaviProbe::acquireDirectScanout(const IOAccelRedNaviClient *owner, c
     uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface,
                                              armedFlip.valid ? armedFlip.surface : 0u);
     busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), 0) | rendered.blockedCpu;
-    busy |= retireDirectWritersLocked();
+    busy |= retireDirectWritersLocked(busy);
     out.surface = directScanout.acquire(in.iosurface_id, busy, out.token);
     if (!out.surface) {
         navi33Scan.leaseMisses++;
@@ -11808,7 +11815,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         if (reused) *reused = true;
         return recordDirectPresentation(kIOReturnSuccess);
     }
-    if (fenceSeq != 0 && !foreignReached(fenceOwner, fenceSeq)) {
+    if (fenceSeq != 0 && !directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
         if (asyncFlipEnabled && navi33IrqOwner && navi33IrqPlatform && navi33GfxIrq) {
             armedFlip.valid = true;
             armedFlip.surface = surface;
@@ -11820,7 +11827,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
             __atomic_store_n(&hasArmedFlip, true, __ATOMIC_RELEASE);
             // Re-check once after publishing hasArmedFlip to close the race with an
             // EOP IRQ that arrived between the initial foreignReached() check and now.
-            if (foreignReached(fenceOwner, fenceSeq)) {
+            if (directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
                 const rn_dcn_scanout::ArmedFlip ready = armedFlip;
                 clearArmedFlipLocked();
                 return recordDirectPresentation(commitDirectFlipLocked(ready.id, ready.seed, ready.surface, false));
@@ -11829,11 +11836,11 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         }
         // Fallback when async flip was disabled between finishPending and present.
         const uint64_t deadlineNs = rn_now_ns() + 50000000ull;
-        for (int spin = 0; !foreignReached(fenceOwner, fenceSeq) && rn_now_ns() < deadlineNs; spin++) {
+        for (int spin = 0; !directFenceReachedLocked(surface, fenceOwner, fenceSeq) && rn_now_ns() < deadlineNs; spin++) {
             if (spin < 50) IODelay(20);
             else IOSleep(1);
         }
-        if (!foreignReached(fenceOwner, fenceSeq)) {
+        if (!directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
             return recordDirectPresentation(kIOReturnNotReady);
         }
     }

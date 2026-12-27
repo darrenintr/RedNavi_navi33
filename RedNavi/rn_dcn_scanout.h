@@ -45,7 +45,11 @@ private:
     Slot slots[kMaxSlots] {};
     // A presentation can be taken, superseded or cancelled independently
     // of EOP. A mode reset clears the leases, never these physical writers.
-    struct Writer { uint32_t owner, seq; };
+    struct Writer {
+        uint32_t owner, seq;
+        bool retired;
+        bool pending() const { return seq && !retired; }
+    };
     Writer writers[kMaxSlots] {};
     unsigned count = 2;
     uint32_t known[kDestinations] {};
@@ -132,12 +136,13 @@ public:
         // transfer and a surface the display owns are never available for reuse.
         unsigned best = kMaxSlots;
         for (unsigned i = 0; i < count; i++) {
-            if (writers[i].seq || (busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            if (writers[i].pending() || (busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
             if (best == kMaxSlots || slots[i].token < slots[best].token) best = i;
         }
         if (best == kMaxSlots) return 0;
         token = ++nextToken;
         if (!token) token = ++nextToken;
+        writers[best] = {};
         slots[best] = {id, 0, token, false};
         return best + 1;
     }
@@ -165,20 +170,33 @@ public:
         if (slot.token != token || slot.complete) return false;
         slot.seed = seed;
         slot.complete = true;
-        writers[surface - 1] = {fenceOwner, fenceSeq};
+        writers[surface - 1] = {fenceOwner, fenceSeq, false};
         return true;
     }
 
-    // Check each outstanding fence at most once per acquisition. Also
-    // return the busy mask for CPU writers after a direct client closes.
+    // A producer may drain and close between arming a flip and the
+    // display worker running. Keep its positive EOP observation until the
+    // slot is newly leased. Absence of a producer is never a completion.
     template<typename Reached>
-    uint32_t retireFences(Reached reached) {
+    bool fenceReached(uint32_t surface, uint32_t owner, uint32_t seq, Reached reached) {
+        if (!surface || surface > kMaxSlots || !owner || !seq) return false;
+        auto &w = writers[surface - 1];
+        if (w.owner != owner || w.seq != seq) return false;
+        if (!w.retired) w.retired = reached(owner, seq);
+        return w.retired;
+    }
+
+    // Already occupied slots stay blocked without polling their fences
+    // again. Producer teardown always checks every outstanding writer.
+    template<typename Reached>
+    uint32_t retireFences(Reached reached, uint32_t occupied = 0) {
         uint32_t busy = 0;
         for (unsigned i = 0; i < kMaxSlots; ++i) {
             auto &w = writers[i];
-            if (!w.seq) continue;
-            if (reached(w.owner, w.seq)) w = {};
-            else busy |= 1u << (i + 1);
+            if (!w.pending()) continue;
+            const uint32_t bit = 1u << (i + 1);
+            if (!(occupied & bit)) w.retired = reached(w.owner, w.seq);
+            if (!w.retired) busy |= bit;
         }
         return busy;
     }
@@ -190,7 +208,7 @@ public:
         if (surface < 1 || surface > count) return false;
         const Slot &slot = slots[surface - 1];
         const auto &w = writers[surface - 1];
-        if (!slot.complete || !w.seq) return false;
+        if (!slot.complete || !w.pending()) return false;
         owner = w.owner;
         seq = w.seq;
         return true;
@@ -209,8 +227,9 @@ public:
                 best = i + 1;
         }
         if (best) {
-            if (outFenceOwner) *outFenceOwner = writers[best - 1].owner;
-            if (outFenceSeq) *outFenceSeq = writers[best - 1].seq;
+            const auto &w = writers[best - 1];
+            if (outFenceOwner && w.pending()) *outFenceOwner = w.owner;
+            if (outFenceSeq && w.pending()) *outFenceSeq = w.seq;
             const uint64_t consumed = slots[best - 1].token;
             // CoreDisplay can present another IOSurface out of lease order.
             // Retire only older completed copies of this destination.
@@ -225,7 +244,7 @@ public:
     uint32_t reservedMask() const {
         uint32_t mask = 0;
         for (unsigned i = 0; i < count; ++i)
-            if (slots[i].token || writers[i].seq) mask |= 1u << (i + 1);
+            if (slots[i].token || writers[i].pending()) mask |= 1u << (i + 1);
         return mask;
     }
 

@@ -160,6 +160,35 @@ static void asyncPendingFenceSlots() {
     assert(!queue.acquire(42,busyMask(2,3),t1));
     assert(!queue.retireFences(done));
     assert(queue.acquire(42,busyMask(2,3),t1) == 1);
+
+    // A pending armed slot is already in the busy mask. Selecting a
+    // different slot must not immediately query its fence a second time.
+    unsigned polls = 0;
+    auto pending = [&](uint32_t, uint32_t) { ++polls; return false; };
+    constexpr uint32_t tag = 6, end = 0x80000102u;
+    assert(!queue.fenceReached(1,3,0x80000005u,pending) && !polls); // previous lease expired
+    assert(queue.finishPending(1,t1,12,tag,end) && queue.take(42,12,&owner,&seq) == 1);
+    assert(!queue.fenceReached(0,tag,end,pending) && !queue.fenceReached(4,tag,end,pending));
+    assert(!queue.fenceReached(1,tag + 1,end,pending) && !queue.fenceReached(1,tag,end + 1,pending));
+    assert(!polls && !queue.fenceReached(1,tag,end,pending) && polls == 1);
+    assert(queue.retireFences(pending,busyMask(0,0,1)) == busyMask(1,0) && polls == 1);
+    assert(!queue.acquire(42,busyMask(2,3),t2));
+    // The closing producer alone still has the completed fence page.
+    // After close, a fresh lookup would always return "not reached".
+    assert(!queue.retireFences([&](uint32_t o, uint32_t s) {
+        ++polls;
+        return o == tag && s == end;
+    }) && polls == 2);
+    assert(queue.fenceReached(1,tag,end,pending) && polls == 2);
+    assert(!queue.fenceReached(1,tag,end + 1,pending) && polls == 2);
+    assert(!queue.acquire(42,busyMask(1,2,3),t2)); // EOP alone does not retire the display
+    assert(queue.acquire(42,busyMask(2,3),t2) == 1);
+    assert(!queue.fenceReached(1,tag,end,pending) && polls == 2);
+    assert(queue.finishPending(1,t2,13,tag,end));
+    assert(!queue.fenceReached(1,tag,end,pending) && polls == 3);
+    assert(queue.fenceReached(1,tag,end,[](uint32_t, uint32_t) { return true; }));
+    assert(queue.take(42,13,&owner,&seq) == 1 && !owner && !seq);
+    assert(queue.fenceReached(1,tag,end,pending) && polls == 3);
 }
 
 static void cpuScanoutSlotSelection() {
