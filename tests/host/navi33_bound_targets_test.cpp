@@ -145,6 +145,55 @@ static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets re
     assert(targets.plan(id + 1,7,true).hostValid);
 }
 
+static void connectionOrder(const BoundTargets &base, rn_uc_dcn_targets req) {
+    constexpr uint32_t tag = 123;
+    for (unsigned order = 0; order < 2; ++order) for (unsigned host = 0; host < 2; ++host) {
+        auto t = base;
+        t.producerTag = tag;
+        req.reserved = host ? RN_DCN_TARGET_HOST_VALID : 0;
+        rn_uc_dcn_lease lease {}, other {};
+        const auto id = req.iosurface_id;
+        assert(!t.take(id,1) && t.begin(req,0,0,lease));
+        int unpin[3] = {-1,-1,-1};
+        t.producerDrained(0,unpin);
+        t.producerDrained(tag + 1,unpin);
+        assert(!t.revoked && t.producerTag == tag);
+        if (order) t.producerDrained(tag,unpin);
+        else t.disconnect(unpin);
+        t.producerDrained(tag + 1,unpin);
+        assert(t.revoked && t.awaitingProducer == !order);
+        assert(t.writing(id) && t.matches(req) && !t.plan(id,2,true).hostValid);
+        assert(!t.begin(req,0,0,other));
+        for (auto ref : unpin) assert(ref == -1);
+        if (order) t.disconnect(unpin);
+        else t.producerDrained(tag,unpin);
+        assert(!t.revoked && !t.awaitingProducer && !t.producerTag && !t.matches(req));
+        for (unsigned i = 0; i < 3; ++i) assert(unpin[i] == base.pins[i].bo);
+        assert(!t.finish({lease.token,lease.surface,2,1,0},true));
+        assert(!t.writing(id) && t.hostStale(id,2) == !host);
+        assert(t.unknownHosts == (host ? 0u : 1u));
+        if (host) continue;
+        // Neither a new seed nor an ABORT can prove that an unreported
+        // display-only generation was written back to the IOSurface.
+        t.invalidate();
+        Queue general;
+        assert(!t.plan(id,77,false,&general).hostValid && !general.knows(id) && !t.pool.knows(id));
+        assert(!t.plan(id,78,true,&general).hostValid && general.knows(id) && t.pool.knows(id));
+        for (unsigned i = 0; i < 3; ++i) t.pins[i] = base.pins[i];
+        t.producerTag = tag + 2;
+        assert(!t.begin(req,0,0,other));
+        req.reserved = RN_DCN_TARGET_HOST_VALID;
+        assert(t.begin(req,0,0,other) && t.finish({other.token,other.surface,0,0,0},true));
+        assert(t.hostStale(id,79) && t.unknownHosts == 1);
+        assert(t.begin(req,0,0,other) && t.finish({other.token,other.surface,80,1,0},true));
+        assert(!t.hostStale(id,80) && !t.unknownHosts);
+        int done[3] = {-1,-1,-1};
+        t.disconnect(done);
+        assert(!t.awaitingProducer && !t.revoked && !t.matches(req));
+        for (unsigned i = 0; i < 3; ++i) assert(done[i] == base.pins[i].bo);
+    }
+}
+
 int main() {
     planeEligibility();
     static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
@@ -168,6 +217,8 @@ int main() {
     }
     assert(targets.distinct(targets.pins));
     presentationAndRetirement(targets,req);
+    connectionOrder(targets,req);
+    int unpin[3] = {-1,-1,-1};
     static_assert(kPackedBgraPlane == RN_DCN_TARGET_BGRA8);
     {
         auto native = targets;
@@ -197,7 +248,7 @@ int main() {
         assert(native.begin(pass,6,4,next) && next.surface == 5);
         native.invalidate();
         assert(!native.finish({next.token,5,70,1,0},true) && !native.hostStale(11,70));
-        native.unbind();
+        native.disconnect(unpin);
         assert(!native.native(4) && !native.native(5) && !native.native(6));
     }
     assert(!targets.overlaps(0, start));
@@ -276,7 +327,7 @@ int main() {
     assert(!draw(43,1) && targets.hostStale(11,2));
     assert(draw(12,98));
     targets.supersede(2);
-    targets.unbind();
+    targets.disconnect(unpin);
     assert(targets.blockedCpu == busyMask(2,0));
     assert(targets.hostStale(11,2) && targets.hostStale(12,98));
     assert(!targets.writing(11) && !targets.matches(req));

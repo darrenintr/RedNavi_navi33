@@ -20,8 +20,11 @@ struct BoundTargets {
     uint32_t writingId[3] {};
     // Remember published hostless generations independently of the current
     // front. A CPU flip to B does not make the old host pages of A readable.
-    struct Published { uint32_t id, seed, rejected; bool waiting; };
+    struct Published { uint32_t id, seed, rejected; bool waiting, unknown; };
     Published hostless[32] {};
+    uint32_t unknownHosts = 0;
+    uint32_t producerTag = 0; // unique work connection at pin time, not the control client
+    bool awaitingProducer = false;
     // Reserve one entry per destination before encoding. Never evict A
     // because B was updated often. Exhaustion means ordinary host rendering.
     Published *entry(uint32_t id) {
@@ -97,20 +100,44 @@ struct BoundTargets {
         }
         pool.configure(epoch, busyMask(1,2,3), 0);
     }
-    // Unbinding does not regenerate host bytes. Keep stale generations and
-    // the monotonic token counter even if the display service reconnects.
-    void unbind() {
-        invalidate();
+    // Called only after DCN has released the pool. Closing the control
+    // connection cannot certify that another connection has retired its
+    // writes. Hold all three pins until that exact work VM drains.
+    void disconnect(int (&unpin)[3]) {
+        if (!awaitingProducer) invalidate();
+        if (producerTag) {
+            for (const auto &lease : leases) if (lease) {
+                revoked = awaitingProducer = true;
+                return;
+            }
+        }
         for (unsigned i = 0; i < 3; ++i) {
+            if (leases[i] && !native(first + i)) {
+                // No FINISH means the unlock seed may never have been
+                // reported. No seed can prove a host repair in this case.
+                auto *state = entry(writingId[i]);
+                if (!state->unknown) ++unknownHosts;
+                state->unknown = true;
+            }
+            unpin[i] = pins[i].bo;
             pins[i] = {};
             leases[i] = {};
             writingId[i] = 0;
         }
-        for (auto &p : hostless) if (!p.seed && !p.rejected) p = {};
+        for (auto &p : hostless) if (!p.seed && !p.rejected && !p.unknown) p = {};
         // A CPU supersession may still be pending when the control client closes.
         blocked = 0;
         coherent = 0;
-        revoked = false;
+        producerTag = 0;
+        revoked = awaitingProducer = false;
+    }
+    // Called after the producer's fences and VM teardown are confirmed.
+    // If it closes first, DCN may still own the buffers.
+    void producerDrained(uint32_t tag, int (&unpin)[3]) {
+        if (!tag || tag != producerTag) return;
+        producerTag = 0;
+        if (awaitingProducer) disconnect(unpin);
+        else if (!revoked) { invalidate(); revoked = true; }
     }
     bool writing(uint32_t id) const {
         if (id) for (uint32_t active : writingId) if (active == id) return true;
@@ -123,7 +150,7 @@ struct BoundTargets {
         if (revoked || (!host && req.reserved) || !matches(req) || !pass.eligible()) return false;
         if (writing(req.iosurface_id)) return false;
         auto *state = entry(req.iosurface_id);
-        if ((!host && !state) || (state && state->waiting)) { ++refused; return false; }
+        if ((!host && (!state || state->unknown)) || (state && state->waiting)) { ++refused; return false; }
         uint32_t busy = bit(front) | bit(pending) | blocked | (pool.reservedMask() & ~coherent);
         for (unsigned i = 0; i < 3; ++i) if (leases[i]) busy |= 2u << i;
         auto lease = pool.begin(pass, busy);
@@ -154,10 +181,20 @@ struct BoundTargets {
         if (native(f.surface)) {
             // No hostless entry for a native publication. Even after a mode
             // transition the consumer can present the real IOSurface.
-            if (accepted && publish) { ++ready; ++nativeReady; }
-            else ++aborted;
+            if (accepted && publish) {
+                ++ready; ++nativeReady;
+                if (unknownHosts) {
+                    auto *state = entry(id);
+                    if (state && state->unknown) {
+                        // A complete synchronized HOST_VALID publication
+                        // repairs a lost exclusive unlock, even after close.
+                        *state = {};
+                        --unknownHosts;
+                    }
+                }
+            } else ++aborted;
         } else if (accepted && publish) {
-            *entry(id) = {id, f.seed, 0, true};
+            *entry(id) = {id, f.seed, 0, true, false};
             ++ready;
         } else {
             auto *record = entry(id);
@@ -186,7 +223,7 @@ struct BoundTargets {
         // display-only write. Retain the old frame until a real unlock.
         if (id)
             for (const auto &p : hostless)
-                if (id == p.id && (!seed || seed == p.seed || seed == p.rejected)) return true;
+                if (id == p.id && (p.unknown || !seed || seed == p.seed || seed == p.rejected)) return true;
         return false;
     }
     bool repeated(uint32_t id, uint32_t seed, uint32_t actual) const {
@@ -205,7 +242,7 @@ struct BoundTargets {
         pool.forget(id);
         return !writing(id) && !hostStale(id, seed);
     }
-    Presentation plan(uint32_t id, uint32_t seed, bool eligiblePlane) {
+    Presentation plan(uint32_t id, uint32_t seed, bool eligiblePlane, Queue *general = nullptr) {
         if (!eligiblePlane) return {0, false, hostOnly(id, seed)};
         ++nativePlanes;
         // The unlock seed can be visible before FINISH. Neither contract
@@ -215,6 +252,13 @@ struct BoundTargets {
         if (surface) return {surface, false, native(surface)};
         if (repeated(id, seed, lastSurface))
             return {lastSurface, true, native(lastSurface)};
+        // A mode change may have cleared both observations. Learn this
+        // actual 1:1 plane while holding the frame, so a future synchronized
+        // render can repair it without a speculative CPU read.
+        if (general && unknownHosts) {
+            const auto *state = entry(id);
+            if (state && state->unknown) general->observe(id);
+        }
         return {0, false, !hostStale(id, seed)};
     }
 };

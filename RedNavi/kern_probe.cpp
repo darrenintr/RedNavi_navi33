@@ -951,7 +951,8 @@ class RedNaviProbe : public IOService {
     uint64_t renderMapChanges {0};
     void renderUnmap(task_t task, uint64_t va, uint64_t length);
     bool canRenderLocked(const IOAccelRedNaviClient *client) const;
-    bool pinRenderTargets(task_t task, const rn_uc_dcn_targets &in, rn_dcn_scanout::BoundTargets::Pin (&pins)[3]);
+    bool pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
+                          rn_dcn_scanout::BoundTargets::Pin (&pins)[3], uint32_t &producer);
     IOReturn acquireRenderTarget(const IOAccelRedNaviClient *client, const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out);
     rn_dcn_scanout::ArmedFlip armedFlip {};
     bool hasArmedFlip {false};
@@ -6290,6 +6291,14 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (teardown.quarantineBos) {
             IOLog("RedNavi: client close with unconfirmed DMA/TLB flush (idle=%d unmap=%d vm=%d); quarantining client BOs\n",
                   gpuIdle ? 1 : 0, allUnmapsAcked ? 1 : 0, vmGiveAcked ? 1 : 0);
+        } else if (unregistered && gpuOwner->navi33Card && gpuOwner->renderEnabled &&
+                   !controlOnly && ownerTag && gpuOwner->modeLock) {
+            int unpin[3] = {-1,-1,-1};
+            {
+                RNLockGuard guard(gpuOwner->modeLock);
+                gpuOwner->rendered.producerDrained(ownerTag, unpin);
+            }
+            for (int index : unpin) if (index >= 0) gpuOwner->destroyBo(index);
         }
         uint64_t freedVram = 0ull;
         for (uint32_t i = 0; i < kMaxHandles; i++) {
@@ -11735,7 +11744,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     RNLockGuard guard(modeLock);
     drainArmedDirectScanoutLocked(true);
     if (renderEnabled) {
-        const auto plan = rendered.plan(id, seed, nativePlane);
+        const auto plan = rendered.plan(id, seed, nativePlane, directScanoutOwner ? nullptr : &directScanout);
         const IOReturn unavailable = plan.hostValid ? kIOReturnNotReady : kIOReturnBusy;
         if (plan.surface) {
             if (!renderOwner || !canRenderLocked(renderOwner)) return unavailable;
@@ -11961,8 +11970,7 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
                 const bool released = safe || (!navi33Dpms.isAsleep() && presentNavi33(0, true, false) == kScanRestored);
                 renderOwner = nullptr;
                 if (released) {
-                    for (unsigned i = 0; i < 3; ++i) unpin[i] = rendered.pins[i].bo;
-                    rendered.unbind();
+                    rendered.disconnect(unpin);
                 } else {
                     rendered.revoked = true;
                     directFlipFailed = true;

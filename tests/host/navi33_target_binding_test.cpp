@@ -41,6 +41,7 @@ struct Map {
 struct IOAccelRedNaviClient {
     bool controlOnly = false, closing = false, dmaStalled = false, admin = false;
     task_t importTask = current_task();
+    uint32_t ownerTag = 21;
     int vmSlot = 1;
     Lock mutex {work};
     Lock *lock = &mutex;
@@ -104,7 +105,7 @@ struct RedNaviProbe {
     }
     bool canRenderLocked(const IOAccelRedNaviClient *) const;
     void renderUnmap(task_t, uint64_t, uint64_t);
-    bool pinRenderTargets(task_t, const rn_uc_dcn_targets &, BoundTargets::Pin (&)[3]);
+    bool pinRenderTargets(task_t, const rn_uc_dcn_targets &, BoundTargets::Pin (&)[3], uint32_t &);
     IOReturn acquireRenderTarget(const IOAccelRedNaviClient *, const rn_uc_dcn_targets &, rn_uc_dcn_lease &);
 };
 
@@ -132,7 +133,7 @@ int main() {
     };
     auto noPins = [&] {
         for (const auto &buffer : probe.bos) assert(!buffer.extraRefs);
-        assert(!probe.renderOwner);
+        assert(!probe.renderOwner && !probe.rendered.producerTag);
     };
     control.importTask = 6;
     assert(acquire() == kIOReturnNotPermitted);
@@ -181,6 +182,10 @@ int main() {
     assert(acquire() == kIOReturnNotReady && probe.rendered.pinMisses == 3);
     probe.bos[2].extraRefs = 0;
     noPins();
+    producer.ownerTag = 0;
+    assert(acquire() == kIOReturnNotReady && probe.rendered.pinMisses == 4);
+    producer.ownerTag = 123;
+    noPins();
     producer.mapChangeOnRelease = &probe.renderMapChanges;
     assert(acquire() == kIOReturnNotReady && !probe.refreshes);
     producer.mapChangeOnRelease = nullptr;
@@ -197,6 +202,7 @@ int main() {
     noPins(); // Losing the last free target must not bind an unused pool.
     probe.rendered.latched();
     assert(!acquire() && out.surface == 6 && out.reserved == probe.rendered.epoch);
+    assert(probe.rendered.producerTag == 123);
     for (const auto &buffer : probe.bos) assert(buffer.extraRefs == 1);
     const auto initial = out;
     const auto lookups = probe.q.entries, reads = probe.refreshes;
@@ -212,6 +218,7 @@ int main() {
     probe.renderExclusive = true;
     req.reserved = 0;
     assert(!acquire() && out.surface == 6 && out.token != initial.token);
+    assert(probe.rendered.producerTag == 123);
     assert(probe.m.entries == locks + 1 && probe.q.entries == lookups && probe.refreshes == reads + 1);
     probe.renderUnmap(6,req.gpu_va[0],4096);
     probe.renderUnmap(current_task(),req.gpu_va[2] + BoundTargets::bytes,4096);

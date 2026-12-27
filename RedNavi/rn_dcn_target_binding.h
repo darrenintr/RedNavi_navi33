@@ -27,7 +27,8 @@ void RedNaviProbe::renderUnmap(task_t task, uint64_t va, uint64_t length) {
 }
 
 bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
-                                    rn_dcn_scanout::BoundTargets::Pin (&pins)[3]) {
+                                    rn_dcn_scanout::BoundTargets::Pin (&pins)[3], uint32_t &producer) {
+    producer = 0;
     if (!task || !queueLock || !boLock) return false;
     IOAccelRedNaviClient *work = nullptr;
     {
@@ -46,7 +47,7 @@ bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
     bool valid = false;
     {
         RNLockGuard guard(work->lock);
-        if (!work->closing && work->vmSlot > 0 && !work->dmaStalled &&
+        if (!work->closing && work->vmSlot > 0 && work->ownerTag && !work->dmaStalled &&
             work->importTask == task && work->maps && work->boIdx) {
             RNLockGuard bg(boLock);
             for (unsigned i = 0; i < 3; ++i) {
@@ -70,7 +71,8 @@ bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
                 unsigned held = 0;
                 while (held < 3 && rn_bo_add_ref(&bos[pins[held].bo].extraRefs)) ++held;
                 valid = held == 3;
-                if (!valid)
+                if (valid) producer = work->ownerTag;
+                else
                     while (held) rn_bo_drop_ref(&bos[pins[--held].bo].extraRefs);
             }
         }
@@ -97,6 +99,7 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         return kIOReturnSuccess;
     };
     using Pin = rn_dcn_scanout::BoundTargets::Pin;
+    uint32_t producer = 0;
     auto acquireLocked = [&](const Pin *pins) -> IOReturn {
         uint32_t base = 0;
         if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnNotReady;
@@ -108,7 +111,10 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
             renderOwner = client;
         }
         const auto inUse = navi33SurfaceAt(navi33Scan.inuseMc);
-        if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) return kIOReturnSuccess;
+        if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) {
+            if (pins) rendered.producerTag = producer;
+            return kIOReturnSuccess;
+        }
         if (pins) {
             renderOwner = nullptr;
             for (auto &pin : rendered.pins) pin = {};
@@ -132,7 +138,7 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         maps = renderMapChanges;
     }
     Pin candidate[3] {};
-    if (!pinRenderTargets(client->importTask, in, candidate)) {
+    if (!pinRenderTargets(client->importTask, in, candidate, producer)) {
         RNLockGuard guard(modeLock);
         ++rendered.pinMisses;
         return kIOReturnNotReady;
