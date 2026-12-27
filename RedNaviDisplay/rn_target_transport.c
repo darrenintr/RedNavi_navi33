@@ -5,8 +5,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct rn_target_link { io_connect_t control; uint32_t caps; };
+struct rn_target_link {
+    io_connect_t control;
+    uint32_t caps;
+    // A slot cannot be reissued until the kernel consumes its FINISH.
+    // Completions on different queues may run concurrently.
+    uint64_t tokens[3];
+    uint32_t epochs[3];
+};
 _Static_assert(sizeof(struct rn_uc_dcn_targets) == 48, "DCN target request ABI");
+_Static_assert(sizeof(struct rn_uc_dcn_lease) == 16, "DCN lease ABI");
+_Static_assert(sizeof(struct rn_uc_dcn_finish) == 24, "DCN finish ABI");
 _Static_assert(sizeof(struct rn_target_ticket) == 16, "DCN ticket ABI");
 
 struct rn_target_link *rn_target_open(void) {
@@ -51,7 +60,10 @@ static int begin_target(uint32_t flags, struct rn_target_link *link, uint32_t id
     if (IOConnectCallStructMethod(link->control, RN_UC_DCN_ACQUIRE, &request, sizeof(request), &lease, &size) ||
         size != sizeof(lease) || !lease.token || !lease.reserved ||
         lease.surface < RN_DCN_TARGET_FIRST || lease.surface >= RN_DCN_TARGET_FIRST + 3) return 0;
-    *ticket = (struct rn_target_ticket){lease.token, lease.surface - RN_DCN_TARGET_FIRST, lease.reserved};
+    const uint32_t slot = lease.surface - RN_DCN_TARGET_FIRST;
+    __atomic_store_n(&link->epochs[slot], lease.reserved, __ATOMIC_RELAXED);
+    __atomic_store_n(&link->tokens[slot], lease.token, __ATOMIC_RELEASE);
+    *ticket = (struct rn_target_ticket){lease.token, slot, lease.reserved};
     return 1;
 }
 
@@ -68,10 +80,22 @@ int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint6
 int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket,
                      uint32_t seed, int publish) {
     if (!link || !ticket.token || !ticket.epoch || ticket.slot >= 3 || (publish && !seed)) return 0;
+    // Check the returned pair locally. FINISH.reserved stays zero. Only
+    // P4 can validate the current mode and retire an old generation.
+    uint64_t *active = &link->tokens[ticket.slot];
+    if (__atomic_load_n(active, __ATOMIC_ACQUIRE) != ticket.token ||
+        __atomic_load_n(&link->epochs[ticket.slot], __ATOMIC_RELAXED) != ticket.epoch)
+        return 0;
     const struct rn_uc_dcn_finish finish = {ticket.token, ticket.slot + RN_DCN_TARGET_FIRST,
         seed, publish ? RN_DCN_FINISH_READY : RN_DCN_FINISH_ABORT, 0};
     size_t size = 0;
-    return !IOConnectCallStructMethod(link->control, RN_UC_DCN_FINISH, &finish, sizeof(finish), NULL, &size);
+    if (IOConnectCallStructMethod(link->control, RN_UC_DCN_FINISH, &finish, sizeof(finish), NULL, &size))
+        return 0;
+    // Permit cancellation on error. On success forget only this token:
+    // another queue may already hold a new lease for the same slot.
+    uint64_t expected = ticket.token;
+    __atomic_compare_exchange_n(active, &expected, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return size == 0;
 }
 
 void rn_target_close(struct rn_target_link *link) {

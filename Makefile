@@ -792,10 +792,10 @@ clean:
 # Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
 test:
 	@mkdir -p build
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(shell uname -s)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
+	./build/rn_target_transport_test
 ifeq ($(shell uname -s),Darwin)
 	$(MAKE) test-panel
-	clang -Wall -Wextra -Werror -IRedNavi tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
-	./build/rn_target_transport_test
 ifeq ($(RN_MTL_BACKEND),m2v)
 	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
 endif
