@@ -124,16 +124,30 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
 
     uint32_t epoch;
     uint64_t maps;
+    bool nativeRequest = false;
+    // Only classify validated HOST_VALID requests from the display task.
+    // Completion may straddle a snapshot while modeLock is dropped to pin.
+    auto resultLocked = [&](IOReturn rc, bool pinMiss = false) {
+        if (nativeRequest && rc != kIOReturnSuccess) {
+            if (rc == kIOReturnNotFound) ++rendered.nativeUnobserved;
+            else if (pinMiss) ++rendered.nativePinMisses;
+            else if (rc == kIOReturnBadArgument) ++rendered.nativeVaMismatches;
+            else ++rendered.nativeBlocked;
+            // There may never be a subsequent flip to publish this miss.
+            publishNavi33ScanMaybe(false);
+        }
+        return rc;
+    };
     {
         RNLockGuard guard(modeLock);
-        if (in.reserved == RN_DCN_TARGET_HOST_VALID && client->importTask == displayRoleTask)
-            ++rendered.nativeRequests;
+        nativeRequest = in.reserved == RN_DCN_TARGET_HOST_VALID && client->importTask == displayRoleTask;
+        if (nativeRequest) ++rendered.nativeRequests;
         const IOReturn rc = admitted();
-        if (rc != kIOReturnSuccess) return rc;
+        if (rc != kIOReturnSuccess) return resultLocked(rc);
         // No VM work or lock handoff on an existing binding. Keep the
         // geometry, owner, address and live display checks on every lease.
         if (renderOwner)
-            return rendered.matches(in) ? acquireLocked(nullptr) : kIOReturnBadArgument;
+            return resultLocked(rendered.matches(in) ? acquireLocked(nullptr) : kIOReturnBadArgument);
         epoch = rendered.epoch;
         maps = renderMapChanges;
     }
@@ -141,7 +155,7 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
     if (!pinRenderTargets(client->importTask, in, candidate, producer)) {
         RNLockGuard guard(modeLock);
         ++rendered.pinMisses;
-        return kIOReturnNotReady;
+        return resultLocked(kIOReturnNotReady, true);
     }
     IOReturn rc = kIOReturnNotReady;
     {
@@ -149,6 +163,7 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         if (!renderOwner && epoch == rendered.epoch && maps == renderMapChanges &&
             admitted() == kIOReturnSuccess)
             rc = acquireLocked(candidate);
+        resultLocked(rc);
     }
     if (rc != kIOReturnSuccess) for (const auto &pin : candidate) destroyBo(pin.bo);
     return rc;

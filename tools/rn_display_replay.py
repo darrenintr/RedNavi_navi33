@@ -16,6 +16,7 @@ PACING = "navi33-present-pacing"
 SCAN = "navi33-scan-takeover"
 FIELDS = {
     TARGETS: ("native_planes", "native_requests", "pin_misses", "acquired", "native_acquired",
+              "native_unobserved", "native_pin_misses", "native_va_mismatches", "native_blocked",
               "aborted", "refused", "native_ready", "native_presented", "native_latched"),
     PACING: ("cpu_flips", "cpu_written_bytes", "cpu_skipped_bytes", "cpu_repeats",
              "cpu_slot_waits", "new_frames", "repeat_2", "repeat_3_plus", "idle_gaps"),

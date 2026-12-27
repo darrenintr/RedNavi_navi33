@@ -11708,7 +11708,9 @@ IOReturn RedNaviProbe::finishDirectScanout(const IOAccelRedNaviClient *owner, co
     if (rendered.target(in.surface)) {
         if (!owner || owner != renderOwner) return kIOReturnNotPermitted;
         const bool valid = canRenderLocked(owner) && owner->importTask == current_task();
-        return rendered.finish(in, valid) ? kIOReturnSuccess : kIOReturnNotReady;
+        const bool accepted = rendered.finish(in, valid);
+        if (!accepted || !in.ready) publishNavi33ScanMaybe(false);
+        return accepted ? kIOReturnSuccess : kIOReturnNotReady;
     }
     if (!owner || owner != directScanoutOwner) return kIOReturnNotPermitted;
     if (in.ready == RN_DCN_FINISH_PENDING_GPU) {
@@ -11760,16 +11762,23 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     if (renderEnabled) {
         const auto plan = rendered.plan(id, seed, nativePlane, directScanoutOwner ? nullptr : &directScanout);
         const IOReturn unavailable = plan.hostValid ? kIOReturnNotReady : kIOReturnBusy;
+        // A hold or a repeat may be the last event in the interval. In
+        // particular refreshNavi33Flip can confirm a previous native flip
+        // without submitting a new one. Keep the normal publication limit.
+        auto report = [this](IOReturn rc) {
+            publishNavi33ScanMaybe(false);
+            return rc;
+        };
         if (plan.surface) {
-            if (!renderOwner || !canRenderLocked(renderOwner)) return unavailable;
+            if (!renderOwner || !canRenderLocked(renderOwner)) return report(unavailable);
             if (plan.repeat) {
                 uint32_t base = 0;
-                if (!ipBase(kRNHwIdDmu, &base, 2)) return unavailable;
+                if (!ipBase(kRNHwIdDmu, &base, 2)) return report(unavailable);
                 const int state = refreshNavi33Flip(base);
                 const auto actual = state == kScanPending ? navi33Scan.pendingSurface : frontSurface;
-                if (state == kScanFailed || actual != plan.surface) return unavailable;
+                if (state == kScanFailed || actual != plan.surface) return report(unavailable);
                 if (reused) *reused = true;
-                return kIOReturnSuccess;
+                return report(kIOReturnSuccess);
             }
             const uint64_t now = rn_now_ns();
             const int status = presentNavi33(plan.surface, false, false, true);
@@ -11777,14 +11786,13 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
                 // Quarantine an uncertain flip. A coherent IOSurface can
                 // still use the ordinary CPU recovery path.
                 if (status == kScanFailed) rendered.revoked = true;
-                return unavailable;
+                return report(unavailable);
             }
             rendered.didPresent(id, seed, plan.surface);
             navi33Scan.submits.record(now);
-            publishNavi33ScanMaybe(false);
-            return kIOReturnSuccess;
+            return report(kIOReturnSuccess);
         }
-        if (!plan.hostValid) return kIOReturnBusy;
+        if (!plan.hostValid) return report(kIOReturnBusy);
     }
     // A host-only compositor has no GPU lease to miss. Still learn the
     // destination so a future direct renderer can acquire its first lease.
@@ -11932,8 +11940,10 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 cpuLastSlot = slot;
                 return kIOReturnSuccess;
             }
-            if ((st != kScanPending && !navi33Scan.pendingSurface) || attempt + 1 == attempts)
+            if ((st != kScanPending && !navi33Scan.pendingSurface) || attempt + 1 == attempts) {
+                if (attempt) publishNavi33ScanMaybe(false);
                 return kIOReturnBusy;
+            }
             ++navi33Scan.submits.cpuWaits;
         }
         IOSleep(1);
@@ -12247,7 +12257,8 @@ void RedNaviProbe::publishNavi33Scan() {
                                      "native_ready", "native_presented", "native_latched", "exclusive_enabled",
                                      "native_planes", "native_requests", "pin_misses",
                                      "native_acquired", "epoch", "awaiting_producer", "unknown_hosts",
-                                     "direct_quarantined"};
+                                     "direct_quarantined", "native_unobserved", "native_pin_misses",
+                                     "native_va_mismatches", "native_blocked"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
@@ -12255,7 +12266,8 @@ void RedNaviProbe::publishNavi33Scan() {
                                    rendered.nativeRequests, rendered.pinMisses,
                                    rendered.nativeAcquired, rendered.epoch,
                                    rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts,
-                                   directScanout.quarantinedSlots()};
+                                   directScanout.quarantinedSlots(), rendered.nativeUnobserved,
+                                   rendered.nativePinMisses, rendered.nativeVaMismatches, rendered.nativeBlocked};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));

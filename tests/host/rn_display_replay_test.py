@@ -100,6 +100,20 @@ class DisplayReplayTest(unittest.TestCase):
         del self.b[replay.PACING]["cpu_skipped_bytes"]
         self.assertIsNone(replay.compare(self.a,self.b)["cpu_1080p_accounting_ok"])
 
+    def test_acquire_reasons_do_not_imply_a_latch(self):
+        self.b[replay.TARGETS].update(native_requests=25, native_unobserved=13,
+                                      native_pin_misses=14, pin_misses=17,
+                                      native_va_mismatches=11, native_blocked=15,
+                                      native_acquired=12, acquired=17)
+        report = replay.compare(self.a,self.b)
+        self.assertEqual(report["native_latch"], "none")
+        delta = report["delta"]
+        self.assertEqual([delta[k] for k in ("native_requests", "native_unobserved",
+            "native_pin_misses", "pin_misses", "native_va_mismatches", "native_blocked",
+            "native_acquired", "acquired")], [15,3,4,7,1,5,2,7])
+        del self.a[replay.TARGETS]["native_pin_misses"]
+        self.assertIsNone(replay.compare(self.a,self.b)["delta"]["native_pin_misses"])
+
     def test_state_can_recover_without_counter_reset(self):
         self.a[replay.TARGETS].update(revoked=1, awaiting_producer=1, unknown_hosts=3)
         self.b[replay.TARGETS].update(native_latched=11, unknown_hosts=2, direct_quarantined=1)

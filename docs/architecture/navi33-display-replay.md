@@ -105,8 +105,8 @@ python3 tools/rn_display_replay.py --require-native /tmp/rn-before.json /tmp/rn-
 最後一行也可離線讀取兩份單一 P4 服務的 IORegistry plist。計數器缺失或無效時回傳 `null`。開機、服務、模式、epoch 變化，時鐘倒退或 P4 計數器減少會使該區間失效。只有在可辨識開機或服務的同一區間內，**`native_latched` 正增量**才算原生鎖存。`--require-native` 只在確認時傳回 0，沒有確認傳回 1，輸入錯誤傳回 2。
 
 1. `native_planes` 計合格交易，`native_requests` 計合成器請求。少了前者先看 Accel2 與輸入幾何，少了後者再核對編碼器及額外讀者。兩者不一定一一對應。
-2. `pin_misses` 計工作 VM 或 BO 固定失敗。`acquired` 含兩種契約，`native_acquired` 僅含 HOST_VALID。舊版缺欄位不能推成零。另看 `target_state` 的撤銷、等待工作連線、未知主機內容等狀態，這些值會正常下降。
+2. `pin_misses` 計工作 VM 或 BO 固定失敗。`acquired` 含兩種契約，`native_acquired` 僅含 HOST_VALID。對已通過基本檢查的 HOST_VALID 請求，`native_unobserved` 表示尚無合格觀察，`native_pin_misses` 是該契約的固定失敗，`native_va_mismatches` 表示與已綁定的三個位址不符，`native_blocked` 包含模式、工作中、無空槽及其餘拒絕。跨鎖的固定作業可能跨過取樣邊界。舊版缺欄位不能推成零。另看 `target_state` 的撤銷、等待工作連線、未知主機內容等狀態，這些值會正常下降。
 3. `native_ready`、`native_presented`、`native_latched` 依序表示完成並解鎖、提交、確認鎖存。上下游可能跨取樣邊界。系統 `latched`、VBlank、應用回呼或 CPU 寫入下降均不能取代最後一項。
 4. P4 成功 CPU 槽只計 `cpu_written_bytes` 和 `cpu_skipped_bytes`。上述模式兩者之和應等於 `cpu_flips × 8,294,400`。`cpu_repeats` 計已證實重複，`cpu_slot_waits` 計取得槽時的睡眠。Accel2 另列 framebuffer 與已寫入但遭拒的 bytes，首次和每八次才發布。P4 快速路徑最多每 250 ms 發布一次。兩組資料採樣時點不同，不直接相加。
 
-保留同樣長度的前後空白期，多跑幾輪並分開記錄普通桌面、固定動畫及其他前景程式。這些服務計數器涵蓋整個系統，不能當成單一應用程式的 FPS。
+重複交付、持續拒絕或等待也會嘗試限頻發布。最後一次事件仍可能落在 250 ms 內，讀取 IORegistry 本身不會強制刷新。保留同樣長度的前後空白期，多跑幾輪並分開記錄普通桌面、固定動畫及其他前景程式。這些服務計數器涵蓋整個系統，不能當成單一應用程式的 FPS。

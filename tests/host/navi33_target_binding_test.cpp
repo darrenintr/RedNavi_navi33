@@ -83,6 +83,11 @@ struct RedNaviProbe {
     BoundTargets rendered;
     RNBo bos[3];
     unsigned refreshes = 0;
+    unsigned publishAttempts = 0;
+    void publishNavi33ScanMaybe(bool force) {
+        assert(held == mode && !force);
+        ++publishAttempts;
+    }
     int status = kScanOk;
     bool directScanoutPermittedLocked(const IOAccelRedNaviClient *c) const {
         assert(held == mode);
@@ -137,8 +142,11 @@ int main() {
     };
     control.importTask = 6;
     assert(acquire() == kIOReturnNotPermitted);
+    assert(!probe.publishAttempts);
     control.importTask = current_task();
     assert(acquire() == kIOReturnNotFound);
+    // If every request fails, no successful flip will publish the counters.
+    assert(probe.publishAttempts == 1);
     probe.directScanout.observe(req.iosurface_id);
     // Old Accel2 or an ineligible plane can teach the general queue the
     // ID. It cannot justify pinning or taking over display ownership.
@@ -153,6 +161,8 @@ int main() {
     assert(acquire() == kIOReturnNotFound && !probe.q.entries && !probe.refreshes);
     noPins();
     assert(!probe.rendered.plan(17,3,true).surface);
+    assert(probe.rendered.nativeUnobserved == 3 && probe.rendered.nativeRequests == 3);
+    assert(!probe.rendered.nativeBlocked && probe.publishAttempts == 3);
     req.reserved = 0;
     assert(acquire() == kIOReturnNotPermitted);
     req.reserved = RN_DCN_TARGET_HOST_VALID;
@@ -171,6 +181,7 @@ int main() {
     CpuScanoutLayout layout {1920,1080,7680,0,false};
     assert(probe.cpuWriter.begin(cpu,&layout));
     assert(acquire() == kIOReturnNotReady && probe.cpuWriter.finish(cpu));
+    assert(probe.rendered.nativeBlocked == 3 && probe.rendered.nativeRequests == 6);
     assert(!probe.q.entries);
     probe.clients[2] = &second;
     assert(acquire() == kIOReturnNotReady && probe.rendered.pinMisses == 1);
@@ -184,6 +195,7 @@ int main() {
     noPins();
     producer.ownerTag = 0;
     assert(acquire() == kIOReturnNotReady && probe.rendered.pinMisses == 4);
+    assert(probe.rendered.nativePinMisses == 4 && probe.publishAttempts == 10);
     producer.ownerTag = 123;
     noPins();
     producer.mapChangeOnRelease = &probe.renderMapChanges;
@@ -201,7 +213,9 @@ int main() {
     assert(acquire() == kIOReturnNotReady);
     noPins(); // Losing the last free target must not bind an unused pool.
     probe.rendered.latched();
+    const unsigned missed = probe.publishAttempts;
     assert(!acquire() && out.surface == 6 && out.reserved == probe.rendered.epoch);
+    assert(probe.publishAttempts == missed && probe.rendered.nativeAcquired == 1);
     assert(probe.rendered.producerTag == 123);
     for (const auto &buffer : probe.bos) assert(buffer.extraRefs == 1);
     const auto initial = out;
@@ -213,6 +227,9 @@ int main() {
     assert(!probe.rendered.take(17,2) && probe.rendered.take(17,1) == 6);
     ++req.gpu_va[1];
     assert(acquire() == kIOReturnBadArgument);
+    assert(probe.rendered.nativeVaMismatches == 1 && probe.rendered.nativeUnobserved == 4);
+    assert(probe.rendered.nativeBlocked == 8 && probe.rendered.nativePinMisses == 4);
+    assert(probe.rendered.nativeRequests == 18 && probe.publishAttempts == 17);
     --req.gpu_va[1];
     const unsigned locks = probe.m.entries;
     probe.renderExclusive = true;
@@ -227,5 +244,9 @@ int main() {
     assert(probe.rendered.revoked && probe.rendered.epoch != out.reserved);
     assert(!probe.rendered.finish({out.token,6,3,RN_DCN_FINISH_READY,0},true));
     assert(probe.rendered.hostStale(17,3) && acquire() == kIOReturnNotReady);
+    // Neither a successful exclusive lease nor its later refusal is a
+    // HOST_VALID attempt, and neither produces an extra publication here.
+    assert(probe.rendered.acquired == 2 && probe.rendered.nativeAcquired == 1);
+    assert(probe.rendered.nativeRequests == 18 && probe.publishAttempts == 17);
     std::puts("DCN binding: verified task, pin lifetime, one-lock reuse and epoch checks passed");
 }

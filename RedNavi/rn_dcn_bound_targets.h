@@ -44,6 +44,7 @@ struct BoundTargets {
     // Native render slots always have an independent, synchronized host
     // image. Only these completed slots may be displaced before consumption.
     uint32_t nativePlanes = 0, nativeRequests = 0, pinMisses = 0;
+    uint32_t nativeUnobserved = 0, nativePinMisses = 0, nativeVaMismatches = 0, nativeBlocked = 0;
     uint32_t coherent = 0, nativeAcquired = 0, nativeReady = 0, nativePresented = 0, nativeLatched = 0;
     bool native(uint32_t s) const { return (coherent & bit(s)) != 0; }
 
