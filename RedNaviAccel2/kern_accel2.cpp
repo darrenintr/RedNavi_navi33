@@ -1431,16 +1431,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     uint64_t depthIdx = 0;
     const bool depthKnown = geometryNumber("fb-depth-index", &depthIdx);
     // CoreDisplay can submit a 10-bit desktop even while the scanout stays at depth 0.
-    constexpr uint32_t l10r = 0x6c313072u, bgra = 0x42475241u;
-    const bool packed32Fmt = (depthIdx == 1u)
-        ? (fmt == l10r) : (fmt == bgra);
-    const bool convert10To8 = depthIdx == 0u && fmt == l10r;
-    if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !sw || !sh ||
-        pitch < width * 4 || pitch % 4 ||
-        height > (~0ULL / pitch) || (!packed32Fmt && !convert10To8) || sp < static_cast<uint64_t>(sw) * 4 || sp % 4) {
-        if (say) rnNote("  surface is not supported 32-bit BGRA/10-bit RGB with a whole pixel in a row: not copied");
-        return 0;
-    }
+    const bool convert10To8 = depthIdx == 0u && fmt == rn_dcn_scanout::kL10r;
     // The part of the surface that is shown: the whole surface when it has the size of the display, the visible rectangle of the
     // shape when it is bigger (the surface of the display update is 8192 by 4320 and the display is 1920 by 1080).
     // Transaction dirty bits describe damage, not a crop. The last global
@@ -1455,26 +1446,24 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         sy = static_cast<uint64_t>(static_cast<int32_t>(gRegion.rect[1] - gRegion.bounds[1]));
         rw = static_cast<uint64_t>(static_cast<uint16_t>(gRegion.rect[2]));
         rh = static_cast<uint64_t>(static_cast<uint16_t>(gRegion.rect[3]));
-        if (!rw || !rh || sx >= sw || sy >= sh || rw > sw - sx || rh > sh - sy) {
-            if (say) rnNote("  the visible rectangle %llu by %llu at %llu %llu does not lie in the surface %ux%u: not copied", rw, rh, sx, sy, sw, sh);
-            return 0;
-        }
         if (say) rnNote("  the visible rectangle of the shape: %llu by %llu at %llu %llu of the surface %ux%u", rw, rh, sx, sy, sw, sh);
+    }
+    const rn_dcn_scanout::PlaneSource source {sw, sh, sp, fmt, sx, sy, rw, rh, convert10To8};
+    const auto plane = rn_dcn_scanout::transactionPlane(source, width, height, pitch, depthIdx, depthKnown);
+    if (!plane.supported) {
+        if (say) rnNote("  unsupported surface format, pitch or source window: not copied");
+        return 0;
     }
     if (!gXferLock) return 0;
     IOLockLock(gXferLock);
     IOService *probe = rnProbeService();
     const bool direct = probe && probe->getProperty("rednavi-dcn-direct-capable");
     bool reused = false;
-    const bool fullSurfaceDirect = rn_dcn_scanout::isFullSurfaceDirectEligible(sw, sh, sx, sy, rw, rh, width, height);
-    const rn_dcn_scanout::PlaneSource source {sw, sh, sp, fmt, sx, sy, rw, rh, convert10To8};
-    const bool nativePlane = depthKnown &&
-        rn_dcn_scanout::nativePlane(source, width, height, pitch, depthIdx);
-    if (direct && (packed32Fmt || convert10To8) && fullSurfaceDirect) {
+    if (direct && plane.fullSurfaceDirect) {
         const IOReturn present = probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused,
-            nativePlane ? reinterpret_cast<void *>(rn_dcn_scanout::kPackedBgraPlane) : nullptr);
+            plane.native ? reinterpret_cast<void *>(rn_dcn_scanout::kPackedBgraPlane) : nullptr);
         // Busy means the probe retained a valid GPU frame because this
         // destination's host copy may be stale. Do not copy or restore it.
         if (present == kIOReturnSuccess || present == kIOReturnBusy) {
@@ -1524,11 +1513,11 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         if (!cpuFlipSym) cpuFlipSym = OSSymbol::withCString("rednavi-dcn-cpu-flip");
         if (!cpuCancelSym) cpuCancelSym = OSSymbol::withCString("rednavi-dcn-cpu-cancel");
         rn_dcn_scanout::CpuAcquireOptions options {};
-        if (!fullSurfaceDirect) {
+        if (!plane.fullSurfaceDirect) {
             options.croppedId = surf->getSurfaceID();
             options.croppedSeed = surf->getUnlockSeed();
         }
-        if (gDeltaScanout && previous && nativePlane && gDelta.quiet()) {
+        if (gDeltaScanout && previous && plane.native && gDelta.quiet()) {
             // An exact host comparison is safe even when all three WC
             // slots are busy. P4 still has to confirm the resident output.
             sb = mapSource();
@@ -1577,7 +1566,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
         const bool scaled = rw != width || rh != height;
         bool streamed = false;
         size_t skipped = 0;
-        if (gDeltaScanout && useCpuFlip && layout.exclusive && packed32Fmt &&
+        if (gDeltaScanout && useCpuFlip && layout.exclusive && !convert10To8 &&
             !scaled && sp == rowBytes && pitch == rowBytes) {
             streamed = copyScanoutDelta(dst, visible, frameBytes, cpuSlot, skipped);
         } else if (gDeltaStorage) {
@@ -1620,7 +1609,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             uint64_t receipt = 0;
             const IOReturn flipRc = probe->callPlatformFunction(cpuFlipSym, false, &cpuSlot,
                 reinterpret_cast<void *>(static_cast<uintptr_t>(skipped)),
-                nativePlane && layout.exclusive && gDelta.quiet() ? &receipt : nullptr, nullptr);
+                plane.native && layout.exclusive && gDelta.quiet() ? &receipt : nullptr, nullptr);
             if (flipRc == kIOReturnSuccess) {
                 cpuFlipped = true;
                 gDeltaReceipt = receipt;

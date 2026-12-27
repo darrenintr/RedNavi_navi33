@@ -15,6 +15,8 @@ static void planeEligibility() {
                     uint64_t width = 1920, uint64_t height = 1080) {
         const bool full = isFullSurfaceDirectEligible(sw, sh, x, y, w, h, width, height);
         const PlaneSource src {sw, sh, sp, fmt, x, y, w, h, convert};
+        const auto tx = transactionPlane(src, width, height, pitch, depth, true);
+        assert(tx.native == (full && nativePlane(src, width, height, pitch, depth)));
         return full && nativePlane(src, width, height, pitch, depth);
     };
     assert(plane(1920,1080,0,0,1920,1080));
@@ -46,6 +48,29 @@ static void planeEligibility() {
     assert(!plane(1920,1080,0,0,1920,1080,7680,7680,1,bgra));
     assert(!plane(1920,1080,0,0,1920,1080,7680,7680,1,l10r));
     assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,bgra,false,1280,720));
+
+    auto check = [](PlaneSource s, bool supported, bool direct, bool native,
+                    uint64_t depth = 0, bool known = true, uint64_t pitch = 7680) {
+        const auto tx = transactionPlane(s,1920,1080,pitch,depth,known);
+        assert(tx.supported == supported && tx.fullSurfaceDirect == direct && tx.native == native);
+    };
+    const PlaneSource exact {1920,1080,7680,bgra,0,0,1920,1080,false};
+    check(exact,true,true,true);
+    check(exact,true,true,false,0,false); // no initial depth proof
+    check(exact,true,true,false,0,true,8192);
+    check(exact,false,false,false,0,true,7676);
+    check(exact,false,false,false,0,true,UINT64_MAX - 3);
+    check({1280,720,7680,bgra,0,0,1280,720,false},true,true,false);
+    check({1280,720,5116,bgra,0,0,1280,720,false},false,false,false);
+    check({1280,720,5137,bgra,0,0,1280,720,false},false,false,false);
+    check({1920,1080,7680,bgra,8,0,1912,1080,false},true,true,false);
+    check({1920,1080,7680,bgra,8,0,1920,1080,false},false,false,false);
+    check({8192,4320,32768,bgra,512,8,1920,1080,false},true,false,false);
+    check({8192,4320,32768,bgra,UINT64_MAX,8,1,1,false},false,false,false);
+    check({1920,1080,7680,l10r,0,0,1920,1080,true},true,true,false);
+    check({1920,1080,7680,l10r,0,0,1920,1080,false},true,true,false,1);
+    check({1920,1080,7680,l10r,0,0,1920,1080,false},false,false,false);
+    check({1920,1080,7680,0,0,0,1920,1080,false},false,false,false);
 }
 
 static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets req) {

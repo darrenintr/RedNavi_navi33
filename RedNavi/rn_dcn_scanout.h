@@ -6,6 +6,7 @@ namespace rn_dcn_scanout {
 // Fourth argument of rednavi-dcn-present-surface. The display pipe, not
 // the producer, confirms the actual plane layout at every transaction.
 constexpr uintptr_t kPackedBgraPlane = 0x42475241u;
+constexpr uint32_t kL10r = 0x6c313072u;
 struct PlaneSource {
     uint32_t width, height, pitch, format;
     uint64_t x, y, w, h; // effective source window, independent of damage
@@ -407,6 +408,25 @@ inline bool isFullSurfaceDirectEligible(uint32_t sw, uint32_t sh,
     if (!sw || !sh || !dstW || !dstH) return false;
     if (sw == dstW && sh == dstH) return true;
     return sx == 0 && sy == 0 && rw == sw && rh == sh;
+}
+
+// Use the same input, window and conversion checks in performTransaction
+// and the host regression. Damage never changes the effective source window.
+struct TransactionPlane {
+    bool supported, fullSurfaceDirect, native;
+};
+inline TransactionPlane transactionPlane(const PlaneSource &s, uint64_t width, uint64_t height,
+                                          uint64_t pitch, uint64_t depth, bool depthKnown) {
+    const bool packed = depth == 1 ? s.format == kL10r : s.format == kPackedBgraPlane;
+    const bool convert = !depth && s.format == kL10r;
+    if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !s.width || !s.height ||
+        pitch < width * 4 || pitch % 4 || height > UINT64_MAX / pitch ||
+        (!packed && !convert) || s.converted != convert ||
+        s.pitch < static_cast<uint64_t>(s.width) * 4 || s.pitch % 4 ||
+        !s.w || !s.h || s.x >= s.width || s.y >= s.height ||
+        s.w > s.width - s.x || s.h > s.height - s.y) return {};
+    const bool full = isFullSurfaceDirectEligible(s.width, s.height, s.x, s.y, s.w, s.h, width, height);
+    return {true, full, depthKnown && full && nativePlane(s, width, height, pitch, depth)};
 }
 
 // Sanity bounds for RN_UC_DCN_ACQUIRE source IOSurface dimensions when the
