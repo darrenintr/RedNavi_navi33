@@ -48,6 +48,74 @@ static void planeEligibility() {
     assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,bgra,false,1280,720));
 }
 
+static void presentationAndRetirement(BoundTargets targets, rn_uc_dcn_targets req) {
+    const auto id = req.iosurface_id;
+    auto first = targets.plan(id,1,true);
+    assert(first.hostValid && !first.surface && !first.repeat);
+    req.reserved = RN_DCN_TARGET_HOST_VALID;
+    rn_uc_dcn_lease a {}, b {}, c {};
+    assert(targets.begin(req,0,0,a));
+    auto writing = targets.plan(id,2,true);
+    assert(!writing.hostValid && !writing.surface);
+    assert(!targets.finish({a.token,a.surface,2,1,1},true) && targets.writing(id));
+    assert(targets.finish({a.token,a.surface,2,1,0},true));
+    auto wrong = targets.plan(id,3,true);
+    assert(wrong.hostValid && !wrong.surface && !wrong.repeat);
+    auto converted = targets.plan(id,2,false);
+    assert(converted.hostValid && !converted.surface);
+    auto coherent = targets.plan(id,2,true);
+    assert(coherent.hostValid && !coherent.repeat && coherent.surface == a.surface);
+    targets.didPresent(id,2,a.surface);
+    assert(targets.nativePresented == 1 && !targets.nativeLatched);
+    auto repeat = targets.plan(id,2,true);
+    assert(repeat.repeat && repeat.hostValid && repeat.surface == a.surface);
+    assert(!targets.plan(id,2,false).surface);
+    // Two CPU requests, then a private request overtake each other.
+    // Even with a system front all three old addresses remain reserved.
+    targets.supersede(1);
+    targets.supersede(2);
+    targets.supersede(a.surface);
+    assert(!pickCpuSlot(3,targets.blockedCpu | busyMask(0,3),0));
+    assert(targets.begin(req,0,0,b) && b.surface != a.surface);
+    assert(targets.finish({b.token,b.surface,4,1,0},true));
+    assert(targets.plan(id,4,true).surface == b.surface);
+    targets.didPresent(id,4,b.surface);
+    assert(!targets.nativeLatched);
+    targets.latched(b.surface);
+    assert(targets.nativeLatched == 1 && !targets.blocked && !targets.blockedCpu);
+    assert(targets.begin(req,b.surface,0,c) && c.surface != b.surface);
+    const uint32_t oldEpoch = c.reserved;
+    targets.invalidate();
+    targets.latched(); // DCN release alone cannot retire GPU work.
+    assert(!targets.plan(id,5,true).hostValid && targets.epoch != oldEpoch);
+    req.iosurface_id = id + 1;
+    assert(!targets.plan(id + 1,1,true).surface);
+    const uint32_t other = 4 + 5 + 6 - c.surface - b.surface;
+    assert(!targets.begin(req,b.surface,other,a));
+    assert(!targets.finish({c.token + 1,c.surface,5,1,0},true));
+    assert(!targets.begin(req,b.surface,other,a));
+    assert(!targets.finish({c.token,c.surface,5,1,0},true));
+    assert(targets.plan(id,5,true).hostValid);
+    assert(targets.begin(req,b.surface,other,a) && a.surface == c.surface && a.reserved != oldEpoch);
+    assert(!targets.finish({c.token,c.surface,0,0,0},true));
+    assert(targets.finish({a.token,a.surface,0,0,0},true));
+    // An exclusive lease may never fall back to the stale host seed.
+    req.reserved = 0;
+    assert(targets.begin(req,b.surface,other,a));
+    assert(targets.finish({a.token,a.surface,6,1,0},true));
+    auto mismatch = targets.plan(id + 1,6,false);
+    assert(!mismatch.hostValid && !mismatch.surface);
+    auto exclusive = targets.plan(id + 1,6,true);
+    assert(!exclusive.hostValid && exclusive.surface == a.surface && !exclusive.repeat);
+    targets.didPresent(id + 1,6,a.surface);
+    assert(!targets.plan(id + 1,6,false).surface);
+    assert(!targets.plan(id + 1,6,false).hostValid);
+    assert(targets.plan(id + 1,6,true).repeat);
+    targets.latched(a.surface);
+    assert(targets.nativeLatched == 1); // exclusive is counted separately
+    assert(targets.plan(id + 1,7,true).hostValid);
+}
+
 int main() {
     planeEligibility();
     static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
@@ -70,6 +138,7 @@ int main() {
         targets.pins[i] = {int(i),req.gpu_va[i],base + i * span};
     }
     assert(targets.distinct(targets.pins));
+    presentationAndRetirement(targets,req);
     static_assert(kPackedBgraPlane == RN_DCN_TARGET_BGRA8);
     {
         auto native = targets;

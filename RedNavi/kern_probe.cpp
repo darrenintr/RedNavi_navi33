@@ -970,7 +970,6 @@ class RedNaviProbe : public IOService {
     bool cpuScanoutFlipEnabled {true};
     rn_dcn_scanout::CpuWriter cpuWriter {};
     uint32_t cpuLastSlot {0};
-    uint32_t cpuSupersededSurface {0};
     uint32_t countNonDisplayGfxInFlight();
     void publishNavi33GfxPrio(bool force = false);
     int present(const IOUserClient *owner, uint32_t surface, bool wait, bool check = false);
@@ -11321,8 +11320,7 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
         return pending ? kScanPending : kScanOk;
     }
     if (!pending && inUse == navi33Scan.pendingSurface) {
-        if (rendered.native(inUse)) ++rendered.nativeLatched;
-        rendered.latched();
+        rendered.latched(inUse);
         navi33Scan.latched++;
         navi33Scan.pendingSurface = 0;
         navi33Scan.pendingSinceNs = 0;
@@ -11359,7 +11357,12 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool sk
     if (previous == kScanFailed) return previous;
     const uint64_t mc = privateTarget ? kRNVramMcBase + rendered.pins[surface - RN_DCN_TARGET_FIRST].off :
         surface ? kRNVramMcBase + navi33Scan.ownOff[surface - 1] : navi33Scan.savedMc;
-    if (renderOwner && previous == kScanPending) rendered.supersede(navi33Scan.pendingSurface);
+    // Track every superseded slot, including more than one CPU flip
+    // before a latch and handoffs between CPU and private targets.
+    if (previous == kScanPending) {
+        if (!navi33Scan.pendingSurface) return kScanRefused;
+        rendered.supersede(navi33Scan.pendingSurface);
+    }
     const bool alreadyRestored = !surface && !(rd(flipCtl) & kNavi33FlipPending) &&
         rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32);
     if (!alreadyRestored) {
@@ -11398,11 +11401,10 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool sk
     }
     navi33Scan.pendingSurface = 0;
     navi33Scan.pendingSinceNs = 0;
-    rendered.latched();
+    rendered.latched(surface);
     navi33Scan.inuseMc = mc;
     navi33Scan.held = surface != 0;
     frontSurface = surface;
-    if (rendered.native(surface)) ++rendered.nativeLatched;
     if (surface) {
         navi33Scan.takes++;
         navi33Scan.latched++;
@@ -11654,7 +11656,7 @@ IOReturn RedNaviProbe::acquireDirectScanout(const IOAccelRedNaviClient *owner, c
     const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
     uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface,
                                              armedFlip.valid ? armedFlip.surface : 0u);
-    busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), navi33Scan.pendingSurface ? cpuSupersededSurface : 0u);
+    busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), 0) | rendered.blockedCpu;
     for (uint32_t s = 1; s <= directScanout.slotCount(); s++) {
         uint32_t fOwner = 0, fSeq = 0;
         if (directScanout.slotFence(s, fOwner, fSeq) && !foreignReached(fOwner, fSeq)) {
@@ -11737,37 +11739,33 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     RNLockGuard guard(modeLock);
     drainArmedDirectScanoutLocked(true);
     if (renderEnabled) {
-        if (nativePlane) ++rendered.nativePlanes;
-        // Between the producer's write-unlock and FINISH the new seed
-        // is visible but the host pages are not a valid fallback.
-        if (rendered.writing(id)) return kIOReturnBusy;
-        const uint32_t target = rendered.take(id, seed, nativePlane);
-        const bool nativeRepeat = nativePlane && rendered.native(rendered.lastSurface) &&
-                                  rendered.lastId == id && rendered.lastSeed == seed;
-        if (target || nativeRepeat || rendered.hostStale(id, seed)) {
-            const IOReturn unavailable = rendered.native(target) || nativeRepeat ? kIOReturnNotReady : kIOReturnBusy;
-            // A display-only generation has no authoritative host fallback.
-            if (!renderOwner || !canRenderLocked(renderOwner))
-                return unavailable;
-            if (!target) {
+        const auto plan = rendered.plan(id, seed, nativePlane);
+        const IOReturn unavailable = plan.hostValid ? kIOReturnNotReady : kIOReturnBusy;
+        if (plan.surface) {
+            if (!renderOwner || !canRenderLocked(renderOwner)) return unavailable;
+            if (plan.repeat) {
                 uint32_t base = 0;
-                if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnBusy;
+                if (!ipBase(kRNHwIdDmu, &base, 2)) return unavailable;
                 const int state = refreshNavi33Flip(base);
-                if (state == kScanFailed || !rendered.repeated(id, seed,
-                    state == kScanPending ? navi33Scan.pendingSurface : frontSurface)) return unavailable;
+                const auto actual = state == kScanPending ? navi33Scan.pendingSurface : frontSurface;
+                if (state == kScanFailed || actual != plan.surface) return unavailable;
                 if (reused) *reused = true;
                 return kIOReturnSuccess;
             }
             const uint64_t now = rn_now_ns();
-            if (presentNavi33(target, false, false, true) != kScanOk) {
-                rendered.revoked = true;
-                return kIOReturnBusy;
+            const int status = presentNavi33(plan.surface, false, false, true);
+            if (status != kScanOk) {
+                // Quarantine an uncertain flip. A coherent IOSurface can
+                // still use the ordinary CPU recovery path.
+                if (status == kScanFailed) rendered.revoked = true;
+                return unavailable;
             }
-            rendered.didPresent(id, seed, target);
+            rendered.didPresent(id, seed, plan.surface);
             navi33Scan.submits.record(now);
             publishNavi33ScanMaybe(false);
             return kIOReturnSuccess;
         }
+        if (!plan.hostValid) return kIOReturnBusy;
     }
     // A host-only compositor has no GPU lease to miss. Still learn the
     // destination so a future direct renderer can acquire its first lease.
@@ -11854,7 +11852,6 @@ IOReturn RedNaviProbe::restoreDirectScanout() {
 
 void RedNaviProbe::resetCpuScanoutLocked(bool clearLastSlot) {
     cpuWriter.invalidate();
-    if (!navi33Scan.pendingSurface) cpuSupersededSurface = 0;
     if (clearLastSlot) cpuLastSlot = 0;
 }
 
@@ -11887,10 +11884,8 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 return kIOReturnIOError;
             if (st == kScanPending && !navi33Scan.pendingSurface)
                 return kIOReturnAborted;
-            if (!navi33Scan.pendingSurface)
-                cpuSupersededSurface = 0;
             const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
-            const uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface, cpuSupersededSurface)
+            const uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface)
                                   | rendered.blockedCpu;
             const uint32_t slot = rn_dcn_scanout::pickCpuSlot(navi33Scan.ownCount, busy, cpuLastSlot);
             if (slot != 0) {
@@ -11924,8 +11919,6 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
         return kIOReturnBusy;
     const uint64_t visible = static_cast<uint64_t>(liveSurface.width) * liveSurface.height * 4u;
     if (skipped > visible) return kIOReturnAborted;
-    const uint32_t prevPending = navi33Scan.pendingSurface;
-    const uint32_t prevSuperseded = navi33Scan.superseded;
     const uint64_t submitNs = rn_now_ns();
     const int rc = presentNavi33(in->slot, !asyncFlipEnabled, false, true);
     if (rc != kScanOk) {
@@ -11935,14 +11928,6 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
         return kIOReturnIOError;
     }
     navi33Scan.submits.recordCpu(submitNs, visible, skipped);
-    if (asyncFlipEnabled) {
-        if (navi33Scan.superseded != prevSuperseded && prevPending != 0 && prevPending != in->slot)
-            cpuSupersededSurface = prevPending;
-        else if (navi33Scan.superseded == prevSuperseded)
-            cpuSupersededSurface = 0;
-    } else {
-        cpuSupersededSurface = 0;
-    }
     publishNavi33ScanMaybe(false);
     return kIOReturnSuccess;
 }

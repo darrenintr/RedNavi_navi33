@@ -50,7 +50,10 @@ struct BoundTargets {
         blocked |= bit(surface);
         if (surface >= 1 && surface <= 3) blockedCpu |= 1u << surface;
     }
-    void latched() { blocked = blockedCpu = 0; }
+    void latched(uint32_t surface = 0) {
+        if (native(surface)) ++nativeLatched;
+        blocked = blockedCpu = 0;
+    }
     bool overlaps(uint64_t va, uint64_t length) const {
         if (!length) return false;
         for (const auto &pin : pins) {
@@ -188,6 +191,22 @@ struct BoundTargets {
         if (native(actual)) return true;
         for (const auto &p : hostless) if (p.id == id) return p.seed == seed && !p.waiting;
         return false;
+    }
+    struct Presentation {
+        uint32_t surface; // 0 when there is no matching target
+        bool repeat;      // verify front/pending before acknowledging reuse
+        bool hostValid;   // safe CPU fallback if submission or reuse fails
+    };
+    Presentation plan(uint32_t id, uint32_t seed, bool eligiblePlane) {
+        if (eligiblePlane) ++nativePlanes;
+        // The unlock seed can be visible before FINISH. Neither contract
+        // permits reading the host or repeating during this window.
+        if (writing(id)) return {0, false, false};
+        const uint32_t surface = take(id, seed, eligiblePlane);
+        if (surface) return {surface, false, native(surface)};
+        if (eligiblePlane && repeated(id, seed, lastSurface))
+            return {lastSurface, true, native(lastSurface)};
+        return {0, false, !hostStale(id, seed)};
     }
 };
 }
