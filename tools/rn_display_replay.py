@@ -51,7 +51,7 @@ def capture():
         raise ValueError("--capture requires macOS")
 
     def registry(option, name):
-        data = subprocess.check_output(["/usr/sbin/ioreg", "-a", "-r", "-d", "1", option, name],
+        data = subprocess.check_output(["/usr/sbin/ioreg", "-a", "-r", "-l", "-d", "1", option, name],
                                        timeout=10)
         return one_entry(plistlib.loads(data))
 

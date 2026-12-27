@@ -294,6 +294,22 @@ class Accel2UUIDTest(unittest.TestCase):
                     self.assertIn(f"Accel2 {layer} UUID", out.getvalue())
             run.assert_not_called()
 
+    def test_three_matching_stale_images_do_not_match_candidate(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(verifier.subprocess, "run") as run:
+            path = Path(td, "accel2.json")
+            path.write_text(json.dumps(self.evidence()), encoding="utf-8")
+            for expected, rc in ((self.new.lower(), 0), (self.old, 1), ("", 1),
+                                 (self.new + "0", 1), ("00000000-0000-0000-0000-000000000000", 1)):
+                with self.subTest(expected=expected):
+                    errors = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                        self.assertEqual(verifier.main(["--accel2-evidence", str(path),
+                                                        "--expected-accel2-uuid", expected]), rc)
+                    if expected == self.old:
+                        for layer in verifier.UUID_COMMANDS:
+                            self.assertIn(f"{layer} != candidate", errors.getvalue())
+            run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

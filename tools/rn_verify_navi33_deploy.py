@@ -71,7 +71,7 @@ def accel2_uuid(layer, record):
     return match[1].upper()
 
 
-def verify_accel2(evidence):
+def verify_accel2(evidence, expected=None):
     values, errors = {}, []
     if not isinstance(evidence, dict) or type(evidence.get("schema")) is not int or evidence["schema"] != 1:
         return values, ["invalid Accel2 evidence schema"]
@@ -83,6 +83,13 @@ def verify_accel2(evidence):
     for left, right in (("disk", "auxkc"), ("auxkc", "loaded"), ("disk", "loaded")):
         if left in values and right in values and values[left] != values[right]:
             errors.append(f"Accel2 UUID mismatch: {left} != {right}")
+    if expected is not None:
+        if not isinstance(expected, str) or not re.fullmatch(UUID, expected) or not int(expected.replace("-", ""), 16):
+            errors.append("invalid candidate Accel2 UUID")
+        else:
+            for layer, value in values.items():
+                if value != expected.upper():
+                    errors.append(f"Accel2 UUID mismatch: {layer} != candidate")
     return values, errors
 
 
@@ -372,6 +379,7 @@ def main(argv=None):
     parser.add_argument("--capture-accel2", action="store_true",
                         help="print disk, official release AuxKC and loaded evidence on macOS")
     parser.add_argument("--accel2-evidence", type=Path, help="verify saved Accel2 UUID evidence offline")
+    parser.add_argument("--expected-accel2-uuid", help="also require the x86_64 UUID of the intended candidate")
     parser.add_argument("--kext", type=Path, help="Path to RedNaviNavi33P4.kext")
     parser.add_argument("--bundle", type=Path, help="Path to RedNaviMTLDriver.bundle")
     parser.add_argument("--config-plist", type=Path, help="Path to OpenCore config.plist")
@@ -381,6 +389,8 @@ def main(argv=None):
     parser.add_argument("--skip-otool", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.expected_accel2_uuid is not None and not args.accel2_evidence:
+        parser.error("--expected-accel2-uuid requires --accel2-evidence")
     if args.capture_accel2:
         if any(value for key, value in vars(args).items() if key != "capture_accel2"):
             parser.error("--capture-accel2 is a standalone read-only operation")
@@ -400,7 +410,7 @@ def main(argv=None):
     if args.accel2_evidence:
         try:
             evidence = json.loads(args.accel2_evidence.read_text(encoding="utf-8"))
-            values, errors = verify_accel2(evidence)
+            values, errors = verify_accel2(evidence, args.expected_accel2_uuid)
         except (OSError, ValueError) as exc:
             values, errors = {}, [f"cannot read evidence: {exc}"]
         for layer in UUID_COMMANDS:
