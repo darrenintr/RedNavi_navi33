@@ -1427,7 +1427,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
     uint64_t depthIdx = 0;
-    (void)geometryNumber("fb-depth-index", &depthIdx);
+    const bool depthKnown = geometryNumber("fb-depth-index", &depthIdx);
     // CoreDisplay can submit a 10-bit desktop even while the scanout stays at depth 0.
     constexpr uint32_t l10r = 0x6c313072u, bgra = 0x42475241u;
     const bool packed32Fmt = (depthIdx == 1u)
@@ -1441,6 +1441,8 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     // The part of the surface that is shown: the whole surface when it has the size of the display, the visible rectangle of the
     // shape when it is bigger (the surface of the display update is 8192 by 4320 and the display is 1920 by 1080).
+    // Transaction dirty bits describe damage, not a crop. The last global
+    // shape isn't keyed by IOSurface and must not trim a matching 1:1 plane.
     uint64_t sx = 0, sy = 0, rw = sw, rh = sh;
     if (sw != width || sh != height) {
         if (!gRegionValid) {
@@ -1464,8 +1466,9 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     bool reused = false;
     const bool fullSurfaceDirect = rn_dcn_scanout::isFullSurfaceDirectEligible(sw, sh, sx, sy, rw, rh, width, height);
     if (direct && (packed32Fmt || convert10To8) && fullSurfaceDirect) {
-        const bool nativePlane = rn_dcn_scanout::nativePlane(fullSurfaceDirect, sp, pitch, depthIdx,
-                                                              fmt, width, height);
+        const rn_dcn_scanout::PlaneSource source {sw, sh, sp, fmt, sx, sy, rw, rh, convert10To8};
+        const bool nativePlane = depthKnown &&
+            rn_dcn_scanout::nativePlane(source, width, height, pitch, depthIdx);
         const IOReturn present = probe->callPlatformFunction("rednavi-dcn-present-surface", false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getSurfaceID())),
             reinterpret_cast<void *>(static_cast<uintptr_t>(surf->getUnlockSeed())), &reused,

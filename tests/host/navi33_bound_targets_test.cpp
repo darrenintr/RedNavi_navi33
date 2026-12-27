@@ -4,7 +4,52 @@
 #include <cstdio>
 
 using namespace rn_dcn_scanout;
+
+static void planeEligibility() {
+    constexpr uint32_t bgra = kPackedBgraPlane, l10r = 0x6c313072u;
+    // Use the effective source window from performTransaction. A damage
+    // rectangle on a 1:1 image does not change this window.
+    auto plane = [](uint32_t sw, uint32_t sh, uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                    uint32_t sp = 7680, uint64_t pitch = 7680, uint64_t depth = 0,
+                    uint32_t fmt = kPackedBgraPlane, bool convert = false,
+                    uint64_t width = 1920, uint64_t height = 1080) {
+        const bool full = isFullSurfaceDirectEligible(sw, sh, x, y, w, h, width, height);
+        const PlaneSource src {sw, sh, sp, fmt, x, y, w, h, convert};
+        return full && nativePlane(src, width, height, pitch, depth);
+    };
+    assert(plane(1920,1080,0,0,1920,1080));
+    // General same-size updates can have damage. A real source crop
+    // passed to the native predicate below must still fail.
+    assert(isFullSurfaceDirectEligible(1920,1080,23,7,64,64,1920,1080));
+    assert(!plane(1920,1080,23,7,64,64));
+    // A padded row can pass the upstream pitch >= sw*4 check. Both
+    // directions of whole-surface scaling are still valid for general GPU copies.
+    assert(isFullSurfaceDirectEligible(1280,720,0,0,1280,720,1920,1080));
+    assert(!plane(1280,720,0,0,1280,720));
+    assert(isFullSurfaceDirectEligible(3200,1800,0,0,3200,1800,1920,1080));
+    assert(!plane(3200,1800,0,0,3200,1800,12800));
+    assert(!plane(1920,720,0,0,1920,720));
+    assert(!plane(1280,1080,0,0,1280,1080));
+    assert(!plane(1920,1080,1,0,1919,1080));
+    assert(!plane(1920,1080,0,1,1920,1079));
+    assert(!plane(1920,1080,0,0,1919,1080));
+    assert(!plane(1920,1080,0,0,1920,1079));
+    assert(!plane(1920,1080,1,0,1920,1080));
+    assert(!plane(1920,1080,0,1,1920,1080));
+    assert(!plane(1920,1080,0,0,0,1080));
+    assert(!plane(8192,4320,0,0,1920,1080,32768));
+    assert(!plane(1920,1080,0,0,1920,1080,8192));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,8192));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,l10r,true));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,bgra,true));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,0x52474241u));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,1,bgra));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,1,l10r));
+    assert(!plane(1920,1080,0,0,1920,1080,7680,7680,0,bgra,false,1280,720));
+}
+
 int main() {
+    planeEligibility();
     static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
     BoundTargets targets;
     targets.init();
@@ -25,11 +70,7 @@ int main() {
         targets.pins[i] = {int(i),req.gpu_va[i],base + i * span};
     }
     assert(targets.distinct(targets.pins));
-    assert(nativePlane(true,7680,7680,0,kPackedBgraPlane,1920,1080));
-    assert(!nativePlane(false,7680,7680,0,kPackedBgraPlane,1920,1080));
-    assert(!nativePlane(true,8192,7680,0,kPackedBgraPlane,1920,1080));
-    assert(!nativePlane(true,7680,7680,0,0x6c313072u,1920,1080));
-    assert(!nativePlane(true,7680,7680,1,kPackedBgraPlane,1920,1080));
+    static_assert(kPackedBgraPlane == RN_DCN_TARGET_BGRA8);
     {
         auto native = targets;
         auto pass = req;
