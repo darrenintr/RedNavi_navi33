@@ -108,12 +108,19 @@ static void checkDelta() {
         assert(storage[need] == 0xff);
     };
     update(1, 0);
+    assert(!delta.quiet() && !delta.identical(src + 1,bytes));
     update(3, 0);
+    assert(delta.quiet() && delta.identical(src + 1,bytes));
+    assert(!delta.identical(src + 1,bytes - 64) && !delta.identical(nullptr,bytes));
+    src[bytes] ^= 1;
+    assert(!delta.identical(src + 1,bytes)); // last byte, outside any hint
+    src[bytes] ^= 1;
     update(1, bytes);
     update(2, 0);
     src[512] ^= 1; // last byte of the first block
     src[bytes] ^= 2;
     update(3, bytes - 128);
+    assert(!delta.quiet());
     update(2, bytes - 128);
     update(3, bytes);
     src[513] ^= 4;
@@ -138,6 +145,7 @@ static void checkDelta() {
     update(2, 0);
     update(2, bytes);
     delta.invalidate();
+    assert(!delta.identical(src + 1,bytes));
     update(2, 0);
     slot.phys += 64;
     assert(delta.copy(dst[1], src + 1, bytes, slot, storage, need, skipped) && !skipped);

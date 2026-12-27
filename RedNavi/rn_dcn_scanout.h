@@ -274,20 +274,31 @@ struct CpuScanoutLayout {
     }
 };
 
+// Optional kernel-to-kernel extension. Older probes ignore both pointers,
+// so the caller never obtains a nonzero publication from them. A receipt
+// proves residency only. Accel2 must independently compare every source byte.
+struct CpuRepeat {
+    uint64_t publication;
+    bool confirmed;
+};
+
 // Invalidation prevents presentation but cannot stop a CPU store already
 // executing outside modeLock. Keep the slot busy until flip or cancellation.
 // Older Accel2 clients cannot cancel after a mapping failure. Preserve their
 // previous replace-on-acquire behavior and never grant them partial copies.
 class CpuWriter {
     uint32_t slot = 0, generation = 1, acquired = 0;
+    uint32_t publishedSlot = 0;
+    uint64_t publication = 0;
     bool tracked = false;
     bool exposed = false;
 public:
     uint32_t busy() const { return tracked ? slot : 0; }
-    void invalidate() { ++generation; }
+    void invalidate() { ++generation; publishedSlot = 0; }
 
     bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout) {
         if (busy() || !out.slot || out.slot > Queue::kMaxSlots) return false;
+        publishedSlot = 0;
         slot = out.slot;
         out.gen = acquired = generation;
         tracked = layout != nullptr;
@@ -298,15 +309,27 @@ public:
     bool expose(uint32_t surface) {
         if (!surface || surface > Queue::kMaxSlots || surface == busy()) return false;
         exposed = true;
+        publishedSlot = 0;
         return true;
     }
 
-    bool finish(const CpuScanoutSlot &in, uint64_t skipped = 0) {
+    bool finish(const CpuScanoutSlot &in, uint64_t skipped = 0, uint64_t *receipt = nullptr) {
+        if (receipt) *receipt = 0;
         if (!slot || slot != in.slot || acquired != in.gen) return false;
-        slot = 0;
         const bool valid = acquired == generation && (!skipped || (tracked && !exposed));
+        if (receipt && valid && tracked && !exposed) {
+            if (!++publication) ++publication;
+            publishedSlot = slot;
+            *receipt = publication;
+        }
+        slot = 0;
         tracked = false;
         return valid;
+    }
+
+    bool confirms(uint64_t receipt, uint32_t actual) const {
+        return receipt && receipt == publication && actual && actual == publishedSlot &&
+               !slot && !exposed;
     }
 };
 
@@ -317,6 +340,7 @@ struct SubmitStats {
     uint32_t buckets[5] {};
     uint32_t maxUs = 0;
     uint64_t cpuFlips = 0, cpuWritten = 0, cpuSkipped = 0;
+    uint64_t cpuRepeats = 0, cpuWaits = 0;
 
     void record(uint64_t nowNs) {
         const uint64_t prev = lastNs;

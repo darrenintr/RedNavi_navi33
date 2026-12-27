@@ -250,6 +250,35 @@ static void cpuLayoutAndIntervals() {
     assert(stats.buckets[0] == 1025 && stats.cpuWritten == 1026 * bytes - 512);
 }
 
+static void confirmedCpuRepeats() {
+    using namespace rn_dcn_scanout;
+    CpuWriter writer;
+    CpuScanoutSlot slot {2,0,8192,8294400};
+    CpuScanoutLayout layout {1920,1080,7680,0,false};
+    uint64_t receipt = 0;
+    assert(!writer.confirms(0,2) && !writer.confirms(1,0));
+    assert(writer.begin(slot,&layout) && layout.exclusive);
+    assert(writer.finish(slot,8294400,&receipt) && receipt);
+    assert(writer.confirms(receipt,2) && !writer.confirms(receipt,1));
+    assert(!writer.confirms(receipt,0) && !writer.confirms(receipt + 1,2));
+    assert(!writer.confirms(receipt,4)); // private target has replaced the CPU frame
+    const uint64_t old = receipt;
+    assert(writer.begin(slot,&layout) && !writer.confirms(old,2));
+    assert(writer.finish(slot,0,&receipt) && receipt && receipt != old);
+    assert(!writer.confirms(old,2) && writer.confirms(receipt,2));
+    writer.invalidate();
+    assert(!writer.confirms(receipt,2));
+    assert(writer.begin(slot,&layout));
+    writer.invalidate();
+    assert(!writer.finish(slot,0,&receipt) && !receipt);
+    assert(writer.begin(slot,&layout) && writer.finish(slot,0,&receipt));
+    assert(writer.confirms(receipt,2) && writer.expose(1) && !writer.confirms(receipt,2));
+    assert(writer.begin(slot,&layout) && writer.finish(slot,0,&receipt) && !receipt);
+    CpuWriter legacy;
+    assert(legacy.begin(slot,nullptr) && legacy.finish(slot,0,&receipt) && !receipt);
+    assert(legacy.begin(slot,&layout) && legacy.finish(slot) && !legacy.confirms(1,2));
+}
+
 int main() {
     assert(!rn_dcn_scanout::holdLastFrame(false, 1));
     assert(!rn_dcn_scanout::holdLastFrame(true, 0));
@@ -262,6 +291,7 @@ int main() {
     asyncPendingFenceSlots();
     cpuScanoutSlotSelection();
     cpuWriterHandoff();
+    confirmedCpuRepeats();
     cpuLayoutAndIntervals();
     rn_dcn_scanout::AsyncHealth health;
     // A few startup misses should not affect the next measurement window.

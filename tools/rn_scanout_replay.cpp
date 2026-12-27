@@ -20,8 +20,8 @@ static_assert(bytes == BoundTargets::bytes && capacity <= (16u << 20));
 constexpr unsigned warmup = 12;
 enum Scene { Still, Small, Scroll, Motion, Three, Burst };
 const char *const scenes[] = {"still", "small64", "scroll8", "motion", "abc", "burst4"};
-enum Path { Full, Delta, Paths };
-const char *const paths[] = {"full", "delta"};
+enum Path { Full, Delta, Repeat, Paths };
+const char *const paths[] = {"full", "delta", "repeat"};
 alignas(64) uint8_t source[bytes], reference[bytes], prior[3][bytes];
 struct Buffers {
     alignas(64) uint8_t slots[3][bytes], shadow[capacity];
@@ -69,6 +69,7 @@ struct Replay {
     BoundTargets targets;
     CpuScanoutLayout layout {width, height, pitch, 0, false};
     uint32_t front = 0, pending = 0, last = 0;
+    uint64_t receipt = 0;
     Totals totals;
     void latch() {
         if (!pending) return;
@@ -82,6 +83,19 @@ struct Replay {
     template<bool count>
     void step(Path path, bool edge, bool record) {
         if (edge) latch();
+        if (path == Repeat && receipt && delta.quiet()) {
+            rn_scanout::DeltaWork match;
+            const bool same = delta.identical(source,bytes,count ? &match : nullptr);
+            if (record && count) {
+                totals.sampled += match.sampled;
+                totals.compared += match.compared;
+            }
+            if (same) {
+                __asm__ volatile("sfence" ::: "memory");
+                if (writer.confirms(receipt,pending ? pending : front)) return;
+            }
+        }
+        receipt = 0;
         auto slot = pick();
         if (!slot) {
             // A blocked lease waits for a confirmed display edge. Never
@@ -99,7 +113,8 @@ struct Replay {
         if (path == Full || !delta.copy<count>(out,source,bytes,dst,data->shadow,capacity,skipped,&work))
             require(rn_scanout::copyPackedRows(out,pitch,source,pitch,pitch,height));
         __asm__ volatile("sfence" ::: "memory");
-        require(skipped <= bytes && writer.finish(dst,skipped));
+        require(skipped <= bytes && writer.finish(dst,skipped,
+                path == Repeat && delta.quiet() ? &receipt : nullptr));
         if (pending) targets.supersede(pending);
         last = pending = slot;
         if (record) {
@@ -149,7 +164,9 @@ void run(Scene scene, unsigned frames, unsigned trial) {
         paint(scene,f);
         std::memcpy(reference,source,bytes);
         for (unsigned order = 0; order < Paths; ++order) {
-            unsigned p = (order + f + trial) % Paths;
+            // Cycle all six orders so a given path isn't always preceded
+            // by the same source-cache warmup, even for periodic inputs.
+            unsigned p = ((f & 1 ? Paths - order : order) + f / 2 + trial) % Paths;
             const auto start = std::chrono::steady_clock::now();
             runs[p].step<false>(Path(p),scene != Burst || f % 4 == 0,f >= warmup);
             const auto end = std::chrono::steady_clock::now();

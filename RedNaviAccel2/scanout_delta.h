@@ -30,6 +30,8 @@ class ScanoutDelta {
     uint64_t samples[kSamples] {};
     bool sampled = false;
     bool valid = false;
+    bool unchanged = false;
+    size_t lastChange = 0;
 
     // Samples can only select a full copy. Skipping a write always requires
     // the exact comparison below. Track even bypassed frames so a continuous
@@ -65,6 +67,19 @@ public:
 
     void invalidate() { valid = sampled = false; }
 
+    // Avoid an extra scan on changing content. Even a long quiet streak
+    // is only a hint to try an exact match, never a reason to skip by itself.
+    bool quiet() const { return valid && unchanged; }
+    bool identical(const uint8_t *src, size_t bytes, DeltaWork *work = nullptr) const {
+        if (!quiet() || !src || length != bytes) return false;
+        // A recurring edit can reject a repeat cheaply. A match here
+        // cannot authorize anything, including a single skipped line.
+        if (work) work->sampled += 8;
+        if (differentWord(src + lastChange, image + lastChange)) return false;
+        if (work) work->compared += bytes;
+        return !__builtin_memcmp(src, image, bytes);
+    }
+
     // Only for tightly packed, 1:1 frames in exclusively CPU-written slots.
     // False leaves dst untouched and requires the normal full copy.
     template<bool measure = false>
@@ -72,6 +87,7 @@ public:
               const rn_dcn_scanout::CpuScanoutSlot &slot, uint8_t *storage,
               size_t capacity, size_t &skipped, DeltaWork *work = nullptr) {
         skipped = 0;
+        unchanged = false;
         if constexpr (measure) {
             if (!work) { invalidate(); return false; }
             *work = {};
@@ -104,6 +120,7 @@ public:
         const uint64_t bits = 0x0101010101010101ull * bit;
         uint8_t *owners = image + bytes;
         if (!valid) {
+            lastChange = 0;
             if constexpr (measure) work->shadow += bytes;
             __builtin_memcpy(image, src, bytes);
             __builtin_memset(owners, bit, need - bytes);
@@ -112,6 +129,7 @@ public:
             return true;
         }
         skipped = bytes;
+        bool equal = true;
         for (size_t off = 0; off < bytes; off += kBlock) {
             const size_t n = bytes - off < kBlock ? bytes - off : kBlock;
             uint8_t *masks = owners + off / kLine;
@@ -121,6 +139,7 @@ public:
             // The final short group only uses its individual mask bytes.
             if constexpr (measure) work->compared += n;
             const bool changed = __builtin_memcmp(from, ref, n) != 0;
+            equal &= !changed;
             if (n == kBlock) {
                 if (!changed) {
                     uint64_t mask;
@@ -141,6 +160,7 @@ public:
                         // Both ends changed. Refresh the entire group, including
                         // any clean lines in between, without eight more compares.
                         if constexpr (measure) work->shadow += kBlock;
+                        lastChange = off;
                         __builtin_memcpy(ref, from, kBlock);
                         __builtin_memcpy(masks, &bits, sizeof(bits));
                         streamLines(dst + off, ref, kBlock);
@@ -156,6 +176,7 @@ public:
                 if constexpr (measure) if (changed) work->compared += kLine;
                 if (changed && __builtin_memcmp(from + i, ref + i, kLine)) {
                     if constexpr (measure) work->shadow += kLine;
+                    lastChange = off + i;
                     __builtin_memcpy(ref + i, from + i, kLine);
                     mask = bit;
                 } else if (mask & bit) {
@@ -167,6 +188,7 @@ public:
                 skipped -= kLine;
             }
         }
+        unchanged = equal;
         return true;
 #else
         (void)dst; (void)src; (void)bytes; (void)slot; (void)storage; (void)capacity;
