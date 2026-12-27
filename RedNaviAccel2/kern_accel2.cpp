@@ -1262,6 +1262,7 @@ static constexpr unsigned kScanMapSlots = 4;
 static ScanMapEntry gScanMaps[kScanMapSlots];
 static uint64_t gScanMapTick;
 static uint32_t gXferCount, gPresentedCount, gDirectCount, gCpuFlipCount;
+static rn_dcn_scanout::ExtraCpuStores gExtraStores;
 static bool gStreamScanout;
 static bool gPextPacking;
 static bool gDeltaScanout;
@@ -1626,6 +1627,10 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             const IOReturn restored = probe->callPlatformFunction("rednavi-dcn-restore-surface", false, nullptr, nullptr, nullptr, nullptr);
             accepted = restored == kIOReturnSuccess;
             if (restored == kIOReturnIOError) rnPublishCount("rednavi-accel2-restore-failures", 1);
+        }
+        if (gExtraStores.record(rowBytes * height, skipped, useCpuFlip, accepted) && gSelf) {
+            if (accepted) gSelf->setProperty("rednavi-accel2-framebuffer-bytes", gExtraStores.framebuffer.bytes, 64);
+            else gSelf->setProperty("rednavi-accel2-rejected-bytes", gExtraStores.rejected.bytes, 64);
         }
         if (accepted) {
             rnPublishFrames(++gPresentedCount);
@@ -2173,6 +2178,8 @@ bool RedNaviAccel2::start(IOService *provider) {
     // registration then comes when SSH is up).
     gSelf = this;
     retain();
+    setProperty("rednavi-accel2-framebuffer-bytes", gExtraStores.framebuffer.bytes, 64);
+    setProperty("rednavi-accel2-rejected-bytes", gExtraStores.rejected.bytes, 64);
     // Publish rednavi_mtl_gate to the IORegistry entry so sandboxed Metal
     // clients that cannot read kern.bootargs via sysctl still honor it.
     // Defaults to global Metal (2) unless explicitly overridden (0 = off, 1 = allowlist).

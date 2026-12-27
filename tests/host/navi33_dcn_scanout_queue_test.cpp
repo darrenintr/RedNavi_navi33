@@ -256,6 +256,17 @@ static void cpuLayoutAndIntervals() {
     assert(stats.cpuWritten == 2 * bytes - 512 && stats.cpuSkipped == bytes + 512);
     for (int i = 0; i < 1024; ++i) stats.recordCpu(t += 10000000, bytes, 0);
     assert(stats.buckets[0] == 1025 && stats.cpuWritten == 1026 * bytes - 512);
+    rn_dcn_scanout::ExtraCpuStores extra;
+    assert(!extra.record(bytes,0,true,true)); // already in P4
+    assert(!extra.record(bytes,bytes + 1,true,false));
+    assert(!extra.framebuffer.events && !extra.rejected.events);
+    assert(extra.record(bytes,0,false,true)); // framebuffer, without slot
+    assert(extra.record(bytes,512,true,false)); // lost ownership after stores
+    assert(!extra.record(bytes,0,false,false)); // restore failed
+    assert(extra.rejected.bytes == 2 * bytes - 512 && extra.rejected.events == 2);
+    for (unsigned i = 2; i <= 1024; ++i)
+        assert(extra.record(bytes,0,false,true) == (i % 8 == 0));
+    assert(extra.framebuffer.bytes == 1024 * bytes && extra.framebuffer.events == 1024);
 }
 
 static void confirmedCpuRepeats() {

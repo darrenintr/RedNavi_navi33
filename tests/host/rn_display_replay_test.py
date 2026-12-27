@@ -99,6 +99,24 @@ class DisplayReplayTest(unittest.TestCase):
         del self.b[replay.PACING]["cpu_skipped_bytes"]
         self.assertIsNone(replay.compare(self.a,self.b)["cpu_1080p_accounting_ok"])
 
+    def test_other_cpu_stores_are_sampled_separately(self):
+        fb, rejected = replay.ACCEL_BYTES
+        self.a["accel2_entry_id"] = self.b["accel2_entry_id"] = 77
+        self.b[fb] += 1024 * 8294400
+        self.b[rejected] += 8294400 - 512
+        result = replay.compare(self.a, self.b)
+        self.assertEqual(result["delta"][fb], 1024 * 8294400)
+        self.assertEqual(result["delta"][rejected], 8294400 - 512)
+        self.assertIn(rejected, result["accel2_sampled_fields"])
+        self.assertTrue(result["cpu_1080p_accounting_ok"])
+        self.assertEqual(result["delta"]["cpu_written_bytes"], 0)
+        self.b["accel2_entry_id"] += 1
+        result = replay.compare(self.a, self.b)
+        self.assertIsNone(result["delta"][fb])
+        self.assertIsNone(result["delta"][rejected])
+        self.assertEqual(result["delta"]["cpu_flips"], 0)
+        self.assertIn("accel2_entry_id", result["reset_or_change"])
+
     def test_replay_json_and_binary_ioreg_without_commands(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(replay.subprocess, "check_output") as run:
             a, b = Path(td, "before.plist"), Path(td, "after.json")
@@ -126,6 +144,7 @@ class DisplayReplayTest(unittest.TestCase):
         self.assertNotIn("other", snap)
         self.assertNotIn("inuse_low", snap[replay.SCAN])
         self.assertEqual(snap["boot_session"], "test-boot")
+        self.assertEqual(snap["accel2_entry_id"], self.a["IORegistryEntryID"])
         self.assertEqual(snap[replay.TARGETS]["epoch"], 3)
         self.assertEqual(snap[replay.ACCEL[1]], 10)
 

@@ -23,7 +23,8 @@ FIELDS = {
 }
 IDENTITY = ("boot_session", "IORegistryEntryID", "fb-width", "fb-height", "fb-pitch",
             "fb-refresh", "fb-depth-index", "fb-current-mode")
-ACCEL = ("rednavi-accel2-dcn-flips", "rednavi-accel2-cpu-flips")
+ACCEL_BYTES = ("rednavi-accel2-framebuffer-bytes", "rednavi-accel2-rejected-bytes")
+ACCEL = ("rednavi-accel2-dcn-flips", "rednavi-accel2-cpu-flips") + ACCEL_BYTES
 
 
 def one_entry(value):
@@ -70,6 +71,8 @@ def capture():
         print(f"Accel2 counters unavailable ({exc})", file=sys.stderr)
     else:
         result.update({key: accel[key] for key in ACCEL if key in accel})
+        if "IORegistryEntryID" in accel:
+            result["accel2_entry_id"] = accel["IORegistryEntryID"]
     return result
 
 
@@ -126,8 +129,12 @@ def compare(before, after):
         # Even an increasing value could be from a restarted instance.
         changes = dict.fromkeys(changes)
     accel_resets = []
+    if "accel2_entry_id" in before or "accel2_entry_id" in after:
+        a, b = before.get("accel2_entry_id"), after.get("accel2_entry_id")
+        if not unsigned(a) or not unsigned(b) or a != b:
+            accel_resets.append("accel2_entry_id")
     for key in ACCEL:
-        delta(before, after, key, 32, accel_resets)
+        delta(before, after, key, 64 if key in ACCEL_BYTES else 32, accel_resets)
     if resets or accel_resets:
         changes.update(dict.fromkeys(ACCEL))
 
@@ -143,6 +150,8 @@ def compare(before, after):
         "delta": changes,
         "interval_ns": elapsed if not resets else None,
         "cpu_1080p_accounting_ok": check,
+        # Do not add independently sampled Accel2 stores to P4's bytes.
+        "accel2_sampled_fields": [key for key in ACCEL if changes[key] is not None],
         "missing": missing,
         "invalid": invalid,
         "reset_or_change": resets + accel_resets,

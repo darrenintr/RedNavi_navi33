@@ -380,6 +380,21 @@ struct SubmitStats {
     }
 };
 
+// Accel2 also drains CPU stores that never become accepted P4 slot flips.
+// Keep these disjoint from SubmitStats::cpuWritten. Publish only the first
+// and every eighth event of each kind, as for the other Accel2 counters.
+struct ExtraCpuStores {
+    struct Bucket { uint64_t bytes = 0, events = 0; };
+    Bucket framebuffer, rejected;
+    bool record(uint64_t visible, uint64_t skipped, bool slot, bool accepted) {
+        if ((slot && accepted) || skipped > visible) return false;
+        auto &b = accepted ? framebuffer : rejected;
+        b.bytes += visible - skipped;
+        ++b.events;
+        return b.events == 1 || b.events % 8 == 0;
+    }
+};
+
 // Pick an inactive scanout slot in 1..count whose bit is not set in `busy`
 // (bit s corresponds to surface s). Rotates round-robin after `lastSlot`.
 // Returns 0 when all slots are busy or count == 0.
