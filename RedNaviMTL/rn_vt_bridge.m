@@ -1611,7 +1611,13 @@ static void rn_vt_decoder_output(void *decoderSession, void *frame, OSStatus sta
 
 static OSStatus rn_vt_decoder_invalidate(RNCMBaseObjectRef object) {
     RedNaviVTSession *s = rn_vt_decoder_session((RNVTVideoDecoderRef)object);
-    if (s) rn_vt_session_invalidate(s);
+    if (s) {
+        // VT can invalidate the plug-in before waiting for outstanding frames.
+        // Finish accepted samples while the backend and its callbacks are live.
+        // The later finishDelayedFrames call is too late once invalidated.
+        (void)rn_vt_session_finish_delayed(s);
+        rn_vt_session_invalidate(s);
+    }
     return noErr;
 }
 
