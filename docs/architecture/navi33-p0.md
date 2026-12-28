@@ -21,8 +21,9 @@
    - 外置適配層 0.0.56 另支援提交時複製最終畫面。符合幾何及格式限制的 LOAD／STORE 或較後的合格繪製輪次會繼續使用原有 IOSurface。最後一個編碼器結束後再向核心申請 HOST_VALID 槽，GPU 把完整紋理複製至該槽，保留一般主機同步和 seed 更新。多一個編碼器或事件會使先前的候選失效。額外讀者、缺乏唯一輸出證據、槽忙或複製失敗都保留主機路徑。不確定 GPU 是否已退休時隔離目標池。
    - 診斷時在 WindowServer 的 org.rednavi.m2v 日誌比對兩筆 `rn-m2v dcn totals`。passes 和 load 為繪製與載入計數，direct 為第一輪直接請求，candidates、attempts、copies、ready 為提交時複製各階段。ready 僅代表 FINISH 成功。必須另行檢查同一時段 `native_latched` 及 CPU 寫入量。
    - 只有另行實作的合成器能用 `rnFinalEncoder:contract:` 同時保證 `displayOnly`、`noOtherReaders` 和 `unmodifiedOutput`，從而略過主機回寫。WindowServer 不能靠表面名稱或尺寸取得此資格。
-4. 重用 `rn_m2v_target_new` 配置三個可原地繪製的 Private VRAM 目標。[核心登記](../../RedNavi/rn_dcn_target_binding.h) 只從同一任務的唯一工作 VM 查找實際 BO、映射偏移、連續範圍、對齊和所有權。GPU 虛擬位址只用於查詢。核心固定 BO，DCN 僅接收解出的 VRAM 位址。任一目標解除映射、工作連線結束或權限失效會撤銷綁定。
-5. [租約](../../RedNavi/rn_dcn_bound_targets.h) 4 至 6 和 CPU 槽 1 至 3 分開。新 ACQUIRE 請求長度為 48 bytes，lease.reserved 回傳 epoch，FINISH.reserved 必須為零。GPU 完成、實際 IOSurface 解鎖後才交付 READY。Accel2 對上正確 seed 才能呈現。仍在掃描、等待切換、已排定、被較新請求取代但未確認釋放或仍有 GPU 寫入的目標都不能重用。未消費的獨佔輸出也要保留。只有附帶完整主機畫面的 READY 幀可在未消費時被取代。
+4. 重用 `rn_m2v_target_new` 配置可原地繪製的 Private VRAM 目標。P4 0.0.130 與外置適配層 0.0.57 透過 `RN_CAP_DCN_WIDE_TARGETS` 協商六槽的 HOST_VALID 池，額外配置 23.73 MiB。舊版、獨佔池或額外配置失敗時沿用三槽。綁定後不可變更池大小或位址。[核心登記](../../RedNavi/rn_dcn_target_binding.h) 只從同一任務的唯一工作 VM 查找實際 BO、映射偏移、連續範圍、對齊和所有權。GPU 虛擬位址只用於查詢。核心固定 BO，DCN 僅接收解出的 VRAM 位址。任一目標解除映射、工作連線結束或權限失效會撤銷綁定。
+5. [租約](../../RedNavi/rn_dcn_bound_targets.h) 4 至 6（擴充時 4 至 9）和 CPU 槽 1 至 3 分開。ACQUIRE 請求長度為 48 或 72 bytes，lease.reserved 回傳 epoch，FINISH.reserved 必須為零。GPU 完成、實際 IOSurface 解鎖後才交付 READY。Accel2 對上正確 seed 才能呈現。仍在掃描、等待切換、已排定、被較新請求取代但未確認釋放或仍有 GPU 寫入的目標都不能重用。未消費的獨佔輸出也要保留。只有附帶完整主機畫面的 READY 幀可在未消費時被取代。
+   - Accel2 持有 `gXferLock` 依序處理呈現、CPU 槽申請及翻頁或取消。P4 保留該次 CPU 複製的來源 ID。只在同一模式代次、已知來源與目的地不同、完整主機鏡像且通過全部權限及掃描檢查時，允許私有槽申請與 CPU 複製重疊。
 6. 無權、舊版、忙碌或格式不合時，正常編碼原畫面。原生路徑交付失敗時使用同次提交已寫好的主機畫面。獨佔路徑在 GPU 已完成但交付失敗時，由獨立佇列完整讀回 8,294,400 bytes，寫回並重新解鎖後才交給 CPU。無法確認完成或回復失敗會回報錯誤並停用該池。模式切換和休眠撤銷舊代次。連線結束時需確認已離開掃描才能解釘。核心按目的地保留尚無有效主機畫面的 seed，32 筆用盡時拒絕新的直接目的地。
 
 ## 共用影像、局部回寫與交接

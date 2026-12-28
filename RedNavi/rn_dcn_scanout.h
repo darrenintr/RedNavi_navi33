@@ -62,9 +62,9 @@ inline bool nativePlane(const PlaneSource &src, uint64_t width, uint64_t height,
 // latched for the next vertical blank. The caller passes them as a mask of busy
 // surfaces (bit s for surface s), and a third surface is what keeps the renderer
 // from waiting for either of them.
-class Queue {
+template<unsigned Capacity> class SlotQueue {
 public:
-    static constexpr unsigned kMaxSlots = 3;
+    static constexpr unsigned kMaxSlots = Capacity;
 
 private:
     static constexpr unsigned kDestinations = 32;
@@ -291,6 +291,13 @@ public:
         return best;
     }
 
+    bool completed(uint32_t slot, uint32_t &id, uint32_t &seed) const {
+        if (!slot || slot > count || !slots[slot - 1].complete) return false;
+        id = slots[slot - 1].id;
+        seed = slots[slot - 1].seed;
+        return true;
+    }
+
     // A destination rendered directly must survive until the consumer has
     // matched its published seed, even if a later frame acquires first.
     uint32_t reservedMask() const {
@@ -328,6 +335,8 @@ public:
         presentedSurface = 0;
     }
 };
+
+using Queue = SlotQueue<3>;
 
 struct ArmedFlip {
     bool valid = false;
@@ -386,19 +395,23 @@ struct CpuAcquireOptions {
 // Older Accel2 clients cannot cancel after a mapping failure. Preserve their
 // previous replace-on-acquire behavior and never grant them partial copies.
 class CpuWriter {
-    uint32_t slot = 0, generation = 1, acquired = 0;
+    uint32_t slot = 0, generation = 1, acquired = 0, source = 0;
     uint32_t publishedSlot = 0;
     uint64_t publication = 0;
     bool tracked = false;
     bool exposed = false;
 public:
     uint32_t busy() const { return tracked ? slot : 0; }
+    bool disjoint(uint32_t id) const {
+        return busy() && acquired == generation && source && id && source != id;
+    }
     void invalidate() { ++generation; publishedSlot = 0; }
 
-    bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout) {
+    bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout, uint32_t sourceId = 0) {
         if (busy() || !out.slot || out.slot > Queue::kMaxSlots) return false;
         publishedSlot = 0;
         slot = out.slot;
+        source = sourceId;
         out.gen = acquired = generation;
         tracked = layout != nullptr;
         if (layout) layout->exclusive = !exposed;

@@ -10,9 +10,11 @@ struct rn_target_link {
     uint32_t caps;
     // A slot cannot be reissued until the kernel consumes its FINISH.
     // Completions on different queues may run concurrently.
-    uint64_t tokens[3];
-    uint32_t epochs[3];
+    uint64_t tokens[RN_TARGET_MAX_SLOTS];
+    uint32_t epochs[RN_TARGET_MAX_SLOTS];
 };
+_Static_assert(RN_TARGET_MAX_SLOTS == RN_DCN_TARGET_COUNT, "DCN target slots");
+_Static_assert(sizeof(struct rn_uc_dcn_wide_targets) == 72, "DCN wide request ABI");
 _Static_assert(sizeof(struct rn_uc_dcn_targets) == 48, "DCN target request ABI");
 _Static_assert(sizeof(struct rn_uc_dcn_lease) == 16, "DCN lease ABI");
 _Static_assert(sizeof(struct rn_uc_dcn_finish) == 24, "DCN finish ABI");
@@ -47,19 +49,27 @@ struct rn_target_link *rn_target_open(void) {
     return link;
 }
 
-static int begin_target(uint32_t flags, struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+unsigned rn_target_native_count(const struct rn_target_link *link) {
+    const unsigned both = RN_CAP_DCN_HOST_TARGETS | RN_CAP_DCN_WIDE_TARGETS;
+    return link && (link->caps & both) == both ? RN_TARGET_MAX_SLOTS : 3;
+}
+
+static int begin_target(unsigned count, uint32_t flags, struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                     struct rn_target_ticket *ticket) {
     if (!ticket) return 0;
     *ticket = (struct rn_target_ticket){0};
     if (!link || !id || !addresses) return 0;
     if (flags && !(link->caps & RN_CAP_DCN_HOST_TARGETS)) return 0;
-    struct rn_uc_dcn_targets request = {id, 1920, 1080, 7680, RN_DCN_TARGET_BGRA8, flags, {0}};
-    memcpy(request.gpu_va, addresses, sizeof(request.gpu_va));
+    if (count > rn_target_native_count(link)) return 0;
+    struct rn_uc_dcn_wide_targets request = {{id, 1920, 1080, 7680, RN_DCN_TARGET_BGRA8, flags, {0}}, {0}};
+    memcpy(request.base.gpu_va, addresses, sizeof(request.base.gpu_va));
+    if (count > 3) memcpy(request.extra_va, addresses + 3, sizeof(request.extra_va));
+    const size_t bytes = count > 3 ? sizeof(request) : sizeof(request.base);
     struct rn_uc_dcn_lease lease = {0};
     size_t size = sizeof(lease);
-    if (IOConnectCallStructMethod(link->control, RN_UC_DCN_ACQUIRE, &request, sizeof(request), &lease, &size) ||
+    if (IOConnectCallStructMethod(link->control, RN_UC_DCN_ACQUIRE, &request, bytes, &lease, &size) ||
         size != sizeof(lease) || !lease.token || !lease.reserved ||
-        lease.surface < RN_DCN_TARGET_FIRST || lease.surface >= RN_DCN_TARGET_FIRST + 3) return 0;
+        lease.surface < RN_DCN_TARGET_FIRST || lease.surface >= RN_DCN_TARGET_FIRST + count) return 0;
     const uint32_t slot = lease.surface - RN_DCN_TARGET_FIRST;
     __atomic_store_n(&link->epochs[slot], lease.reserved, __ATOMIC_RELAXED);
     __atomic_store_n(&link->tokens[slot], lease.token, __ATOMIC_RELEASE);
@@ -69,17 +79,22 @@ static int begin_target(uint32_t flags, struct rn_target_link *link, uint32_t id
 
 int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                     struct rn_target_ticket *ticket) {
-    return begin_target(0, link, id, addresses, ticket);
+    return begin_target(3, 0, link, id, addresses, ticket);
 }
 
 int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                            struct rn_target_ticket *ticket) {
-    return begin_target(RN_DCN_TARGET_HOST_VALID, link, id, addresses, ticket);
+    return begin_target(3, RN_DCN_TARGET_HOST_VALID, link, id, addresses, ticket);
+}
+
+int rn_target_begin_wide(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                         struct rn_target_ticket *ticket) {
+    return begin_target(RN_TARGET_MAX_SLOTS, RN_DCN_TARGET_HOST_VALID, link, id, addresses, ticket);
 }
 
 int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket,
                      uint32_t seed, int publish) {
-    if (!link || !ticket.token || !ticket.epoch || ticket.slot >= 3 || (publish && !seed)) return 0;
+    if (!link || !ticket.token || !ticket.epoch || ticket.slot >= rn_target_native_count(link) || (publish && !seed)) return 0;
     // Check the returned pair locally. FINISH.reserved stays zero. Only
     // P4 can validate the current mode and retire an old generation.
     uint64_t *active = &link->tokens[ticket.slot];

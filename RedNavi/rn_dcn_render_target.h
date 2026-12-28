@@ -30,7 +30,7 @@ struct RenderLease {
 // an already validated, retained buffer, never an address. For the offscreen
 // probe the consumer is the same Queue used by P4, local to the process.
 class RenderTargets {
-    Queue queue;
+    SlotQueue<6> queue;
     uint32_t generation = 0;
     uint32_t writing = 0;
     uint32_t allowed = 0;
@@ -40,7 +40,7 @@ public:
     bool configure(uint32_t gen, uint32_t validSlots, uint32_t displayBusy) {
         if (!gen || writing || displayBusy) return false;
         queue.clear();
-        queue.setCount(Queue::kMaxSlots);
+        queue.setCount(queue.kMaxSlots);
         generation = gen;
         allowed = validSlots;
         return true;
@@ -75,6 +75,9 @@ public:
 
     // Production DCN keeps unconsumed publications pinned. The isolated
     // simulator can still opt for the original superseding queue policy.
+    bool completed(uint32_t slot, uint32_t &id, uint32_t &seed) const {
+        return queue.completed(slot, id, seed);
+    }
     uint32_t reservedMask() const { return queue.reservedMask(); }
 
     uint32_t take(uint32_t id, uint32_t seed) {

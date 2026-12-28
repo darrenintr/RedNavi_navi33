@@ -952,8 +952,8 @@ class RedNaviProbe : public IOService {
     void renderUnmap(task_t task, uint64_t va, uint64_t length);
     bool canRenderLocked(const IOAccelRedNaviClient *client) const;
     bool pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
-                          rn_dcn_scanout::BoundTargets::Pin (&pins)[3], uint32_t &producer);
-    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *client, const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out);
+                          rn_dcn_scanout::BoundTargets::Pin (&pins)[RN_DCN_TARGET_COUNT], uint32_t &producer, const uint64_t *extra);
+    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *client, const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out, const uint64_t *extra = nullptr);
     rn_dcn_scanout::ArmedFlip armedFlip {};
     bool hasArmedFlip {false};
     uint64_t armedFlipSinceNs {0};
@@ -6294,7 +6294,7 @@ class IOAccelRedNaviClient : public IOUserClient {
                   gpuIdle ? 1 : 0, allUnmapsAcked ? 1 : 0, vmGiveAcked ? 1 : 0);
         } else if (unregistered && gpuOwner->navi33Card && gpuOwner->renderEnabled &&
                    !controlOnly && ownerTag && gpuOwner->modeLock) {
-            int unpin[3] = {-1,-1,-1};
+            int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
             {
                 RNLockGuard guard(gpuOwner->modeLock);
                 if (gpuOwner->rendered.producerTag == ownerTag) {
@@ -7936,7 +7936,11 @@ public:
             }
             break;
         case RN_UC_DCN_ACQUIRE:
-            if (sized(args, sizeof(rn_uc_dcn_targets), sizeof(rn_uc_dcn_lease))) {
+            if (sized(args, sizeof(rn_uc_dcn_wide_targets), sizeof(rn_uc_dcn_lease))) {
+                const auto in = *static_cast<const rn_uc_dcn_wide_targets *>(args->structureInput);
+                rc = gpuOwner->acquireRenderTarget(this, in.base,
+                    *static_cast<rn_uc_dcn_lease *>(args->structureOutput), in.extra_va);
+            } else if (sized(args, sizeof(rn_uc_dcn_targets), sizeof(rn_uc_dcn_lease))) {
                 const auto in = *static_cast<const rn_uc_dcn_targets *>(args->structureInput);
                 rc = gpuOwner->acquireRenderTarget(this, in, *static_cast<rn_uc_dcn_lease *>(args->structureOutput));
             } else if (sized(args, sizeof(rn_uc_dcn_acquire), sizeof(rn_uc_dcn_lease))) {
@@ -8303,7 +8307,7 @@ public:
                     o->caps |= RN_CAP_DISPLAY_ROLE;
                     if (gpuOwner->renderEnabled && controlOnly && importTask &&
                         importTask == __atomic_load_n(&gpuOwner->displayRoleTask, __ATOMIC_ACQUIRE))
-                        o->caps |= RN_CAP_DCN_TARGETS | RN_CAP_DCN_HOST_TARGETS;
+                        o->caps |= RN_CAP_DCN_TARGETS | RN_CAP_DCN_HOST_TARGETS | RN_CAP_DCN_WIDE_TARGETS;
                     if (gpuOwner->navi33Card && gpuOwner->asyncFlipConfigured &&
                         gpuOwner->navi33IrqOwner && gpuOwner->navi33IrqPlatform &&
                         gpuOwner->navi33GfxIrq && gpuOwner->gfxQueueOk) {
@@ -11313,8 +11317,8 @@ constexpr uint32_t kNavi33FlipImmediate = 1u << 1;
 
 uint32_t RedNaviProbe::navi33SurfaceAt(uint64_t mc) const {
     if (renderOwner)
-        for (unsigned i = 0; i < 3; ++i)
-            if (mc == kRNVramMcBase + rendered.pins[i].off) return RN_DCN_TARGET_FIRST + i;
+        for (unsigned i = 0; i < RN_DCN_TARGET_COUNT; ++i)
+            if (rendered.pins[i].bo >= 0 && mc == kRNVramMcBase + rendered.pins[i].off) return RN_DCN_TARGET_FIRST + i;
     for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
         if (mc == kRNVramMcBase + navi33Scan.ownOff[i]) return i + 1;
     return 0;
@@ -11365,7 +11369,8 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
 int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool skipPublish) {
     using namespace rn_navi33::dcn321;
     navi33Scan.requests++;
-    const bool privateTarget = renderOwner && rendered.target(surface);
+    const bool privateTarget = renderOwner && rendered.target(surface) &&
+        rendered.pins[surface - RN_DCN_TARGET_FIRST].bo >= 0;
     if (!liveScanoutEnabled || !liveSurface.valid || !navi33Scan.known || (!privateTarget && surface > navi33Scan.ownCount)) {
         navi33Scan.status = kScanRefused;
         if (!skipPublish) publishNavi33ScanMaybe(true);
@@ -11760,6 +11765,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     RNLockGuard guard(modeLock);
     drainArmedDirectScanoutLocked(true);
     if (renderEnabled) {
+        rendered.fallbackId = 0;
         const auto plan = rendered.plan(id, seed, nativePlane, directScanoutOwner ? nullptr : &directScanout);
         const IOReturn unavailable = plan.hostValid ? kIOReturnNotReady : kIOReturnBusy;
         // A hold or a repeat may be the last event in the interval. In
@@ -11793,6 +11799,9 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
             return report(kIOReturnSuccess);
         }
         if (!plan.hostValid) return report(kIOReturnBusy);
+        // Accel2 serializes present -> acquire -> flip/cancel under
+        // gXferLock. A crop bypasses present and supplies its own ID.
+        if (nativePlane && !directScanoutOwner) rendered.fallbackId = id;
     }
     // A host-only compositor has no GPU lease to miss. Still learn the
     // destination so a future direct renderer can acquire its first lease.
@@ -11936,7 +11945,9 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 out->slot = slot;
                 out->phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + off;
                 out->bytes = navi33Scan.ownBytes;
-                if (!cpuWriter.begin(*out, layout)) return kIOReturnAborted;
+                const uint32_t source = options && options->croppedId ? options->croppedId : rendered.fallbackId;
+                rendered.fallbackId = 0;
+                if (!cpuWriter.begin(*out, layout, source)) return kIOReturnAborted;
                 cpuLastSlot = slot;
                 return kIOReturnSuccess;
             }
@@ -11983,7 +11994,7 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
 void RedNaviProbe::closeScanout(const IOUserClient *owner) {
     if (!modeLock) return;
     if (navi33Card) {
-        int unpin[3] = {-1,-1,-1};
+        int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
         {
             RNLockGuard guard(modeLock);
             if (owner == gpuFrameOwner) gpuFrameOwner = nullptr;
@@ -12258,7 +12269,9 @@ void RedNaviProbe::publishNavi33Scan() {
                                      "native_planes", "native_requests", "pin_misses",
                                      "native_acquired", "epoch", "awaiting_producer", "unknown_hosts",
                                      "direct_quarantined", "native_unobserved", "native_pin_misses",
-                                     "native_va_mismatches", "native_blocked"};
+                                     "native_va_mismatches", "native_blocked",
+                                     "native_evicted", "native_displaced", "native_other_seed", "native_absent",
+                                     "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
@@ -12267,7 +12280,10 @@ void RedNaviProbe::publishNavi33Scan() {
                                    rendered.nativeAcquired, rendered.epoch,
                                    rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts,
                                    directScanout.quarantinedSlots(), rendered.nativeUnobserved,
-                                   rendered.nativePinMisses, rendered.nativeVaMismatches, rendered.nativeBlocked};
+                                   rendered.nativePinMisses, rendered.nativeVaMismatches, rendered.nativeBlocked,
+                                   rendered.nativeEvicted, rendered.nativeDisplaced, rendered.nativeOtherSeed,
+                                   rendered.nativeAbsent, rendered.nativeHeld, rendered.nativeCpuBusy,
+                                   rendered.nativeWritingBusy, rendered.nativeOverlap};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));

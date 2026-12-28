@@ -114,6 +114,18 @@ class DisplayReplayTest(unittest.TestCase):
         del self.a[replay.TARGETS]["native_pin_misses"]
         self.assertIsNone(replay.compare(self.a,self.b)["delta"]["native_pin_misses"])
 
+    def test_optional_miss_details_remain_diagnostic(self):
+        old = replay.compare(self.a, self.b)
+        self.assertNotIn("native_displaced", old["delta"])
+        self.a[replay.TARGETS].update(dict.fromkeys(replay.DETAIL, 3))
+        self.b[replay.TARGETS].update(dict.fromkeys(replay.DETAIL, 7))
+        new = replay.compare(self.a, self.b)
+        self.assertEqual(new["native_latch"], "none")
+        for key in replay.DETAIL:
+            self.assertEqual(new["delta"][key], 4)
+        self.b[replay.TARGETS]["native_evicted"] = 1
+        self.assertIn("native_evicted", replay.compare(self.a, self.b)["reset_or_change"])
+
     def test_state_can_recover_without_counter_reset(self):
         self.a[replay.TARGETS].update(revoked=1, awaiting_producer=1, unknown_hosts=3)
         self.b[replay.TARGETS].update(native_latched=11, unknown_hosts=2, direct_quarantined=1)

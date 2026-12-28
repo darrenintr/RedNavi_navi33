@@ -45,9 +45,9 @@ struct IOAccelRedNaviClient {
     int vmSlot = 1;
     Lock mutex {work};
     Lock *lock = &mutex;
-    Map entries[3], *maps = entries;
+    Map entries[6], *maps = entries;
     uint32_t mapHighWater = 3;
-    int handles[3] = {0,1,2}, *boIdx = handles;
+    int handles[6] = {0,1,2,3,4,5}, *boIdx = handles;
     unsigned refs = 1;
     uint64_t *mapChangeOnRelease = nullptr;
     void retain() { assert(held == queue); ++refs; }
@@ -57,9 +57,9 @@ struct IOAccelRedNaviClient {
     }
     int boOf(uint32_t handle) const {
         assert(held == (work | bo));
-        return handle && handle <= 3 ? boIdx[handle - 1] : -1;
+        return handle && handle <= 6 ? boIdx[handle - 1] : -1;
     }
-    bool boChargedVram(uint32_t i) const { return i < 3 && boIdx[i] >= 0; }
+    bool boChargedVram(uint32_t i) const { return i < 6 && boIdx[i] >= 0; }
 };
 
 struct RedNaviProbe {
@@ -81,7 +81,7 @@ struct RedNaviProbe {
     Queue directScanout;
     CpuWriter cpuWriter;
     BoundTargets rendered;
-    RNBo bos[3];
+    RNBo bos[6];
     unsigned refreshes = 0;
     unsigned publishAttempts = 0;
     void publishNavi33ScanMaybe(bool force) {
@@ -106,17 +106,77 @@ struct RedNaviProbe {
     }
     uint32_t navi33SurfaceAt(uint32_t index) const { return index; }
     void destroyBo(int i) {
-        assert(!held && i >= 0 && i < 3 && !rn_bo_drop_ref(&bos[i].extraRefs));
+        assert(!held && i >= 0 && i < 6 && !rn_bo_drop_ref(&bos[i].extraRefs));
     }
     bool canRenderLocked(const IOAccelRedNaviClient *) const;
     void renderUnmap(task_t, uint64_t, uint64_t);
-    bool pinRenderTargets(task_t, const rn_uc_dcn_targets &, BoundTargets::Pin (&)[3], uint32_t &);
-    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *, const rn_uc_dcn_targets &, rn_uc_dcn_lease &);
+    bool pinRenderTargets(task_t, const rn_uc_dcn_targets &, BoundTargets::Pin (&pins)[RN_DCN_TARGET_COUNT], uint32_t &producer, const uint64_t *extra);
+    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *, const rn_uc_dcn_targets &, rn_uc_dcn_lease &out, const uint64_t *extra = nullptr);
 };
 
 #include "rn_dcn_target_binding.h"
 
+static void wideBinding() {
+    RedNaviProbe p;
+    p.rendered.init();
+    IOAccelRedNaviClient c, w;
+    c.controlOnly = true;
+    p.clients[0] = &c;
+    p.clients[1] = &w;
+    w.mapHighWater = 6;
+    rn_uc_dcn_targets r {21,1920,1080,7680,RN_DCN_TARGET_BGRA8,RN_DCN_TARGET_HOST_VALID,{}};
+    uint64_t extra[3] {};
+    for (unsigned i = 0; i < 6; ++i) {
+        (i < 3 ? r.gpu_va[i] : extra[i-3]) = w.maps[i].va = 0x30000000u + i * 0x800000u;
+        w.maps[i].handle = i + 1;
+        p.bos[i].vramOff = 0x10000000u + i * 0x800000u;
+    }
+    p.directScanout.observe(21);
+    p.rendered.pool.observe(21);
+    rn_uc_dcn_lease out {};
+    auto get = [&] { return p.acquireRenderTarget(&c,r,out,extra); };
+    r.reserved = 0;
+    p.renderExclusive = true;
+    assert(get() == kIOReturnNotPermitted);
+    r.reserved = RN_DCN_TARGET_HOST_VALID;
+    p.bos[5].vramOff = p.bos[0].vramOff;
+    assert(get() == kIOReturnNotReady);
+    p.bos[5].vramOff += 5 * 0x800000;
+    p.bos[5].extraRefs = UINT32_MAX;
+    assert(get() == kIOReturnNotReady);
+    p.bos[5].extraRefs = 0;
+    for (auto &b : p.bos) assert(!b.extraRefs);
+    CpuScanoutSlot cpu {2,0,4096,BoundTargets::bytes};
+    CpuScanoutLayout layout {1920,1080,7680,0,false};
+    assert(p.cpuWriter.begin(cpu,&layout,21));
+    assert(get() == kIOReturnNotReady && p.rendered.nativeCpuBusy == 1);
+    assert(p.cpuWriter.finish(cpu));
+    assert(p.cpuWriter.begin(cpu,&layout,22));
+    p.cpuWriter.invalidate();
+    assert(get() == kIOReturnNotReady && !p.cpuWriter.finish(cpu));
+    assert(p.cpuWriter.begin(cpu,&layout,22));
+    p.navi33Scan.inuseMc = 4;
+    p.navi33Scan.pendingSurface = 5;
+    p.rendered.supersede(6);
+    assert(get() == kIOReturnSuccess && out.surface == 7 && p.rendered.nativeOverlap == 1);
+    const auto saved = out;
+    assert(get() == kIOReturnNotReady && p.rendered.nativeWritingBusy == 1);
+    assert(p.rendered.finish({saved.token,7,12,RN_DCN_FINISH_READY,0},true));
+    assert(p.cpuWriter.finish(cpu));
+    for (auto &b : p.bos) assert(b.extraRefs == 1);
+    assert(p.acquireRenderTarget(&c,r,out) == kIOReturnBadArgument);
+    ++extra[2];
+    assert(get() == kIOReturnBadArgument);
+    --extra[2];
+    p.renderUnmap(current_task(),extra[2]+1,4096);
+    assert(p.rendered.revoked && !p.rendered.take(21,12));
+    int unpin[6] {};
+    p.rendered.disconnect(unpin);
+    for (int i = 0; i < 6; ++i) assert(unpin[i] == i);
+}
+
 int main() {
+    wideBinding();
     RedNaviProbe probe;
     probe.rendered.init();
     IOAccelRedNaviClient control, producer, second;
@@ -217,7 +277,7 @@ int main() {
     assert(!acquire() && out.surface == 6 && out.reserved == probe.rendered.epoch);
     assert(probe.publishAttempts == missed && probe.rendered.nativeAcquired == 1);
     assert(probe.rendered.producerTag == 123);
-    for (const auto &buffer : probe.bos) assert(buffer.extraRefs == 1);
+    for (unsigned i = 0; i < 6; ++i) assert(probe.bos[i].extraRefs == (i < 3 ? 1u : 0u));
     const auto initial = out;
     const auto lookups = probe.q.entries, reads = probe.refreshes;
     assert(acquire() == kIOReturnNotReady && probe.refreshes == reads);

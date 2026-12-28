@@ -201,7 +201,7 @@ static void connectionOrder(const BoundTargets &base, rn_uc_dcn_targets req) {
         rn_uc_dcn_lease lease {}, other {};
         const auto id = req.iosurface_id;
         assert(!t.take(id,1) && t.begin(req,0,0,lease));
-        int unpin[3] = {-1,-1,-1};
+        int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
         t.producerDrained(0,unpin);
         t.producerDrained(tag + 1,unpin);
         assert(!t.revoked && t.producerTag == tag);
@@ -234,14 +234,54 @@ static void connectionOrder(const BoundTargets &base, rn_uc_dcn_targets req) {
         assert(t.hostStale(id,79) && t.unknownHosts == 1);
         assert(t.begin(req,0,0,other) && t.finish({other.token,other.surface,80,1,0},true));
         assert(!t.hostStale(id,80) && !t.unknownHosts);
-        int done[3] = {-1,-1,-1};
+        int done[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
         t.disconnect(done);
         assert(!t.awaitingProducer && !t.revoked && !t.matches(req));
         for (unsigned i = 0; i < 3; ++i) assert(done[i] == base.pins[i].bo);
     }
 }
 
+// Same delayed consumer, same front and pending slots. Three targets
+// evict the next READY. Six keep four queued frames in arbitrary order.
+static void delayedConsumer(bool wide) {
+    BoundTargets t;
+    t.init();
+    rn_uc_dcn_targets r {0,1920,1080,7680,RN_DCN_TARGET_BGRA8,RN_DCN_TARGET_HOST_VALID,{}};
+    uint64_t extra[3] {};
+    for (unsigned i = 0; i < (wide ? 6u : 3u); ++i) {
+        const uint64_t va = 0x30000000u + i * 0x800000u;
+        (i < 3 ? r.gpu_va[i] : extra[i-3]) = va;
+        t.pins[i] = {int(i), va, va};
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        r.iosurface_id = 100 + i;
+        t.pool.observe(r.iosurface_id);
+        rn_uc_dcn_lease l {};
+        assert(t.begin(r,4,5,l,wide ? extra : nullptr));
+        assert(l.surface == (wide ? 6+i : 6));
+        assert(!t.plan(100+i,200+i,true).hostValid);
+        assert(t.finish({l.token,l.surface,200+i,RN_DCN_FINISH_READY,0},true));
+    }
+    assert(t.nativeHeld == 4 && t.nativeEvicted == (wide ? 0u : 3u));
+    assert(!t.plan(103,111,true).surface && t.nativeOtherSeed == 1);
+    unsigned hits = 0;
+    const unsigned order[] = {1,0,3,2};
+    for (auto i : order) {
+        auto f = t.plan(100+i,200+i,true);
+        assert(f.hostValid);
+        if (f.surface) {
+            ++hits;
+            assert(f.surface == (wide ? 6+i : 6));
+        }
+    }
+    assert(hits == (wide ? 4u : 1u));
+    assert(t.nativeDisplaced == 4 - hits && !t.nativeAbsent);
+    assert(!t.plan(95,1,true).surface && t.nativeAbsent == 1);
+}
+
 int main() {
+    delayedConsumer(false);
+    delayedConsumer(true);
     planeEligibility();
     concurrentShapes();
     static_assert(sizeof(rn_uc_dcn_targets) == 48 && sizeof(rn_uc_dcn_lease) == 16);
@@ -266,7 +306,7 @@ int main() {
     assert(targets.distinct(targets.pins));
     presentationAndRetirement(targets,req);
     connectionOrder(targets,req);
-    int unpin[3] = {-1,-1,-1};
+    int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
     static_assert(kPackedBgraPlane == RN_DCN_TARGET_BGRA8);
     {
         auto native = targets;

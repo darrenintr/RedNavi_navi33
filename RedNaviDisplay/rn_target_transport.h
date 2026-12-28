@@ -14,6 +14,10 @@ extern "C" {
 #endif
 struct rn_target_link *rn_target_open(void);
 int rn_target_begin(struct rn_target_link *, uint32_t id, const uint64_t *addresses, struct rn_target_ticket *);
+// Older probes and exclusive producers retain the original three-slot ABI.
+#define RN_TARGET_MAX_SLOTS 6u
+unsigned rn_target_native_count(const struct rn_target_link *);
+int rn_target_begin_wide(struct rn_target_link *, uint32_t id, const uint64_t *addresses, struct rn_target_ticket *);
 int rn_target_begin_native(struct rn_target_link *, uint32_t id, const uint64_t *addresses, struct rn_target_ticket *);
 int rn_target_finish(struct rn_target_link *, struct rn_target_ticket, uint32_t seed, int publish);
 void rn_target_close(struct rn_target_link *);

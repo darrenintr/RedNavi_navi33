@@ -13,7 +13,7 @@ bool RedNaviProbe::canRenderLocked(const IOAccelRedNaviClient *client) const {
 }
 
 // A pin protects the physical pages, not the identity of a GPU VA. Revoke
-// before removing any part of the three bindings, including sparse cuts.
+// before removing any part of the target bindings, including sparse cuts.
 // Also close the race between resolving a new pool and publishing its pins.
 void RedNaviProbe::renderUnmap(task_t task, uint64_t va, uint64_t length) {
     if (!modeLock || !task || task != __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE)) return;
@@ -27,7 +27,9 @@ void RedNaviProbe::renderUnmap(task_t task, uint64_t va, uint64_t length) {
 }
 
 bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
-                                    rn_dcn_scanout::BoundTargets::Pin (&pins)[3], uint32_t &producer) {
+                                    rn_dcn_scanout::BoundTargets::Pin (&pins)[RN_DCN_TARGET_COUNT], uint32_t &producer,
+                                    const uint64_t *extra) {
+    const unsigned count = extra ? RN_DCN_TARGET_COUNT : 3;
     producer = 0;
     if (!task || !queueLock || !boLock) return false;
     IOAccelRedNaviClient *work = nullptr;
@@ -50,8 +52,8 @@ bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
         if (!work->closing && work->vmSlot > 0 && work->ownerTag && !work->dmaStalled &&
             work->importTask == task && work->maps && work->boIdx) {
             RNLockGuard bg(boLock);
-            for (unsigned i = 0; i < 3; ++i) {
-                const uint64_t address = in.gpu_va[i];
+            for (unsigned i = 0; i < count; ++i) {
+                const uint64_t address = i < 3 ? in.gpu_va[i] : extra[i - 3];
                 for (uint32_t j = 0; j < work->mapHighWater; ++j) {
                     const auto &m = work->maps[j];
                     if (!m.used || m.prt || address < m.va || address - m.va >= m.size) continue;
@@ -67,10 +69,10 @@ bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
                     break;
                 }
             }
-            if (rendered.distinct(pins)) {
+            if (rendered.distinct(pins, count)) {
                 unsigned held = 0;
-                while (held < 3 && rn_bo_add_ref(&bos[pins[held].bo].extraRefs)) ++held;
-                valid = held == 3;
+                while (held < count && rn_bo_add_ref(&bos[pins[held].bo].extraRefs)) ++held;
+                valid = held == count;
                 if (valid) producer = work->ownerTag;
                 else
                     while (held) rn_bo_drop_ref(&bos[pins[--held].bo].extraRefs);
@@ -82,18 +84,31 @@ bool RedNaviProbe::pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
 }
 
 IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
-                                          const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out) {
+                                          const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out,
+                                          const uint64_t *extra) {
+    const unsigned count = extra ? RN_DCN_TARGET_COUNT : 3;
     out = {};
     if (!modeLock || !client || !client->controlOnly || !client->importTask ||
         current_task() != client->importTask) return kIOReturnNotPermitted;
-    if (!renderExclusive && in.reserved != RN_DCN_TARGET_HOST_VALID) return kIOReturnNotPermitted;
+    if ((extra || !renderExclusive) && in.reserved != RN_DCN_TARGET_HOST_VALID) return kIOReturnNotPermitted;
     if (!in.iosurface_id || in.reserved > RN_DCN_TARGET_HOST_VALID || in.format != RN_DCN_TARGET_BGRA8 ||
         in.width != 1920 || in.height != 1080 || in.pitch != 7680) return kIOReturnBadArgument;
     // Check both observations before the expensive first pin. The general
     // direct queue also knows scaled surfaces and old Accel2 destinations.
+    bool nativeRequest = false;
     auto admitted = [&]() -> IOReturn {
-        if (!canRenderLocked(client) || cpuWriter.busy() || rendered.writing(in.iosurface_id))
+        if (!canRenderLocked(client)) return kIOReturnNotReady;
+        // Private pins never alias the CPU scanout slots. Overlap only
+        // coherent writes to another known IOSurface, never an exclusive
+        // pass, a writer with unknown source, or a stale mode generation.
+        if (cpuWriter.busy() && !(nativeRequest && cpuWriter.disjoint(in.iosurface_id))) {
+            if (nativeRequest) ++rendered.nativeCpuBusy;
             return kIOReturnNotReady;
+        }
+        if (rendered.writing(in.iosurface_id)) {
+            if (nativeRequest) ++rendered.nativeWritingBusy;
+            return kIOReturnNotReady;
+        }
         if (!directScanout.knows(in.iosurface_id) || !rendered.pool.knows(in.iosurface_id))
             return kIOReturnNotFound;
         return kIOReturnSuccess;
@@ -107,11 +122,12 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         if (status != kScanOk && !(status == kScanPending && navi33Scan.pendingSurface))
             return kIOReturnNotReady;
         if (pins) {
-            for (unsigned i = 0; i < 3; ++i) rendered.pins[i] = pins[i];
+            for (unsigned i = 0; i < count; ++i) rendered.pins[i] = pins[i];
             renderOwner = client;
         }
         const auto inUse = navi33SurfaceAt(navi33Scan.inuseMc);
-        if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out)) {
+        if (rendered.begin(in, inUse, navi33Scan.pendingSurface, out, extra)) {
+            if (nativeRequest && cpuWriter.busy()) ++rendered.nativeOverlap;
             if (pins) rendered.producerTag = producer;
             return kIOReturnSuccess;
         }
@@ -124,7 +140,6 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
 
     uint32_t epoch;
     uint64_t maps;
-    bool nativeRequest = false;
     // Only classify validated HOST_VALID requests from the display task.
     // Completion may straddle a snapshot while modeLock is dropped to pin.
     auto resultLocked = [&](IOReturn rc, bool pinMiss = false) {
@@ -147,12 +162,12 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
         // No VM work or lock handoff on an existing binding. Keep the
         // geometry, owner, address and live display checks on every lease.
         if (renderOwner)
-            return resultLocked(rendered.matches(in) ? acquireLocked(nullptr) : kIOReturnBadArgument);
+            return resultLocked(rendered.matches(in, extra) ? acquireLocked(nullptr) : kIOReturnBadArgument);
         epoch = rendered.epoch;
         maps = renderMapChanges;
     }
-    Pin candidate[3] {};
-    if (!pinRenderTargets(client->importTask, in, candidate, producer)) {
+    Pin candidate[RN_DCN_TARGET_COUNT] {};
+    if (!pinRenderTargets(client->importTask, in, candidate, producer, extra)) {
         RNLockGuard guard(modeLock);
         ++rendered.pinMisses;
         return resultLocked(kIOReturnNotReady, true);
@@ -165,6 +180,6 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
             rc = acquireLocked(candidate);
         resultLocked(rc);
     }
-    if (rc != kIOReturnSuccess) for (const auto &pin : candidate) destroyBo(pin.bo);
+    if (rc != kIOReturnSuccess) for (const auto &pin : candidate) if (pin.bo >= 0) destroyBo(pin.bo);
     return rc;
 }

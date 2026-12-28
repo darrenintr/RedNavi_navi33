@@ -12,6 +12,8 @@ static uint64_t token = 77;
 static int truncate_response, deny_bridge, deny_direct, extra_output;
 static unsigned bridge_opens, direct_opens, releases, fail_op;
 static const uint64_t va[] = {111,222,333};
+static int expect_wide;
+static const uint64_t six[] = {111,222,333,444,555,666};
 static void (*on_finish)(void);
 
 static io_service_t match_service(const char *name) {
@@ -42,7 +44,11 @@ static kern_return_t dispatch(io_connect_t control, uint32_t op, const void *inp
         ((struct rn_uc_caps *)output)->caps = capabilities;
     } else if (op == RN_UC_DCN_ACQUIRE) {
         ++acquires;
-        assert(len == sizeof(struct rn_uc_dcn_targets) && *size == sizeof(struct rn_uc_dcn_lease));
+        if (expect_wide) {
+            const struct rn_uc_dcn_wide_targets *q = input;
+            assert(len == sizeof(*q) && !memcmp(q->extra_va,six+3,sizeof(q->extra_va)));
+        }
+        assert(len == (expect_wide ? 72 : 48) && *size == sizeof(struct rn_uc_dcn_lease));
         const struct rn_uc_dcn_targets *req = input;
         assert(req->iosurface_id == 17 && req->format == RN_DCN_TARGET_BGRA8);
         // The caller chooses exclusive or coherent, independently of whether
@@ -195,6 +201,21 @@ int main(void) {
     rn_target_close(NULL);
     assert(closes == 7 && finishes == 12 && bridge_opens == 8 && direct_opens == 2);
     assert(releases == bridge_opens + direct_opens);
+    link = rn_target_open();
+    assert(rn_target_native_count(link) == 3);
+    assert(!rn_target_begin_wide(link,17,va,&ticket));
+    rn_target_close(link);
+    capabilities |= RN_CAP_DCN_WIDE_TARGETS;
+    link = rn_target_open();
+    assert(rn_target_native_count(link) == 6);
+    slot = RN_DCN_TARGET_FIRST + 5;
+    assert(!rn_target_begin_native(link,17,va,&ticket));
+    expect_wide = 1;
+    assert(rn_target_begin_wide(link,17,six,&ticket) && ticket.slot == 5);
+    assert(rn_target_finish(link,ticket,15,1));
+    ++slot;
+    assert(!rn_target_begin_wide(link,17,six,&ticket));
+    rn_target_close(link);
     puts("DCN target transport role, request layout, lease epoch and finish validation passed");
     return 0;
 }

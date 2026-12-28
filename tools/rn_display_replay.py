@@ -14,6 +14,8 @@ from xml.parsers.expat import ExpatError
 TARGETS = "navi33-render-targets"
 PACING = "navi33-present-pacing"
 SCAN = "navi33-scan-takeover"
+DETAIL = ("native_evicted", "native_displaced", "native_other_seed", "native_absent",
+          "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap")
 FIELDS = {
     TARGETS: ("native_planes", "native_requests", "pin_misses", "acquired", "native_acquired",
               "native_unobserved", "native_pin_misses", "native_va_mismatches", "native_blocked",
@@ -71,7 +73,7 @@ def capture():
         if group in p4:
             if not isinstance(p4[group], dict):
                 raise ValueError(f"invalid registry group {group}")
-            names = fields + (("epoch", *TARGET_STATE) if group == TARGETS else ())
+            names = fields + (("epoch", *TARGET_STATE, *DETAIL) if group == TARGETS else ())
             result[group] = {k: p4[group][k] for k in names if k in p4[group]}
     try:
         accel = registry("-c", "RedNaviAccel2")
@@ -142,6 +144,9 @@ def compare(before, after):
                         invalid.append(f"{side}.{name}")
                         value = None
                     states[name][side] = value
+            for key in DETAIL:
+                if key in a or key in b:
+                    delta(a, b, key, 32, resets)
             if "epoch" in a or "epoch" in b:
                 if (not unsigned(a.get("epoch"), 32) or not unsigned(b.get("epoch"), 32)
                         or not a["epoch"] or a["epoch"] != b["epoch"]):
