@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
+#include <unistd.h>
 
 typedef OSStatus (*decomp_create_fn)(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef,
                                      const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *);
@@ -130,6 +131,7 @@ static BOOL received(NSMutableDictionary *frames, NSUInteger target) {
 // Mode 0 uses temporal processing, mode 1 waits after every sample. Mode 2
 // mimics a browser. It supplies no timing or NotSync attachments, pauses
 // inside a GOP and expects the last callback before it asks VT to wait.
+// Mode 3 closes a short preview with asynchronous frames still pending.
 static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, int *errors) {
     NSMutableDictionary *frames = [NSMutableDictionary dictionary];   // keeps the dictionary the callbacks fill alive
     Collector c = {.frames = frames, .errors = 0};
@@ -156,7 +158,7 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
     for (id sample in g_samples) {
         CMSampleBufferRef original = (__bridge CMSampleBufferRef)sample;
         CMSampleBufferRef bare = NULL;
-        if (mode == 2) {
+        if (mode == 2 || mode == 3) {
             size_t size = CMSampleBufferGetTotalSampleSize(original);
             if (CMSampleBufferCreateReady(NULL, CMSampleBufferGetDataBuffer(original), g_format,
                                           1, 0, NULL, 1, &size, &bare) != noErr) {
@@ -168,14 +170,24 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
         if (bare) CFRelease(bare);
         if (st) c.errors++;
         ++submitted;
+        if (mode == 3 && submitted == 7) break;
         if (mode == 1) p_wait(dec);
         if (mode == 2 && (submitted == 17 || submitted == g_samples.count) && !received(frames, submitted)) {
             printf("  callback timeout after %lu samples before explicit drain\n", (unsigned long)submitted);
             ++c.errors;
         }
     }
-    p_wait(dec);
-    p_invalidate(dec);
+    if (mode == 3) {
+        // A lost frame leaves VT waiting forever inside Invalidate.
+        printf("  invalidating a preview after %lu samples without a prior wait\n", (unsigned long)submitted);
+        alarm(10);
+        p_invalidate(dec);
+        alarm(0);
+        if (submitted != 7 || frames.count != submitted) ++c.errors;
+    } else {
+        p_wait(dec);
+        p_invalidate(dec);
+    }
     CFRelease(dec);
     *errors = c.errors;
     return frames;
@@ -230,6 +242,9 @@ static int run_codec(CMVideoCodecType codec, const char *name, BOOL reorder) {
     BOOL hwRef = NO, hw0 = NO, hw1 = NO;
     int errRef = 0, err0 = 0, err1 = 0;
     NSDictionary *ref = decode_stream(NO, 0, &hwRef, &errRef);
+    BOOL hw3 = NO;
+    int err3 = 0;
+    NSDictionary *preview = decode_stream(YES, 3, &hw3, &err3);
     const uint64_t before = vcn_submits();
     NSDictionary *got0 = decode_stream(YES, 0, &hw0, &err0);
     const uint64_t middle = vcn_submits();
@@ -238,6 +253,11 @@ static int run_codec(CMVideoCodecType codec, const char *name, BOOL reorder) {
     printf("  VCN submissions: %llu with temporal processing, %llu with a wait after every sample\n",
            (unsigned long long)(middle - before), (unsigned long long)(after - middle));
     int fail = 0;
+    if (!hw3 || err3) {
+        printf("  preview invalidation failed: hardware %d, errors %d, frames %lu\n",
+               hw3, err3, (unsigned long)preview.count);
+        fail = 1;
+    }
     if (hwRef) { printf("  the reference session reports hardware decoding\n"); fail = 1; }
     if (!hw0 || !hw1) { printf("  VideoToolbox did not choose the hardware decoder (%d, %d)\n", hw0, hw1); fail = 1; }
     if (errRef || err0 || err1) { printf("  decode errors: reference %d, hardware %d, hardware with waits %d\n", errRef, err0, err1); fail = 1; }
