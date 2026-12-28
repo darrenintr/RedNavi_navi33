@@ -35,12 +35,16 @@ static int check_loaded_images_no_metal_translation(void)
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
-        if (strstr(name, "libvulkan_radeon.dylib")) found_radv = 1;
-        if (strstr(name, "RedNaviMTLDriver")) found_mtl_driver = 1;
+        // The direct ICD can live in RedNaviMTLDriver.bundle/Contents/Resources/vk.
+        // Only the image's filename identifies which executable dyld loaded.
+        const char *slash = strrchr(name, '/');
+        const char *image = slash ? slash + 1 : name;
+        if (strcmp(image, "libvulkan_radeon.dylib") == 0) found_radv = 1;
+        if (strcmp(image, "RedNaviMTLDriver") == 0) found_mtl_driver = 1;
     }
     printf("[dyld] libvulkan_radeon=%s RedNaviMTLDriver=%s\n",
            found_radv ? "LOADED" : "MISSING",
-           found_mtl_driver ? "LOADED(UNEXPECTED!)" : "NOT_LOADED(ZERO_METAL_TRANSLATION)");
+           found_mtl_driver ? "LOADED(UNEXPECTED!)" : "NOT_LOADED");
     return (found_radv && !found_mtl_driver) ? 0 : 1;
 }
 
