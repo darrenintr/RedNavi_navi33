@@ -10,7 +10,8 @@
 // --icon-batch runs 60 small RGBA8 graphs across three queues with BGRA8 texture destinations.
 // For rn-m2v, build this as rn_m2v_ws_probe and pass an offscreen RedNaviM2VDriver.bundle.
 //
-// usage: rn_coreimage_test <bundle|system> [--icon-batch|case ...]
+// --icon-startup exercises the RenderBox queue used before the first icon.
+// usage: rn_coreimage_test <bundle|system> [--icon-startup|--icon-batch|case ...]
 //   RN_METAL_COMPUTE=1 RN_VK_DIR=<bundle>/Contents/Resources/vk   as for the other offscreen tools
 //   RN_CI_DUMP=<directory>     writes <case>-gpu.png and <case>-ref.png
 //   RN_CI_TOLERANCE=<n>        largest allowed channel difference (default 3); the mean may be a sixth of it
@@ -158,6 +159,48 @@ static id<MTLDevice> open_device(const char *where) {
     return device;
 }
 
+// Isolate the framework in the probe. No changes to the login user's agent.
+@protocol RNIconRenderDevice
+- (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (id<MTLDevice>)device;
+- (dispatch_queue_t)queue;
+@end
+
+static int icon_startup(id<MTLDevice> device) {
+    id<MTLCommandQueue> commandQueue = [device newCommandQueue];
+    if (!commandQueue || commandQueue.device != device) return 7;
+    // Report a missing method before RenderBox sends it on a worker thread.
+    for (NSString *name in @[@"getGPUPriority", @"getBackgroundGPUPriority"]) {
+        SEL sel = NSSelectorFromString(name);
+        NSMethodSignature *sig = [(id)commandQueue methodSignatureForSelector:sel];
+        if (![commandQueue respondsToSelector:sel] || sig.numberOfArguments != 2 ||
+            strcmp(sig.methodReturnType, @encode(NSUInteger))) {
+            fprintf(stderr, "RenderBox queue missing or incompatible %s\n", name.UTF8String);
+            return 7;
+        }
+    }
+    if (!dlopen("/System/Library/PrivateFrameworks/RenderBox.framework/RenderBox", RTLD_LOCAL | RTLD_LAZY)) {
+        fprintf(stderr, "RenderBox unavailable: %s\n", dlerror());
+        return 8;
+    }
+    Class cls = NSClassFromString(@"RBDevice");
+    if (!cls || ![cls instancesRespondToSelector:@selector(initWithDevice:)] ||
+        ![cls instancesRespondToSelector:@selector(device)] ||
+        ![cls instancesRespondToSelector:@selector(queue)]) return 8;
+    id<RNIconRenderDevice> renderer = [(id<RNIconRenderDevice>)[cls alloc] initWithDevice:device];
+    if (!renderer || renderer.device != device || !renderer.queue) return 8;
+    // Init enqueues resource preload. Wait behind it on the renderer's queue.
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(renderer.queue, ^{ dispatch_semaphore_signal(done); });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+        fprintf(stderr, "RenderBox queue did not drain within ten seconds\n");
+        return 9;
+    }
+    if (renderer.device != device) return 8;
+    puts("RenderBox priority selectors and startup queue passed");
+    return 0;
+}
+
 // Exercise the texture destination and concurrent specialization, separate
 // from the 512x512 bitmap cases. Each icon has its own tint and mask offset.
 // Time the two batches independently. The GPU batch includes readback.
@@ -262,12 +305,16 @@ int main(int argc, char **argv) {
         static char alt[65536]; stack_t ss = {alt, sizeof(alt), 0}; sigaltstack(&ss, NULL);
         struct sigaction sa = {0}; sa.sa_sigaction = on_crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
-        if (argc < 2) { puts("usage: rn_coreimage_test <bundle|system> [case ...]"); return 2; }
+        if (argc < 2) { puts("usage: rn_coreimage_test <bundle|system> [--icon-startup|--icon-batch|case ...]"); return 2; }
         id<MTLDevice> dev = open_device(argv[1]);
         if (!dev) { puts("no device"); return 4; }
         if (!probe_matches(dev, argv[1])) return 6;
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
 
+        if (argc == 3 && !strcmp(argv[2], "--icon-startup")) {
+            int result = icon_startup(dev);
+            return probe_matches(dev, argv[1]) ? result : 6;
+        }
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (argc == 3 && !strcmp(argv[2], "--icon-batch")) {
             int result = icon_batch(dev, srgb);
