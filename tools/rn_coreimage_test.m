@@ -7,9 +7,10 @@
 // ci_filters_stitchable.metallib joined by an MTLFunctionStitchingGraph), makes a compute pipeline of it and dispatches it. Every case below is such a graph: it is rendered into a
 // BGRA8 bitmap by a CIContext on the plug-in's device and by a software CIContext, and the two bitmaps are compared channel by channel. A case passes when the largest and the mean
 // difference stay under the tolerance and the reference is a real picture (not one flat colour, and different from the unfiltered input where the filter must change it).
-// The last check uses the stitching API directly: stitchable functions compiled from source, one graph, the stitched function called through a visible function table.
+// --icon-batch runs 60 small RGBA8 graphs across three queues with BGRA8 texture destinations.
+// For rn-m2v, build this as rn_m2v_ws_probe and pass an offscreen RedNaviM2VDriver.bundle.
 //
-// usage: rn_coreimage_test <RedNaviMTLDriver.bundle|system> [case ...]
+// usage: rn_coreimage_test <bundle|system> [--icon-batch|case ...]
 //   RN_METAL_COMPUTE=1 RN_VK_DIR=<bundle>/Contents/Resources/vk   as for the other offscreen tools
 //   RN_CI_DUMP=<directory>     writes <case>-gpu.png and <case>-ref.png
 //   RN_CI_TOLERANCE=<n>        largest allowed channel difference (default 3); the mean may be a sixth of it
@@ -19,9 +20,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
 
 enum { W = 512, H = 512 };
 
@@ -122,20 +125,135 @@ static void dump_png(NSString *directory, NSString *name, NSData *bgra) {
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[directory stringByAppendingPathComponent:[name stringByAppendingString:@".png"]] atomically:YES];
 }
 
+// Core Image may also load the installed system driver into this process.
+// Check the code servicing our calls even after discovery has completed.
+static BOOL probe_matches(id<MTLDevice> device, const char *where) {
+    if (strcmp(where, "system") == 0 || ![@(where).lastPathComponent isEqual:@"RedNaviM2VDriver.bundle"]) return YES;
+    NSString *expected = [NSBundle bundleWithPath:@(where)].executablePath.stringByResolvingSymlinksInPath;
+    Class actual = object_getClass(device);
+    for (NSString *name in @[@"newLibraryWithStitchedDescriptor:error:", @"iosurfaceTextureAlignmentBytes",
+                             @"iosurfaceReadOnlyTextureAlignmentBytes", @"newCommandQueue"]) {
+        Method m = class_getInstanceMethod(actual, NSSelectorFromString(name));
+        Dl_info image = {0};
+        if (!m || !dladdr((const void *)method_getImplementation(m), &image) || !image.dli_fname ||
+            ![expected isEqual:@(image.dli_fname).stringByResolvingSymlinksInPath]) {
+            fprintf(stderr, "Unexpected implementation of %s\n", name.UTF8String);
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static id<MTLDevice> open_device(const char *where) {
     if (!strcmp(where, "system")) return MTLCreateSystemDefaultDevice();
     NSBundle *b = [NSBundle bundleWithPath:@(where)];
     NSError *e = nil;
-    printf("bundle load: %d\n", [b loadAndReturnError:&e]);
+    if (![b loadAndReturnError:&e]) { NSLog(@"Cannot load bundle: %@", e); return nil; }
     Class k = objc_getClass("RedNaviMTLDevice");
-    io_service_t svc = 0; io_iterator_t it;
-    if (k && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
-        io_object_t o;
-        while (!svc && (o = IOIteratorNext(it))) { if (IOObjectConformsTo(o, "IOAccelerator")) svc = o; else IOObjectRelease(o); }
-    }
+    io_service_t svc = k ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2")) : 0;
     if (!k || !svc) { puts("no RedNaviMTLDevice class or accelerator"); return nil; }
     id d = ((id (*)(id, SEL))objc_msgSend)((id)k, sel_registerName("alloc"));
-    return ((id (*)(id, SEL, unsigned))objc_msgSend)(d, sel_registerName("initWithAcceleratorPort:"), svc);
+    id device = ((id (*)(id, SEL, unsigned))objc_msgSend)(d, sel_registerName("initWithAcceleratorPort:"), svc);
+    IOObjectRelease(svc);
+    return device;
+}
+
+// Exercise the texture destination and concurrent specialization, separate
+// from the 512x512 bitmap cases. Each icon has its own tint and mask offset.
+// Time the two batches independently. The GPU batch includes readback.
+static int icon_batch(id<MTLDevice> device, CGColorSpaceRef space) {
+    enum { size = 128, pitch = size * 4, bytes = pitch * size, count = 60, lanes = 3 };
+    const CGRect frame = CGRectMake(0, 0, size, size);
+    CIContext *cpu = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES,
+        kCIContextWorkingColorSpace:(__bridge id)space, kCIContextCacheIntermediates:@NO}];
+    CIContext *gpu = [CIContext contextWithMTLDevice:device options:@{kCIContextWorkingFormat:@(kCIFormatRGBA8),
+        kCIContextWorkingColorSpace:(__bridge id)space, kCIContextCacheIntermediates:@NO}];
+    if (!cpu || !gpu) return 5;
+    NSMutableArray *graphs = [NSMutableArray array], *queues = [NSMutableArray array];
+    for (int i = 0; i < lanes; ++i) {
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue) return 5;
+        [queues addObject:queue];
+    }
+    for (int i = 0; i < count; ++i) {
+        NSMutableData *mask = [NSMutableData dataWithLength:size * size];
+        for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+            int dx = x - (48 + i % 32), dy = y - (52 + i % 24);
+            int r = dx * dx + dy * dy;
+            ((uint8_t *)mask.mutableBytes)[y * size + x] = r > 17*17 && r < 38*38 ? 255 : 0;
+        }
+        CIImage *alpha = [CIImage imageWithBitmapData:mask bytesPerRow:size size:frame.size format:kCIFormatA8 colorSpace:nil];
+        CIImage *base = [CIImage imageWithColor:[CIColor colorWithRed:0.15 green:0.3 blue:0.7]];
+        CIImage *fg = [CIImage imageWithColor:[CIColor colorWithRed:1 green:i / (double)count blue:0.25]];
+        CIImage *blur = filtered(@"CIGaussianBlur", @{kCIInputImageKey:alpha, kCIInputRadiusKey:@4});
+        CIImage *shadow = filtered(@"CIBlendWithAlphaMask", @{kCIInputImageKey:[CIImage imageWithColor:CIColor.blackColor],
+            kCIInputBackgroundImageKey:base, kCIInputMaskImageKey:blur});
+        CIImage *icon = filtered(@"CIBlendWithAlphaMask", @{kCIInputImageKey:fg,
+            kCIInputBackgroundImageKey:shadow, kCIInputMaskImageKey:alpha});
+        [graphs addObject:[icon imageByCroppingToRect:frame]];
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:size height:size mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    NSMutableData *reference = [NSMutableData dataWithLength:count * bytes];
+    NSMutableData *output = [NSMutableData dataWithLength:count * bytes];
+    uint8_t *ref = reference.mutableBytes, *got = output.mutableBytes;
+    // Warm-up and allocation overhead are included. The render-only pass is
+    // timed separately after the pixel-checked run, so it may use warm caches.
+    const char *names[] = {"Software", "Metal+readback", "Metal warm render only"};
+    uint8_t status[count] = {0};
+    uint8_t *completed = status;
+    for (int pass = 0; pass < 3; ++pass) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        dispatch_apply(lanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t lane) {
+            id<MTLCommandQueue> queue = queues[lane];
+            for (size_t i = lane; i < count; i += lanes) { @autoreleasepool {
+                if (!pass) {
+                    [cpu render:graphs[i] toBitmap:ref+i*bytes rowBytes:pitch bounds:frame format:kCIFormatBGRA8 colorSpace:space];
+                    continue;
+                }
+                id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+                id<MTLBuffer> read = pass == 2 ? nil : [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!texture || (pass == 1 && !read.contents) || !cb) continue;
+                [gpu render:graphs[i] toMTLTexture:texture commandBuffer:cb bounds:frame colorSpace:space];
+                if (pass == 1) {
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    if (!blit) continue;
+                    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                        sourceSize:MTLSizeMake(size,size,1) toBuffer:read destinationOffset:0
+                        destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+                    [blit endEncoding];
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) continue;
+                ++completed[i];
+                if (pass == 1) {
+                    // CI bitmap rows start at the top. The texture destination
+                    // starts at the bottom. Use one fixed mapping for every case.
+                    for (int y = 0; y < size; ++y)
+                        memcpy(got+i*bytes+y*pitch, (const uint8_t *)read.contents+(size-1-y)*pitch, pitch);
+                }
+            }}
+        });
+        printf("%s %d icons %dx%d %d queues %.2f ms\n", names[pass], count, size, size, lanes,
+               (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6);
+    }
+    int failures = 0;
+    for (int i = 0; i < count; ++i) {
+        NSRange range = NSMakeRange(i*bytes, bytes);
+        NSData *expected = [reference subdataWithRange:range];
+        rn_diff diff = compare(expected, [output subdataWithRange:range], 3);
+        if (completed[i] != 2 || distinct_values(expected, 16) < 16 || diff.max > 3 || diff.mean > 0.5) {
+            if (!failures) printf("first failed icon %d, max %u mean %.3f over %lu\n", i, diff.max, diff.mean, diff.over);
+            ++failures;
+        }
+    }
+    rn_diff total = compare(reference, output, 3);
+    printf("Icon textures %d/%d, max %u mean %.3f over %lu\n", count-failures, count, total.max, total.mean, total.over);
+    return failures ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -147,9 +265,15 @@ int main(int argc, char **argv) {
         if (argc < 2) { puts("usage: rn_coreimage_test <bundle|system> [case ...]"); return 2; }
         id<MTLDevice> dev = open_device(argv[1]);
         if (!dev) { puts("no device"); return 4; }
+        if (!probe_matches(dev, argv[1])) return 6;
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
 
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (argc == 3 && !strcmp(argv[2], "--icon-batch")) {
+            int result = icon_batch(dev, srgb);
+            CGColorSpaceRelease(srgb);
+            return probe_matches(dev, argv[1]) ? result : 6;
+        }
         CIContext *gpu = [CIContext contextWithMTLDevice:dev options:@{kCIContextCacheIntermediates: @NO}];
         CIContext *reference = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @YES, kCIContextCacheIntermediates: @NO}];
         if (!gpu || !reference) { puts("no CIContext"); return 5; }
@@ -234,7 +358,9 @@ int main(int argc, char **argv) {
                 ran++;
             }
         }
-        printf("Core Image on %s: %d of %d cases %s\n", dev.name.UTF8String, ran - failures, ran, failures || !ran ? "FAILED" : "PASS");
+        printf("Core Image on %s: %d of %d cases passed (%s)\n", dev.name.UTF8String, ran - failures, ran, failures || !ran ? "FAIL" : "PASS");
+        CGColorSpaceRelease(srgb);
+        if (!probe_matches(dev, argv[1])) return 6;
         return failures || !ran ? 1 : 0;
     }
 }
