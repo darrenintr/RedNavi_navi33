@@ -61,7 +61,10 @@ def capture():
     if SCAN not in p4:
         raise ValueError("missing scanout service")
     result = {key: p4[key] for key in IDENTITY if key in p4}
-    result["host_ns"] = time.monotonic_ns()
+    # The macOS system Python 3.9 uses a per-process origin for monotonic_ns.
+    # Before and after are usually captured by separate CLI invocations.
+    result["host_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    result["host_clock"] = "CLOCK_MONOTONIC"
     result["boot_session"] = subprocess.check_output(
         ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=10).strip()
     for group, fields in FIELDS.items():
@@ -101,11 +104,13 @@ def compare(before, after):
         if not valid or a != b:
             resets.append(key)
     elapsed = None
+    if before.get("host_clock") != after.get("host_clock"):
+        resets.append("host_clock")
     if "host_ns" in before or "host_ns" in after:
         a, b = before.get("host_ns"), after.get("host_ns")
         if not unsigned(a) or not unsigned(b) or b <= a:
             resets.append("host_ns")
-        else:
+        elif "host_clock" not in resets:
             elapsed = b - a
 
     def delta(a, b, key, bits, reset_list):

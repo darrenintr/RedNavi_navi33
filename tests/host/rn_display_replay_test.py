@@ -184,8 +184,12 @@ class DisplayReplayTest(unittest.TestCase):
         self.a[replay.SCAN]["inuse_low"] = 123
         raw = plistlib.dumps([self.a])
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                replay.time, "clock_gettime_ns", return_value=901000000) as clock, mock.patch.object(
                 replay.subprocess, "check_output", side_effect=[raw,"test-boot\n",raw]):
             snap = replay.capture()
+        clock.assert_called_once_with(replay.time.CLOCK_MONOTONIC)
+        self.assertEqual(snap["host_ns"], 901000000)
+        self.assertEqual(snap["host_clock"], "CLOCK_MONOTONIC")
         self.assertNotIn("other", snap)
         self.assertNotIn("inuse_low", snap[replay.SCAN])
         self.assertEqual(snap["boot_session"], "test-boot")
@@ -193,6 +197,16 @@ class DisplayReplayTest(unittest.TestCase):
         self.assertEqual(snap[replay.TARGETS]["epoch"], 3)
         self.assertEqual(snap[replay.TARGETS]["awaiting_producer"], 0)
         self.assertEqual(snap[replay.ACCEL[1]], 10)
+
+    def test_mixed_clock_origins_cannot_confirm_native(self):
+        self.b["host_clock"] = "CLOCK_MONOTONIC"
+        self.b[replay.TARGETS]["native_latched"] += 1
+        result = replay.compare(self.a, self.b)
+        self.assertIsNone(result["interval_ns"])
+        self.assertEqual(result["native_latch"], "unknown")
+        self.assertIn("host_clock", result["reset_or_change"])
+        self.a["host_clock"] = self.b["host_clock"]
+        self.assertEqual(replay.compare(self.a, self.b)["native_latch"], "confirmed")
 
     def test_capture_rejects_malformed_registry_group(self):
         self.a[replay.TARGETS] = "not a dictionary"

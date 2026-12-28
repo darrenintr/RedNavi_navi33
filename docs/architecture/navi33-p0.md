@@ -18,6 +18,8 @@
 2. 桌面配方辨識系統 WindowServer 的實際執行檔，才將目標池掛到 Metal 裝置。[傳輸庫](../../RedNaviDisplay/rn_target_transport.c) 優先在 Accel2 開啟控制連線。P4 要求呼叫者是 Accel2 登記的顯示管線任務。Accel2 只為完整、無轉換、深度索引 0、1920×1080、每行 7680 bytes 的 BGRA 平面發出確認。首次看到的目的地走 CPU 路徑。每次呈現都重新檢查平面、IOSurface ID 和解鎖 seed。
 3. 原生 WindowServer 使用標準 `renderCommandEncoderWithDescriptor:`，無須呼叫外置私有介面。第一個編碼器的單一 BGRA8 輸出必須完整清除並儲存。允許以清除實作 DontCare。LOAD、裁切、縮放、解析、轉換、實際啟用 FX 或插幀的裝置不符合資格。若出現額外讀者、其他編碼器或無法直接回寫，先把內容寫回原有紋理，等 GPU 退休再取消租約。
    - 合格幀在同一筆提交把渲染槽直接回寫至匯入的主機頁面一次，每幀 8,294,400 bytes。原有 GPU 鏡像及局部回寫基準失效，下一個讀者等候這一代完成並重新匯入。DCN 掃描同一塊 VRAM，省去 CPU 經 BAR 複製至掃描槽。這不代表所有 PCIe 傳輸都已消除。
+   - 外置適配層 0.0.56 另支援提交時複製最終畫面。符合幾何及格式限制的 LOAD／STORE 或較後的合格繪製輪次會繼續使用原有 IOSurface。最後一個編碼器結束後再向核心申請 HOST_VALID 槽，GPU 把完整紋理複製至該槽，保留一般主機同步和 seed 更新。多一個編碼器或事件會使先前的候選失效。額外讀者、缺乏唯一輸出證據、槽忙或複製失敗都保留主機路徑。不確定 GPU 是否已退休時隔離目標池。
+   - 診斷時在 WindowServer 的 org.rednavi.m2v 日誌比對兩筆 `rn-m2v dcn totals`。passes 和 load 為繪製與載入計數，direct 為第一輪直接請求，candidates、attempts、copies、ready 為提交時複製各階段。ready 僅代表 FINISH 成功。必須另行檢查同一時段 `native_latched` 及 CPU 寫入量。
    - 只有另行實作的合成器能用 `rnFinalEncoder:contract:` 同時保證 `displayOnly`、`noOtherReaders` 和 `unmodifiedOutput`，從而略過主機回寫。WindowServer 不能靠表面名稱或尺寸取得此資格。
 4. 重用 `rn_m2v_target_new` 配置三個可原地繪製的 Private VRAM 目標。[核心登記](../../RedNavi/rn_dcn_target_binding.h) 只從同一任務的唯一工作 VM 查找實際 BO、映射偏移、連續範圍、對齊和所有權。GPU 虛擬位址只用於查詢。核心固定 BO，DCN 僅接收解出的 VRAM 位址。任一目標解除映射、工作連線結束或權限失效會撤銷綁定。
 5. [租約](../../RedNavi/rn_dcn_bound_targets.h) 4 至 6 和 CPU 槽 1 至 3 分開。新 ACQUIRE 請求長度為 48 bytes，lease.reserved 回傳 epoch，FINISH.reserved 必須為零。GPU 完成、實際 IOSurface 解鎖後才交付 READY。Accel2 對上正確 seed 才能呈現。仍在掃描、等待切換、已排定、被較新請求取代但未確認釋放或仍有 GPU 寫入的目標都不能重用。未消費的獨佔輸出也要保留。只有附帶完整主機畫面的 READY 幀可在未消費時被取代。
