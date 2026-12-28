@@ -66,6 +66,12 @@ def accel2_uuid(layer, record):
     if len(rows) != 1:
         raise ValueError(f"expected one Accel2 row, found {len(rows)}")
     match = re.fullmatch(pattern, rows[0].strip())
+    if layer == "auxkc" and not match:
+        # Tahoe prints bundle ID, version, installed path and (UUID).
+        # Do not accept a similarly named kext in a staging directory.
+        bundle = re.escape(str(Path(ACCEL2_DISK).parents[2]))
+        match = re.fullmatch(rf"{name}\s+[0-9]+(?:\.[0-9]+){{2}}\s+{bundle}\s+\(({UUID})\)",
+                             rows[0].strip())
     if not match or not int(match[1].replace("-", ""), 16):
         raise ValueError("missing or invalid Accel2 UUID")
     return match[1].upper()

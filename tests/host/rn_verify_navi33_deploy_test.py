@@ -253,6 +253,21 @@ class Accel2UUIDTest(unittest.TestCase):
             "/Library/KernelCollections/AuxiliaryKernelExtensions.kc", "--show-kext-uuids"])
         self.assertEqual(verifier.verify_accel2(captured), (dict.fromkeys(verifier.UUID_COMMANDS, self.new), []))
 
+    def test_kmutil_release_table_with_extension_path(self):
+        data = self.evidence()
+        row = (f"{verifier.ACCEL2_ID}\t0.0.23\t/Library/Extensions/"
+               f"RedNaviAccel2.kext\t({self.new.lower()})")
+        data["auxkc"]["lines"] = [row]
+        values, errors = verifier.verify_accel2(data, self.new)
+        self.assertEqual(errors, [])
+        self.assertEqual(values["auxkc"], self.new)
+        for bad in (row.replace("/Library", "/tmp/Library"), row[:-1],
+                    row + " extra", row.replace("0.0.23", "staged")):
+            data["auxkc"]["lines"] = [bad]
+            values, errors = verifier.verify_accel2(data)
+            self.assertNotIn("auxkc", values)
+            self.assertTrue(errors)
+
     def test_mixed_versions_and_same_version_rebuild(self):
         mixed = self.evidence(self.old, self.old)
         mixed["loaded"]["lines"][0] = mixed["loaded"]["lines"][0].replace("0.0.22", "0.0.21")
