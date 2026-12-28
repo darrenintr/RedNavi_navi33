@@ -20,6 +20,10 @@ struct BoundTargets {
     RenderTargets pool;
     RenderLease leases[capacity] {};
     uint32_t writingId[capacity] {};
+    // A second coherent snapshot owns a different physical slot. Track the
+    // exact older ticket, even if that slot is later reused for another ID.
+    uint64_t predecessor[capacity] {};
+    uint32_t unordered = 0;
     // Remember published hostless generations independently of the current
     // front. A CPU flip to B does not make the old host pages of A readable.
     struct Published { uint32_t id, seed, rejected; bool waiting, unknown; };
@@ -50,6 +54,7 @@ struct BoundTargets {
     uint32_t coherent = 0, nativeAcquired = 0, nativeReady = 0, nativePresented = 0, nativeLatched = 0;
     uint32_t nativeEvicted = 0, nativeDisplaced = 0, nativeOtherSeed = 0, nativeAbsent = 0;
     uint32_t nativeHeld = 0, nativeCpuBusy = 0, nativeWritingBusy = 0, nativeOverlap = 0;
+    uint32_t nativeFollowers = 0, nativeFollowerLatched = 0, nativeOutOfOrder = 0;
     uint32_t fallbackId = 0;
     struct Generation { uint32_t id, seed; };
     Generation displaced[16] {};
@@ -63,7 +68,10 @@ struct BoundTargets {
         if (surface >= 1 && surface <= 3) blockedCpu |= 1u << surface;
     }
     void latched(uint32_t surface = 0) {
-        if (native(surface)) ++nativeLatched;
+        if (native(surface)) {
+            ++nativeLatched;
+            if (predecessor[surface - first]) ++nativeFollowerLatched;
+        }
         blocked = blockedCpu = 0;
     }
     bool overlaps(uint64_t va, uint64_t length) const {
@@ -137,11 +145,12 @@ struct BoundTargets {
             pins[i] = {};
             leases[i] = {};
             writingId[i] = 0;
+            predecessor[i] = 0;
         }
         for (auto &p : hostless) if (!p.seed && !p.rejected && !p.unknown) p = {};
         // A CPU supersession may still be pending when the control client closes.
         blocked = 0;
-        coherent = 0;
+        coherent = unordered = 0;
         producerTag = 0;
         revoked = awaitingProducer = false;
     }
@@ -157,13 +166,29 @@ struct BoundTargets {
         if (id) for (uint32_t active : writingId) if (active == id) return true;
         return false;
     }
+    // A second commit can arrive before the previous GPU completion
+    // publishes its unlock seed. The six-pin ABI always has host images.
+    // An exclusive writer, a stale binding or a third writer must wait.
+    bool admitsWriter(uint32_t id, bool wideHost, uint64_t *prior = nullptr) const {
+        uint64_t previous = 0;
+        for (unsigned i = 0; i < capacity; ++i) {
+            if (!id || writingId[i] != id) continue;
+            if (!wideHost || !producerTag || revoked || previous || unknownHosts ||
+                !leases[i] || leases[i].generation != epoch || !native(first + i) ||
+                (unordered & bit(first + i))) return false;
+            previous = leases[i].token;
+        }
+        if (prior) *prior = previous;
+        return true;
+    }
     bool begin(const rn_uc_dcn_targets &req, uint32_t front, uint32_t pending, rn_uc_dcn_lease &out,
                const uint64_t *extra = nullptr) {
         const RenderRequest pass {req.iosurface_id, epoch, req.width, req.height, req.pitch,
                                   true, req.format == RN_DCN_TARGET_BGRA8, true, true};
         const bool host = req.reserved == RN_DCN_TARGET_HOST_VALID;
         if (revoked || (!host && (req.reserved || extra)) || !matches(req, extra) || !pass.eligible()) return false;
-        if (writing(req.iosurface_id)) return false;
+        uint64_t prior = 0;
+        if (!admitsWriter(req.iosurface_id, host && extra, &prior)) return false;
         auto *state = entry(req.iosurface_id);
         if ((!host && (!state || state->unknown)) || (state && state->waiting)) { ++refused; return false; }
         uint32_t busy = bit(front) | bit(pending) | blocked | (pool.reservedMask() & ~coherent);
@@ -180,6 +205,9 @@ struct BoundTargets {
             displaced[cursor++ % 16] = old;
         }
         const uint32_t mask = 1u << lease.slot;
+        unordered &= ~mask;
+        predecessor[lease.slot - 1] = prior;
+        if (prior) ++nativeFollowers;
         if (host) {
             coherent |= mask;
             ++nativeAcquired;
@@ -199,12 +227,33 @@ struct BoundTargets {
         RenderLease &lease = leases[f.surface - first];
         if (!lease || lease.token != f.token) return false;
         const bool publish = f.ready && f.seed && valid && !revoked && lease.generation == epoch;
-        const bool accepted = pool.finish(lease, f.seed, publish);
+        // Submission order cannot be inferred across queues. When a
+        // newer READY gets here first, retire both leases normally but
+        // withhold both private images. A valid host image is available
+        // once all writers have retired. ABORT alone publishes no seed.
+        const uint64_t prior = predecessor[f.surface - first];
+        if (publish && prior) {
+            for (unsigned i = 0; i < capacity; ++i) {
+                if (leases[i].token == prior && writingId[i] == writingId[f.surface - first]) {
+                    unordered |= bit(f.surface) | bit(first + i);
+                    ++nativeOutOfOrder;
+                    break;
+                }
+            }
+        }
+        const bool retain = publish && !(unordered & bit(f.surface));
+        const bool accepted = pool.finish(lease, f.seed, retain);
         lease = {};
         uint32_t &id = writingId[f.surface - first];
         if (native(f.surface)) {
             // No hostless entry for a native publication. Even after a mode
             // transition the consumer can present the real IOSurface.
+            if (accepted && publish && !retain) {
+                // FINISH was consumed, not a lost lease. No READY is
+                // counted or left in the queue for the ambiguous pair.
+                id = 0;
+                return true;
+            }
             if (accepted && publish) {
                 ++ready; ++nativeReady;
                 if (unknownHosts) {
@@ -232,7 +281,7 @@ struct BoundTargets {
         return !f.ready || (accepted && publish);
     }
     uint32_t take(uint32_t id, uint32_t seed, bool eligiblePlane = true) {
-        if (!eligiblePlane) return 0;
+        if (!eligiblePlane || writing(id)) return 0;
         const uint32_t slot = pool.observeAndTake(id, seed);
         if (slot && !(coherent & (1u << slot))) entry(id)->waiting = false;
         return slot ? first + slot - 1 : 0;

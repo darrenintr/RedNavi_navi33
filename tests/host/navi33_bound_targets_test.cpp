@@ -279,7 +279,86 @@ static void delayedConsumer(bool wide) {
     assert(!t.plan(95,1,true).surface && t.nativeAbsent == 1);
 }
 
+// WindowServer can commit a second stored pass before the first
+// completion runs. A single displayed plane then carries the second seed.
+static void consecutiveWrites() {
+    BoundTargets base;
+    base.init();
+    base.producerTag = 48;
+    constexpr uint32_t id = 77;
+    rn_uc_dcn_targets r {id,1920,1080,7680,RN_DCN_TARGET_BGRA8,RN_DCN_TARGET_HOST_VALID,{}};
+    uint64_t extra[3] {};
+    for (unsigned i = 0; i < 6; ++i) {
+        const uint64_t va = 0x30000000u + i * 0x800000u;
+        (i < 3 ? r.gpu_va[i] : extra[i-3]) = va;
+        base.pins[i] = {int(i),va,va};
+    }
+    base.pool.observe(id);
+    rn_uc_dcn_lease first {}, next {}, other {};
+    assert(base.begin(r,4,5,first,extra) && first.surface == 6);
+    assert(!base.admitsWriter(id,false));
+    auto stale = base;
+    stale.invalidate();
+    stale.pool.observe(id);
+    assert(!stale.begin(r,4,5,next,extra));
+    stale = base;
+    stale.producerTag = 0;
+    assert(!stale.begin(r,4,5,next,extra));
+    stale = base;
+    stale.supersede(7); stale.supersede(8); stale.supersede(9);
+    assert(!stale.begin(r,4,5,next,extra)); // never overwrite a real writer
+    assert(base.begin(r,4,5,next,extra) && next.surface == 7 && next.token != first.token);
+    assert(!base.begin(r,4,5,other,extra));
+    const rn_uc_dcn_finish a {first.token,6,134,1,0}, b {next.token,7,135,1,0};
+    auto t = base;
+    assert(!t.finish({next.token,6,135,1,0},true));
+    assert(t.finish(a,true) && t.writing(id));
+    assert(!t.plan(id,134,true).hostValid && !t.take(id,134));
+    assert(!t.hostOnly(id,134));
+    assert(t.finish(b,true) && !t.writing(id));
+    assert(!t.plan(id,136,true).surface && t.nativeOtherSeed == 1);
+    assert(t.plan(id,135,true).surface == 7 && !t.take(id,134));
+    assert(!t.nativeFollowerLatched && t.nativeFollowers == 1);
+    t.didPresent(id,135,7);
+    assert(!t.nativeFollowerLatched);
+    t.latched(7);
+    assert(t.nativeFollowerLatched == 1 && t.nativeLatched == 1);
+    assert(t.begin(r,4,5,other,extra));
+    assert(t.finish({other.token,other.surface,136,1,0},true));
+    assert(t.plan(id,136,true).surface == other.surface);
+    t.latched(other.surface);
+    assert(t.nativeFollowerLatched == 1 && t.nativeLatched == 2);
+
+    t = base;
+    assert(t.finish(b,true) && t.nativeOutOfOrder == 1 && !t.nativeReady);
+    assert(!t.plan(id,135,true).hostValid && !t.begin(r,4,5,other,extra));
+    assert(t.finish(a,true) && !t.nativeReady && !t.writing(id));
+    assert(!t.take(id,134) && !t.take(id,135) && t.plan(id,135,true).hostValid);
+    assert(t.begin(r,4,5,other,extra) && t.finish({other.token,other.surface,136,1,0},true));
+    assert(t.take(id,136) == other.surface && t.nativeReady == 1);
+
+    t = base;
+    assert(t.finish({next.token,7,0,0,0},true) && !t.nativeOutOfOrder);
+    assert(t.finish(a,true) && t.take(id,134) == 6);
+    t = base;
+    assert(t.finish({first.token,6,0,0,0},true) && t.finish(b,true));
+    assert(t.take(id,135) == 7 && t.nativeReady == 1);
+    t = base;
+    t.invalidate();
+    assert(!t.finish(a,true) && !t.finish(b,true));
+    assert(!t.nativeReady && !t.writing(id) && !t.take(id,135));
+    t = base;
+    int unpin[6] = {-1,-1,-1,-1,-1,-1};
+    t.disconnect(unpin);
+    assert(t.awaitingProducer && t.revoked && t.writing(id));
+    for (auto n : unpin) assert(n == -1);
+    t.producerDrained(48,unpin);
+    for (unsigned i=0; i<6; ++i) assert(unpin[i] == int(i));
+    assert(!t.writing(id) && !t.nativeReady);
+}
+
 int main() {
+    consecutiveWrites();
     delayedConsumer(false);
     delayedConsumer(true);
     planeEligibility();

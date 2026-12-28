@@ -108,6 +108,7 @@ python3 tools/rn_display_replay.py --require-native /tmp/rn-before.json /tmp/rn-
 2. `pin_misses` 計工作 VM 或 BO 固定失敗。`acquired` 含兩種契約，`native_acquired` 僅含 HOST_VALID。對已通過基本檢查的 HOST_VALID 請求，`native_unobserved` 表示尚無合格觀察，`native_pin_misses` 是該契約的固定失敗，`native_va_mismatches` 表示與已綁定的位址或槽位數不符，`native_blocked` 包含模式、工作中、無空槽及其餘拒絕。跨鎖的固定作業可能跨過取樣邊界。舊版缺欄位不能推成零。另看 `target_state` 的撤銷、等待工作連線、未知主機內容等狀態，這些值會正常下降。
    - 自 P4 0.0.130 起，`native_cpu_busy` 與 `native_writing_busy` 細分 CPU 複製保護與同一目的地寫入中的拒絕。`native_overlap` 計已獲准與 CPU 複製並行的私有槽申請。每次呈現前可能有多次申請。
    - `native_evicted` 計尚未消費就重用的完整鏡像。`native_displaced` 計呈現未命中且相同 ID 和 seed 可在最近 16 筆被取代記錄中對上。餘下的未命中若池內有相同 ID 的其他 seed，計入 `native_other_seed`，否則計入 `native_absent`。`native_held` 計同一目的地仍在寫入而保留上一幀。這些欄位只作診斷，不改動提交資格。舊記錄沒有這些欄位時不補零。
+   - 自 P4 0.0.131 起，`native_followers` 計同一 IOSurface 的第二個在途租約，`native_follower_latched` 只計這些租約實際鎖存的次數，已包含於 `native_latched`。`native_out_of_order` 計第二個租約先交付 READY 而撤下兩份私有影像的次數。兩個同源寫入都完成前不可回讀主機。比較時一併檢查 `native_held`、`native_other_seed`、`native_writing_busy`、`cpu_flips` 和全系統鎖存速率，避免把保留上一幀誤判為減少回退。
 3. `native_ready`、`native_presented`、`native_latched` 依序表示完成並解鎖、提交、確認鎖存。上下游可能跨取樣邊界。系統 `latched`、VBlank、應用回呼或 CPU 寫入下降均不能取代最後一項。
 4. P4 成功 CPU 槽只計 `cpu_written_bytes` 和 `cpu_skipped_bytes`。上述模式兩者之和應等於 `cpu_flips × 8,294,400`。`cpu_repeats` 計已證實重複，`cpu_slot_waits` 計取得槽時的睡眠。Accel2 另列 framebuffer 與已寫入但遭拒的 bytes，首次和每八次才發布。P4 快速路徑最多每 250 ms 發布一次。兩組資料採樣時點不同，不直接相加。
 

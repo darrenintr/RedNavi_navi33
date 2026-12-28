@@ -160,8 +160,20 @@ static void wideBinding() {
     p.rendered.supersede(6);
     assert(get() == kIOReturnSuccess && out.surface == 7 && p.rendered.nativeOverlap == 1);
     const auto saved = out;
-    assert(get() == kIOReturnNotReady && p.rendered.nativeWritingBusy == 1);
+    // Only the bound wide client can overlap the first writer. The CPU
+    // is reading another surface and the first three pins are still busy.
+    IOAccelRedNaviClient other;
+    other.controlOnly = true;
+    assert(p.acquireRenderTarget(&other,r,out,extra) == kIOReturnNotReady);
+    assert(p.acquireRenderTarget(&c,r,out) == kIOReturnNotReady);
+    assert(get() == kIOReturnSuccess && out.surface == 8 && out.token != saved.token);
+    const auto next = out;
+    assert(get() == kIOReturnNotReady && p.rendered.nativeWritingBusy == 2);
     assert(p.rendered.finish({saved.token,7,12,RN_DCN_FINISH_READY,0},true));
+    assert(!p.rendered.plan(21,12,true).hostValid && !p.rendered.take(21,12));
+    assert(p.rendered.finish({next.token,8,13,RN_DCN_FINISH_READY,0},true));
+    assert(p.rendered.plan(21,13,true).surface == 8 && !p.rendered.take(21,12));
+    assert(p.rendered.nativeFollowers == 1 && !p.rendered.nativeOutOfOrder);
     assert(p.cpuWriter.finish(cpu));
     for (auto &b : p.bos) assert(b.extraRefs == 1);
     assert(p.acquireRenderTarget(&c,r,out) == kIOReturnBadArgument);

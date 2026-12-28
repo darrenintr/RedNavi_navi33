@@ -105,7 +105,7 @@ IOReturn RedNaviProbe::acquireRenderTarget(const IOAccelRedNaviClient *client,
             if (nativeRequest) ++rendered.nativeCpuBusy;
             return kIOReturnNotReady;
         }
-        if (rendered.writing(in.iosurface_id)) {
+        if (!rendered.admitsWriter(in.iosurface_id, nativeRequest && extra && renderOwner == client)) {
             if (nativeRequest) ++rendered.nativeWritingBusy;
             return kIOReturnNotReady;
         }

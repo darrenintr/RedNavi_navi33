@@ -12271,7 +12271,8 @@ void RedNaviProbe::publishNavi33Scan() {
                                      "direct_quarantined", "native_unobserved", "native_pin_misses",
                                      "native_va_mismatches", "native_blocked",
                                      "native_evicted", "native_displaced", "native_other_seed", "native_absent",
-                                     "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap"};
+                                     "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap",
+                                     "native_followers", "native_follower_latched", "native_out_of_order"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
@@ -12283,7 +12284,9 @@ void RedNaviProbe::publishNavi33Scan() {
                                    rendered.nativePinMisses, rendered.nativeVaMismatches, rendered.nativeBlocked,
                                    rendered.nativeEvicted, rendered.nativeDisplaced, rendered.nativeOtherSeed,
                                    rendered.nativeAbsent, rendered.nativeHeld, rendered.nativeCpuBusy,
-                                   rendered.nativeWritingBusy, rendered.nativeOverlap};
+                                   rendered.nativeWritingBusy, rendered.nativeOverlap,
+                                   rendered.nativeFollowers, rendered.nativeFollowerLatched,
+                                   rendered.nativeOutOfOrder};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));

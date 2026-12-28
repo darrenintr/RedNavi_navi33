@@ -15,7 +15,8 @@ TARGETS = "navi33-render-targets"
 PACING = "navi33-present-pacing"
 SCAN = "navi33-scan-takeover"
 DETAIL = ("native_evicted", "native_displaced", "native_other_seed", "native_absent",
-          "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap")
+          "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap",
+          "native_followers", "native_follower_latched", "native_out_of_order")
 FIELDS = {
     TARGETS: ("native_planes", "native_requests", "pin_misses", "acquired", "native_acquired",
               "native_unobserved", "native_pin_misses", "native_va_mismatches", "native_blocked",
