@@ -34,7 +34,64 @@ enum class SubmitWaitAction : uint8_t {
 struct PendingEntry {
     uint64_t point;
     uint32_t seq;
+    uint32_t owner; // fence owner for retirement. FIFO selection uses the ring tag in seq.
 };
+
+// Retain the original order and owner of outstanding points. Polling an
+// unchanged timeline must not rewrite the entire pending list.
+template <typename Reached>
+inline uint64_t retireTimeline(PendingEntry *pend, uint32_t &count, uint64_t value, Reached reached) {
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (reached(pend[i].owner, pend[i].seq)) {
+            if (pend[i].point > value) value = pend[i].point;
+        } else {
+            if (keep != i) pend[keep] = pend[i];
+            ++keep;
+        }
+    }
+    count = keep;
+    return value;
+}
+
+namespace detail {
+
+// Keep the fixed prefix array out of the empty and one-output paths.
+template <uint32_t Limit, typename Ref, typename Find, typename Retire>
+__attribute__((noinline))
+bool checkAttachmentPrefix(const Ref *refs, uint32_t count, Find find, Retire retire) {
+    decltype(find(uint32_t{})) resolved[Limit];
+    for (uint32_t i = 0; i < count; ++i) {
+        auto *object = find(refs[i].handle);
+        if (!object) return false;
+        resolved[i] = object;
+        if (refs[i].point == 0) continue;
+        retire(*object);
+        uint32_t extra = 1;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (refs[j].point != 0 && resolved[j] == object) ++extra;
+        }
+        if (object->npend + extra > object->kPendCap) return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+// The caller holds the client and any required share lock throughout this
+// check. Alias handles count against the same object. Retire at each timeline
+// output because the fence can advance during the batch.
+template <uint32_t Limit, typename Ref, typename Find, typename CanAttachOne, typename Retire>
+inline bool canAttachBatch(const Ref *refs, uint32_t count, Find find, CanAttachOne canAttachOne, Retire retire) {
+    static_assert(Limit > 0, "attachment batch must support a single output");
+    if (count <= 1) {
+        if (count == 0) return true;
+        auto *object = find(refs[0].handle);
+        return object && canAttachOne(*object, refs[0].point);
+    }
+    if (count > Limit) return false;
+    return detail::checkAttachmentPrefix<Limit>(refs, count, find, retire);
+}
 
 inline uint32_t seqRing(uint32_t seq) {
     const uint32_t tag = seq >> 30u;

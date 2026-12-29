@@ -843,6 +843,7 @@ test-display-sanitize:
 
 test: test-display-host
 ifeq ($(HOST_OS),Darwin)
+	$(MAKE) -C mesa-bridge check-host
 	$(MAKE) test-panel
 ifeq ($(RN_MTL_BACKEND),m2v)
 	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
@@ -1047,6 +1048,8 @@ endif
 	./build/navi33_gc_queue_bringup_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_queue_hang_policy_test.cpp -o build/rn_queue_hang_policy_test
 	./build/rn_queue_hang_policy_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_client_wait_test.cpp -o build/rn_client_wait_test
+	./build/rn_client_wait_test
 	python3 -m unittest discover -s tests/host -p navi33_queue_hang_gate_test.py
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_pmfw_test.cpp -o build/navi33_p7_pmfw_test
 	./build/navi33_p7_pmfw_test
@@ -1066,6 +1069,8 @@ endif
 	./build/navi33_vm_mux_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_va_ranges_test.cpp -o build/rn_va_ranges_test
 	./build/rn_va_ranges_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_submission_lookup_test.cpp -o build/rn_submission_lookup_test
+	./build/rn_submission_lookup_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_share_test.cpp -o build/rn_share_test
 	./build/rn_share_test
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vram_pool_test.cpp -o build/navi33_vram_pool_test
