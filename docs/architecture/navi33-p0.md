@@ -14,7 +14,7 @@
 
 ### 合成與渲染整合版
 
-[外置 rn-m2v 0.0.73](https://github.com/darrenintr/rn-air2spirv/tree/c4d3c311bec79496903e2577d1028e6ed38957fa/rn-m2v) 使用 metal2vulkan `dd023e0effed020921639f3ac2a0729971b63fd1`。在外置目錄依 README 準備上游後，從驅動目錄執行 `make test RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"`。外置套件包含多區域回寫、單一輸出追蹤和命令內資源重用。內置 Vulkan 後端的頂點和索引綁定由 `make test-metal-pipeline` 另行驗證。
+[外置 rn-m2v 0.0.73](https://github.com/darrenintr/rn-air2spirv/tree/dd602404ba78d474a5fad77340ef6a1eaab3bc6b/rn-m2v) 使用 metal2vulkan `dd023e0effed020921639f3ac2a0729971b63fd1`。在外置目錄依 README 準備上游後，從驅動目錄執行 `make test RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"`。外置套件包含多區域回寫、單一輸出追蹤和命令內資源重用。內置 Vulkan 後端的頂點和索引綁定由 `make test-metal-pipeline` 另行驗證。
 
 本版配對 P4 0.0.133 和 Accel2 0.0.24。P4 若同時宣告 `RN_CAP_DCN_HOST_TARGETS` 和 `RN_CAP_DCN_WIDE_TARGETS`，傳輸庫也支援以 72 位元組請求六個有主機副本的槽（4 至 9）。未協商時仍用 48 位元組的三槽請求。外置適配層亦可在最後一輪合格繪製後將完整畫面複製至租用槽，局部回寫只影響主機副本。每個槽的 FINISH 都必須對上取得時的 token 和 epoch。
 

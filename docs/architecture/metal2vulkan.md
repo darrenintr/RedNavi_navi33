@@ -9,13 +9,13 @@ Keep the complete bundles together with the runtime from their own build.
 ## Source checkout
 
 The adapter is in the `rn-m2v/` directory of the
-[RX 7600 adapter release 0.0.73](https://github.com/darrenintr/rn-air2spirv/tree/c4d3c311bec79496903e2577d1028e6ed38957fa/rn-m2v).
+[RX 7600 adapter release 0.0.73](https://github.com/darrenintr/rn-air2spirv/tree/dd602404ba78d474a5fad77340ef6a1eaab3bc6b/rn-m2v).
 To use a sibling checkout from the RedNavi root, set the adapter path explicitly.
 Use a local steelbrain/metal2vulkan checkout containing the pinned revision.
 
 ```sh
 git clone --single-branch --branch main https://github.com/darrenintr/rn-air2spirv.git ../rn-air2spirv
-git -C ../rn-air2spirv checkout --detach c4d3c311bec79496903e2577d1028e6ed38957fa
+git -C ../rn-air2spirv checkout --detach dd602404ba78d474a5fad77340ef6a1eaab3bc6b
 export RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"
 python3 -I "$RN_M2V_DIR/tools/upstream.py" prepare --source ../metal2vulkan
 make test-m2v
@@ -23,6 +23,34 @@ make test-m2v
 
 If the translator checkout already exists, use the pinned commit above and skip the
 clone. The root Cargo package of rn-air2spirv builds the separate AIR C ABI.
+
+### Portable RX 7600 prerelease
+
+The distribution profile keeps DCN and VCN with the experimental MetalFX
+backend. Prepare the pinned FidelityFX SDK, shader tools, Vulkan headers
+and RADV binary described by the project build recipes. From this checkout
+with the adapter path set as above, run
+
+```sh
+make RN_FW_ASIC=navi33 NAVI33_RLC_AUTOLOAD_UNSAFE=1 NAVI33_NATIVE_DCN=1 \
+  navi33-p4 build/Release/RedNaviFB.kext build/Release/RedNaviAccel2.kext \
+  build/Release/mtl_probe build/Release/rn_smu_metrics
+make fsr314 build/fsr314/RNFXVulkan.o
+RN_M2V_PORTABLE=1 RN_M2V_DCN_TARGETS=1 RN_M2V_INTEGRATED_FX=1 \
+  RN_M2V_SIMULATOR=0 RN_M2V_USER_ICONS=0 \
+  bash tools/rn_m2v_build.sh "$RN_M2V_DIR" "$PWD/build/prerelease-metal" 0
+```
+
+Set `RN_M2V_VK_DIR` and `RN_M2V_LOADER` to the matching RADV directory
+and Vulkan loader before building the bundle. The result is an unsigned
+staging candidate. Keep its source manifest. Each change to the runtime
+signature requires a fresh `RNMetalRuntimeSHA256` in the bundle plist before
+sealing the outer bundle.
+
+Portable builds omit the builder's per-user icon and Simulator registrations.
+Chrome decoder registration is skipped when either shared control file
+(`rednavi-on` or `rednavi-deny`) exists or its status cannot be checked.
+Keep any local policy in place and use a local build to incorporate it.
 
 ## Inputs and outputs
 
