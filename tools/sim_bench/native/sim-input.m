@@ -67,8 +67,35 @@ static void waitUntil(double target) {
     }
 }
 typedef struct { const char *name; CGPoint a, b; double ms; } Action;
+enum { MaxSwipeMS = 5000, StepMS = 20 };
+typedef struct {
+    double due, wake, send, done;
+    const char *status;
+} Move;
+
+// Only serialize after release. Avoid logging or allocating in the send loop.
+static void printMoves(double start, double planned, double downDone, double upSend,
+                       const Move *moves, unsigned n) {
+    printf(",\"planned_ms\":%.6f,\"down_done_ms\":%.6f,\"up_send_ms\":%.6f,\"moves\":[",
+           planned,downDone-start,upSend-start);
+    for (unsigned i=0; i<n; ++i) {
+        const Move *m=&moves[i];
+        printf("%s{\"due_ms\":%.6f,\"wake_ms\":%.6f,\"status\":\"%s\"",
+               i ? "," : "",m->due,m->wake-start,m->status);
+        if (m->send)
+            printf(",\"send_ms\":%.6f,\"done_ms\":%.6f",m->send-start,m->done-start);
+        else
+            printf(",\"send_ms\":null,\"done_ms\":null");
+        putchar('}');
+    }
+    putchar(']');
+}
+
 static BOOL perform(id<Input> client, Action op) {
     BOOL home = !strcmp(op.name, "home"), swipe = !strcmp(op.name, "swipe");
+    Move moves[MaxSwipeMS/StepMS];
+    unsigned recorded = 0;
+    double downDone = 0, upSend = 0;
     double start = nowMS(), epoch = NSDate.date.timeIntervalSince1970;
     unsigned count = 0;
     BOOL ok = YES;
@@ -79,25 +106,35 @@ static BOOL perform(id<Input> client, Action op) {
         count++;
         // Indigo filters moves less than 16 ms apart. Use 20 ms absolute
         // intervals and skip stale samples instead of queueing a burst.
-        unsigned steps = swipe ? (unsigned)floor(op.ms/20) : 1;
+        unsigned steps = swipe ? (unsigned)floor(op.ms/StepMS) : 1;
         double last = nowMS();
+        downDone = last;
         for (unsigned k=1; k<steps && ok && !stop; ++k) {
             double f = (double)k/steps;
             waitUntil(start+op.ms*f);
-            if (stop || nowMS() >= start+op.ms || nowMS()-last < 16.1) continue;
+            if (stop) continue;
+            double wake = nowMS();
+            if (wake >= start+op.ms || nowMS()-last < 16.1) {
+                moves[recorded++] = (Move){op.ms*f,wake,0,0,wake >= start+op.ms ? "late" : "spacing"};
+                continue;
+            }
             p = CGPointMake(op.a.x+(op.b.x-op.a.x)*f, op.a.y+(op.b.y-op.a.y)*f);
             last = nowMS();
             ok = sendPacket(client, touch(&p,NULL,Finger,Drag,0,1,1));
+            moves[recorded++] = (Move){op.ms*f,wake,last,nowMS(),ok ? "sent" : "failed"};
             count++;
         }
         if (ok) waitUntil(start+op.ms);
         if (ok && !stop) p=op.b;
+        if (swipe) upSend = nowMS();
         BOOL released = sendPacket(client, home ? button(Home,Up,InternalButtons) : touch(&p,NULL,Finger,Up,0,1,1));
         ok = ok && released;
         count++;
     }
-    printf("{\"action\":\"%s\",\"epoch_s\":%.6f,\"actual_ms\":%.3f,\"packets\":%u,\"ok\":%s}\n",
+    printf("{\"action\":\"%s\",\"epoch_s\":%.6f,\"actual_ms\":%.3f,\"packets\":%u,\"ok\":%s",
         op.name,epoch,nowMS()-start,count,ok&&!stop ? "true" : "false");
+    if (swipe) printMoves(start,op.ms,downDone,upSend,moves,recorded);
+    puts("}");
     fflush(stdout);
     return ok && !stop;
 }
@@ -137,7 +174,7 @@ int main(int argc,char **argv) {
         if (!number(argv[i++],0,1,&op->a.x) || !number(argv[i++],0,1,&op->a.y)) return usage();
         op->b=op->a;
         if (swipe && (!number(argv[i++],0,1,&op->b.x) || !number(argv[i++],0,1,&op->b.y) ||
-                      !number(argv[i++],60,5000,&op->ms))) return usage();
+                      !number(argv[i++],60,MaxSwipeMS,&op->ms))) return usage();
     }
     if (!loadAPI()) { fprintf(stderr,"Unsupported SimulatorKit API\n"); return 69; }
     signal(SIGINT,interrupt); signal(SIGTERM,interrupt);

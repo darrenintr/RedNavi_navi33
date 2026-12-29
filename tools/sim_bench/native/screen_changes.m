@@ -18,6 +18,43 @@ static BOOL push(Series *s, uint64_t t) {
     return YES;
 }
 
+// The run loop can wake promptly, then block checking the device or surface.
+// Track actual seed read intervals separately. Keep only holes larger than
+// half a nominal 60 Hz frame (rounded down), with room for the final overrun.
+enum { MaxSeconds=120, GapMS=8, MaxGaps=MaxSeconds*1000/GapMS+1 };
+typedef struct {
+    uint64_t last, peak;
+    unsigned n;
+    struct { uint64_t begin, end; } gaps[MaxGaps];
+} PollTimes;
+static PollTimes wakes, reads;
+static void recordPoll(PollTimes *p, uint64_t t) {
+    uint64_t delta=t-p->last;
+    if(delta>p->peak)p->peak=delta;
+    if(delta>GapMS*NSEC_PER_MSEC && p->n<MaxGaps) {
+        p->gaps[p->n].begin=p->last;
+        p->gaps[p->n++].end=t;
+    }
+    p->last=t;
+}
+static NSArray *pollGaps(const PollTimes *p, uint64_t start) {
+    NSMutableArray *out=[NSMutableArray arrayWithCapacity:p->n];
+    for(unsigned i=0;i<p->n;i++){
+        [out addObject:@[@(ms(p->gaps[i].begin-start)),@(ms(p->gaps[i].end-start))]];
+    }
+    return out;
+}
+static BOOL checkPollTimes(void) {
+    uint64_t start=123456789;
+    wakes.last=start;
+    recordPoll(&wakes,start+GapMS*NSEC_PER_MSEC);
+    recordPoll(&wakes,start+(GapMS+32)*NSEC_PER_MSEC);
+    recordPoll(&wakes,start+(GapMS+33)*NSEC_PER_MSEC);
+    recordPoll(&wakes,start+(GapMS+42)*NSEC_PER_MSEC);
+    NSArray *expected=@[@[@(GapMS),@(GapMS+32)],@[@(GapMS+33),@(GapMS+42)]];
+    return wakes.peak==32*NSEC_PER_MSEC && [pollGaps(&wakes,start) isEqual:expected];
+}
+
 enum { Side=40 };
 typedef struct {
     size_t offsets[Side*Side], bpp;
@@ -76,13 +113,14 @@ static NSDictionary *stats(Series *s,uint64_t start){
 int main(int argc,char **argv){@autoreleasepool{
     if(argc==2 && !strcmp(argv[1],"--check")){
         if(!loadCore())return 2;
+        if(!checkPollTimes()){fprintf(stderr,"Offline polling check failed\n");return 2;}
         puts("Offline CoreSimulator API check passed. No device lookup or LCD access.");
         return 0;
     }
     NSUUID *key=argc==4 && !strcmp(argv[1],"--udid") ? requestedDevice(argv[2]) : nil;
     char *end=NULL;
     double seconds=key ? strtod(argv[3],&end) : 0;
-    if(!key || *end || !(seconds>=.5 && seconds<=120)){
+    if(!key || *end || !(seconds>=.5 && seconds<=MaxSeconds)){
         fprintf(stderr,"usage: screen_changes --check | --udid BENCH_UUID seconds (0.5 to 120)\n");
         return 2;
     }
@@ -100,7 +138,8 @@ int main(int argc,char **argv){@autoreleasepool{
     Grid grid={0};
     if(!layout(&grid,ref)){fprintf(stderr,"Unsupported dedicated LCD layout\n");return 2;}
     uint32_t seed=IOSurfaceGetSeed(ref);
-    uint64_t polls=0, peak=0, start=stamp();
+    uint64_t polls=0, start=stamp();
+    reads.last=start;
     double epoch=[NSDate date].timeIntervalSince1970;
     __block BOOL running=YES;
     NSUUID *token=NSUUID.UUID;
@@ -109,15 +148,15 @@ int main(int argc,char **argv){@autoreleasepool{
         if(running)push(&damage,stamp());
         os_unfair_lock_unlock(&guard);
     }];
-    uint64_t previous=stamp(), nextCheck=previous+250000000, stop=start+(uint64_t)(seconds*1e9);
+    wakes.last=stamp();
+    uint64_t nextCheck=wakes.last+250000000, stop=start+(uint64_t)(seconds*1e9);
     unsigned swaps=0, attemptsLeft=2;
     BOOL lost=NO;
     fprintf(stderr,"READY %.6f\n",epoch);fflush(stderr);
-    while(previous<stop){@autoreleasepool{
+    while(wakes.last<stop){@autoreleasepool{
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.001]];
         uint64_t t=stamp(); polls++;
-        if(t-previous>peak)peak=t-previous;
-        previous=t;
+        recordPoll(&wakes,t);
         BOOL swapped=NO;
         if(t>=nextCheck){
             id fresh=[lcd framebufferSurface];
@@ -130,9 +169,10 @@ int main(int argc,char **argv){@autoreleasepool{
             nextCheck=t+250000000;
         }
         uint32_t now=IOSurfaceGetSeed(ref);
+        recordPoll(&reads,stamp());
         if(swapped || now!=seed){
             if(attemptsLeft)grid.skipped++;
-            seed=now;push(&changes,stamp());attemptsLeft=2;
+            seed=now;push(&changes,reads.last);attemptsLeft=2;
         }
         if(attemptsLeft){
             uint64_t began=stamp();
@@ -146,9 +186,12 @@ int main(int argc,char **argv){@autoreleasepool{
     os_unfair_lock_lock(&guard);running=NO;os_unfair_lock_unlock(&guard);
     [lcd unregisterDamageRectanglesCallbackWithUUID:token];
     if(attemptsLeft)grid.skipped++;
-    const BOOL valid=changes.n<capacity && damage.n<capacity && fingerprints.n<capacity && repeats.n<capacity;
-    NSDictionary *result=@{@"start_epoch_s":@(epoch),@"duration_ms":@(ms(previous-start)),@"polls":@(polls),
-        @"max_poll_ms":@(ms(peak)),@"surface_swaps":@(swaps),@"truncated":@((BOOL)!valid),
+    const BOOL valid=changes.n<capacity && damage.n<capacity && fingerprints.n<capacity && repeats.n<capacity &&
+        reads.n<MaxGaps && wakes.n<MaxGaps;
+    NSDictionary *result=@{@"start_epoch_s":@(epoch),@"duration_ms":@(ms(wakes.last-start)),@"polls":@(polls),
+        @"max_poll_ms":@(ms(wakes.peak)),@"surface_swaps":@(swaps),@"truncated":@((BOOL)!valid),
+        @"poll_gap_threshold_ms":@(GapMS),@"poll_gaps_ms":pollGaps(&wakes,start),
+        @"max_seed_poll_ms":@(ms(reads.peak)),@"seed_poll_gaps_ms":pollGaps(&reads,start),
         @"damage":stats(&damage,start),@"seed":stats(&changes,start),
         @"fingerprint":stats(&fingerprints,start),@"duplicates":stats(&repeats,start),
         @"grid":@{@"side":@(Side),@"samples":@(grid.samples),@"attempts":@(grid.probes),

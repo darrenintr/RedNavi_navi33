@@ -14,7 +14,11 @@ out=build/sim-bench-native
 tools/sim_bench/native/build.sh "$out"
 "$out/screen_changes" --check
 "$out/sim-input" --check
+python3 -B tools/sim_bench/native/check_timing.py "$out"
 ```
+
+The Python check runs both offline checks and validates the swipe JSON.
+The LCD check also exercises the polling threshold with synthetic timestamps.
 
 Both live commands require an explicit UDID for an already booted iPhone 16e
 with one matching 1170 × 2532 LCD. Neither starts a simulator or launches
@@ -44,6 +48,101 @@ undetected. No pixels, images or digests are saved. Check `grid.skipped`,
 `max_poll_ms`, `truncated` and exit status before comparing runs. These
 timestamps describe simulator output and cannot measure physical display
 refresh or confirm that a frame reached the monitor.
+
+Each swipe adds `planned_ms`, `down_done_ms`, `up_send_ms` and `moves`.
+Times use milliseconds from the action start. Each move records its target
+(`due_ms`), wake time (`wake_ms`), packet construction start (`send_ms`) and
+helper return (`done_ms`). The last two are null for skipped moves. The
+status is `sent`, `failed`, `spacing` (16.1 ms guard) or `late` (past
+release time). Completion reports the host HID call only. In offline
+checks packets are freed locally. Serialization happens after release.
+
+`poll_gaps_ms` lists [begin, end] times for run-loop wake intervals longer
+than `poll_gap_threshold_ms` (8 ms). `seed_poll_gaps_ms` and
+`max_seed_poll_ms` measure the intervals between actual seed reads, which
+include time checking the device and surface. Both arrays use milliseconds
+from LCD start. Flag any overlap with a suspected stall before attributing
+an unchanged grid to rendering. An observation gap can hide updates.
+
+To correlate each swipe with the observed LCD stream, run
+
+```sh
+python3 -B tools/sim_bench/native/swipes.py lcd.json input.jsonl >swipes.json
+python3 -B tools/sim_bench/native/test_swipes.py
+```
+
+The report keeps initial delay, gaps between changed samples, the interval
+up to release and entirely unchanged swipes separate. Each interval over
+25 ms includes repeated samples, damage callbacks, sent moves and overlap
+with recorded seed polling gaps. Older traces lack some fields and return
+null for unknown counts. Check time alignment and foreground app readiness
+separately. The first changed grid may reflect an unrelated animation.
+
+`across_release` reports the whole interval from the last changed grid
+during the drag to the next change after lift-off. It is null without both
+endpoints, if the next action intervenes, or when there is no change within
+130 ms after release. The interval overlaps the held-touch measurement.
+Never add them together. A gap across first presentation also needs the
+app's launch and drag signposts to distinguish startup from scrolling.
+
+## Optional widget startup experiment
+
+Start with a shut down iOS simulator. The launcher opens Simulator and
+leaves the device booted. Use one command per boot. The second version
+asks the guest to start `chronod` as soon as `simctl boot` returns, in
+parallel with opening the window and monitoring startup.
+The third version schedules the request from the start of the boot command.
+
+```sh
+python3 -B tools/sim_bench/native/boot_ui.py --udid "$udid"
+python3 -B tools/sim_bench/native/boot_ui.py --udid "$udid" --early-widgets
+python3 -B tools/sim_bench/native/boot_ui.py --udid "$udid" --widgets-at-ms 620
+```
+
+The request uses the guest's foreground launchd domain without restarting
+a running service. A missing service or timeout falls back to on-demand
+launch. This only affects the selected boot. It leaves caches, accessibility
+settings and task priorities alone. Cache isolation for a cold run is a
+separate operation.
+
+The last output line reports elapsed time through bootstatus. A returned
+PID alone cannot establish an earlier start. In the simulator log, compare
+the time of the chronod spawn against SpringBoard's first synchronous
+widget request and the first extension list. Check the extension count
+and the time since boot as well as the duration of the wait. A delayed
+request can shorten that wait without improving readiness.
+
+The 620 ms offset is a measurement on one Intel host. A different host
+may still be starting the guest at that point. The launcher sends a single
+request, cancels a pending timer on boot failure or completion and logs
+`widget_request_ms` separately from the guest PID. An unavailable service
+uses the usual on-demand path. Check the guest's actual spawn timestamp.
+
+On an RX 7600 with 0.0.71 and iOS 26.5, three cold boots per mode gave
+a median synchronous wait of 3.866 s with normal startup and 3.278 s
+with early startup. Median boot time increased from 13.186 s to 14.212 s.
+Early startup stays off by default. Measure the first Home screen swipe
+and the first Settings drag separately from startup.
+
+## Check concurrent wallpaper descriptor reloads
+
+After the measurement, export the guest log for a single boot. Keep the
+original timestamps and process IDs. Use local times with the date.
+
+```sh
+archive="$HOME/Library/Developer/CoreSimulator/Devices/$udid/data/var/db/diagnostics"
+/usr/bin/log show --directory "$archive" --start "$start" --end "$end" \
+  --style ndjson --info --debug \
+  --predicate 'process == "PosterBoard" AND category == "ReloadDescriptors"' >poster.ndjson
+python3 -B tools/sim_bench/native/poster_reload.py poster.ndjson
+```
+
+The default target is the Pride wallpaper extension. The report pairs each
+operation within a PosterBoard PID and counts new requests while another
+is active. Exit 0 requires complete successful pairs, 1 indicates a failed
+reload and 2 indicates missing or invalid evidence. Check the extension's
+crash report against the simulator's UDID and the capture time separately.
+Two requests can overlap and both succeed.
 
 ## Calendar snapshot regression
 
