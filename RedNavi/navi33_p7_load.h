@@ -72,12 +72,11 @@ struct Submission : StepStatus {
     uint32_t fenceBefore = 0, polls = 0;
 
     void finish(const uint32_t (&response)[4], uint32_t expected) {
-        if (!responseValid) return;
-        status = response[0];
-        fwAddrLo = response[2];
-        fwAddrHi = response[3];
-        accepted = fenceOk && status == 0 && fenceExpected == expected &&
-                   fenceObserved == expected;
+        status = responseValid ? response[0] : UINT32_MAX;
+        fwAddrLo = responseValid ? response[2] : 0;
+        fwAddrHi = responseValid ? response[3] : 0;
+        accepted = responseValid && fenceOk && status == 0 &&
+                   fenceExpected == expected && fenceObserved == expected;
     }
 };
 

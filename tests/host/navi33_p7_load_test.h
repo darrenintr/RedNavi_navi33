@@ -37,7 +37,7 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     auto prepare = [&](uint32_t requested, bool optIn, bool mayLoad, bool expanded, bool quarantine) {
         return fw::prepare<Input>(staging, steps, image, requested, optIn, mayLoad, expanded, quarantine);
     };
-    const auto ready = prepare(n + 2, true, true, true, false);
+    const auto ready = prepare(n + 2, true, n == 5, n >= 13, false);
     const auto result = inspect(ready);
     assert(result.error == Error::Ok && result.mayLoad);
     assert(result.words[0] == 0x00103000u && result.words[1] == 0x00007fffu);
@@ -55,9 +55,15 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     };
     auto prerequisite = [&](unsigned index, auto field, Error why) {
         rejectField(field, false, why);
+        const auto saved = steps[index];
         steps[index].accepted = false;
         rejects(prepare(n + 2, true, true, true, false), why);
-        steps[index].accepted = true;
+        if (index == n - 1) {
+            // A missing predecessor also has bad fences and no valid response.
+            steps[index] = {};
+            rejects(prepare(n + 2, true, true, true, false), why);
+        }
+        steps[index] = saved;
     };
     rejects(prepare(n + 1, true, true, true, false), Error::Disabled);
     rejects(prepare(n + 2, false, true, true, false), Error::NoExplicitOptIn);
@@ -122,10 +128,16 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     rejectField(&Input::firmwareIpMajor, 10, Error::FirmwareTargetMismatch);
     rejectField(&Input::firmwareIpMinor, 1, Error::FirmwareTargetMismatch);
     rejectField(&Input::firmwareIpRevision, 3, Error::FirmwareTargetMismatch);
-    for (auto size : {0u, 8193u, 90977u, bytes + 1})
+    // RLC, IMU and MES track presence per payload, even with a shared source.
+    const uint8_t data[4]{};
+    const auto empty = n < 18 ? fw::image(image.source, data, 0) : fw::payload(image.source, data, 0);
+    assert(empty.data == data && empty.size == sizeof(data) && !empty.bytes);
+    rejects(fw::prepare<Input>(staging, steps, empty, n + 2, true, true, true, false),
+            n < 18 ? Error::EmptyFirmware : Error::FirmwareMissing);
+    for (auto size : {0u, 8193u, 90977u, bytes + 1, capacity + 1})
         rejectField(&Input::firmwareBytes, size, Error::EmptyFirmware);
     rejectField(&Input::firmwareBytes, 1ull << 32, Error::EmptyFirmware);
-    for (auto size : {4096u, 8192u, 65536u, 131072u, 262144u})
+    for (auto size : {0u, 4096u, 8192u, 65536u, 131072u, 262144u})
         if (size < bytes) rejectField(&Input::stageBytes, size, Error::StageTooSmall);
     rejectField(&Input::stageBytes, (1u << 20) + 1, Error::StageTooLarge);
     rejectField(&Input::stageBytes, (1u << 20) + 4096, Error::StageTooLarge);
@@ -139,6 +151,15 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     --exact.gartEnd;
     rejects(exact, Error::InvalidStageAddress);
 
+    // A full 1 MiB fits exactly at the top of the inclusive GART range.
+    exact.stageBytes = exact.firmwareBytes = 1u << 20;
+    exact.gartStart = exact.stageGpuVa = UINT64_MAX - exact.stageBytes + 1;
+    exact.gartEnd = UINT64_MAX;
+    const auto top = inspect(exact);
+    assert(top.mayLoad && top.words[0] == 0xfff00000u && top.words[1] == UINT32_MAX);
+    exact.stageGpuVa += 4096;
+    rejects(exact, Error::InvalidStageAddress);
+
     uint32_t response[] = {0, 0, 123, 456};
     fw::Submission tx{};
     tx.fenceOk = true;
@@ -150,6 +171,11 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     assert(!tx.accepted);
     tx.finish(response, prior + 1);
     assert(tx.accepted && tx.fwAddrLo == 123 && tx.fwAddrHi == 456);
+    // A retry without a valid response must not inherit the last completion.
+    tx.responseValid = false;
+    tx.finish(response, prior + 1);
+    assert(!tx.accepted && tx.status == UINT32_MAX && !tx.fwAddrLo && !tx.fwAddrHi);
+    tx.responseValid = true;
     tx.fenceOk = false;
     tx.finish(response, prior + 1);
     assert(!tx.accepted);
@@ -160,5 +186,5 @@ static void checkFirmwareLoad(uint32_t type, uint32_t prior, uint32_t bytes, uin
     ++tx.fenceObserved;
     response[0] = 42;
     tx.finish(response, prior + 1);
-    assert(!tx.accepted && tx.status == 42);
+    assert(!tx.accepted && tx.status == 42 && tx.fwAddrLo == 123 && tx.fwAddrHi == 456);
 }

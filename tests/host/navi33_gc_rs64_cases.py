@@ -43,26 +43,37 @@ class RS64Cases:
         self.assertEqual(image["data"], b"\x45" * 139264)
         self.assertEqual((image["start_lo"], image["start_hi"]), (12288, 458752))
 
-    def check_refused(self, name):
+    def check_refused(self, name, reason):
         with tempfile.TemporaryDirectory() as td:
             src, dst = Path(td) / name, Path(td) / "out.h"
             src.write_bytes(self.source)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, reason):
                 self.gen.generate(src, dst)
             self.assertFalse(dst.exists())
 
     def test_reject_unpinned_source_even_matching_filename(self):
-        self.check_refused(self.gen.TARGET_BASENAME)
+        self.check_refused(self.gen.TARGET_BASENAME, "source Git blob")
 
     def test_wrong_filename(self):
-        self.check_refused(f"gc_11_0_3_{self.engine}.bin")
+        self.check_refused(f"gc_11_0_3_{self.engine}.bin", "wrong firmware basename")
 
     def test_codegen_with_synthetic_opt_in_test_override(self):
         digest = self.gen.git_blob_sha1(self.source)
-        with tempfile.TemporaryDirectory() as td, patch.object(self.gen, "REVIEWED_GIT_BLOB_SHA1", digest):
+        with tempfile.TemporaryDirectory() as td:
             src, dst = Path(td) / self.gen.TARGET_BASENAME, Path(td) / "out.h"
+            # Reach layout validation with a synthetic pin, then retry at the same path.
+            bad = bytearray(self.source)
+            struct.pack_into("<I", bad, 36, self.code_size - 1)
+            src.write_bytes(bad)
+            dst.write_text("previous")
+            with patch.object(self.gen, "REVIEWED_GIT_BLOB_SHA1", self.gen.git_blob_sha1(bad)):
+                with self.assertRaisesRegex(ValueError, "unaligned"):
+                    self.gen.generate(src, dst)
+            self.assertEqual(dst.read_text(), "previous")
+
             src.write_bytes(self.source)
-            self.gen.generate(src, dst)
+            with patch.object(self.gen, "REVIEWED_GIT_BLOB_SHA1", digest):
+                self.gen.generate(src, dst)
             output = dst.read_text()
         prefix = "kRNNavi33Gc" + self.engine.capitalize()
         self.assertIn(f"RN_NAVI33_GC_{self.engine.upper()}_FW_SOURCE_VERIFIED 1", output)
@@ -94,6 +105,25 @@ class RS64Cases:
     def test_truncated_rejected(self):
         with self.assertRaises(ValueError):
             self.gen.parse_image(self.source[:-1])
+
+    def test_segment_limits(self):
+        # Move the split without overlapping or exceeding the source. ME hits
+        # its DMA limit first. PFP and MEC must leave the other segment a word.
+        total = len(self.source) - 256
+        largest = min(self.limit, total - 4)
+        for size in (largest, largest + 4):
+            for code in (size, total - size):
+                data = total - code
+                with self.subTest(code=code, data=data):
+                    image = bytearray(self.source)
+                    struct.pack_into("<4I", image, 36, code, 256, data, 256 + code)
+                    if size == largest:
+                        parsed = self.gen.parse_image(image)
+                        self.assertEqual((parsed["code_bytes"], parsed["data_bytes"]), (code, data))
+                    else:
+                        reason = "staging budget" if size > self.limit else "zero"
+                        with self.assertRaisesRegex(ValueError, reason):
+                            self.gen.parse_image(image)
 
     def test_excessive_code_rejected(self):
         self.check_invalid_field(36, self.limit + 4096)
