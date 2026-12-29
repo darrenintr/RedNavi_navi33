@@ -179,10 +179,12 @@ struct rn_uc_dcn_acquire {
 };
 // Optional second exact input size for RN_UC_DCN_ACQUIRE. Only the verified
 // compositor may offer private linear VRAM targets from its own GPU VM.
-// The returned surface numbers 4..6 are opaque leases, never BO handles.
+// The returned surface numbers 4..6 (4..9 with the extended request) are opaque leases, never BO handles.
 // They are not valid RN_UC_PRESENT or RN_BO_SCANOUT indices.
 #define RN_CAP_DCN_TARGETS 4096u
 #define RN_CAP_DCN_HOST_TARGETS 8192u // accepts the coherent variant on the control connection
+#define RN_CAP_DCN_WIDE_TARGETS 16384u // coherent 72-byte input, six private destinations
+#define RN_DCN_TARGET_COUNT 6u
 #define RN_DCN_TARGET_HOST_VALID 1u   // targets.reserved: READY always has a complete host image
 #define RN_DCN_TARGET_BGRA8 0x42475241u
 #define RN_DCN_TARGET_FIRST 4u
@@ -190,6 +192,10 @@ struct rn_uc_dcn_targets {
     uint32_t iosurface_id, width, height, pitch;
     uint32_t format, reserved;
     uint64_t gpu_va[3];
+};
+struct rn_uc_dcn_wide_targets {
+    struct rn_uc_dcn_targets base;
+    uint64_t extra_va[3];
 };
 struct rn_uc_dcn_lease {
     uint64_t token;
