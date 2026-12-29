@@ -102,7 +102,7 @@ AREA_RULES = [
     (r"^navi33_shared_surface|^rn_share", "resource-lifetime"),
     (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_desktop_admission|^rn_pr_evidence|^rn_upstream_intake|^rn_test_admission|^rn_gpu_client_policy|^rn_admission", "admission"),
     (r"^rn_queue_hang_policy|^navi33_hang_recovery", "sync"),
-    (r"^rn_vk_video", "video"),
+    (r"^rn_vk_video|^rn_gva_bitstream", "video"),
     (r"^compat", "kernel-bringup"),
     (r"^asic|^navi33_m4_asic|^navi33_mmhub302|^navi33_facts|^navi33_dev_info|^navi33_address_spaces", "kernel-bringup"),
     (r"^navi33_p|^navi33_bootstrap|^navi33_runtime|^navi33_linux_boot_parity|^navi33_rlc|^navi33_mp1|^mes_", "kernel-bringup"),
