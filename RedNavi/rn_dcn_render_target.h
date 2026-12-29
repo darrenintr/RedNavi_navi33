@@ -55,10 +55,11 @@ public:
     uint32_t observeAndTake(uint32_t id, uint32_t seed) { return queue.take(id, seed); }
 
     // Empty lease means encode the original IOSurface render pass unchanged.
-    RenderLease begin(const RenderRequest &r, uint32_t displayBusy) {
+    RenderLease begin(const RenderRequest &r, uint32_t displayBusy, Publication *displaced = nullptr) {
+        if (displaced) *displaced = {};
         if (!r.eligible() || r.generation != generation) return {};
         uint64_t token = 0;
-        const uint32_t slot = queue.acquire(r.id, displayBusy | ~allowed, token);
+        const uint32_t slot = queue.acquire(r.id, displayBusy | ~allowed, token, displaced);
         if (!slot) return {};
         writing |= 1u << slot;
         return {slot, generation, token};

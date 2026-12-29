@@ -27,7 +27,12 @@ struct BoundTargets {
     // Remember published hostless generations independently of the current
     // front. A CPU flip to B does not make the old host pages of A readable.
     struct Published { uint32_t id, seed, rejected; bool waiting, unknown; };
-    Published hostless[32] {};
+    static constexpr unsigned maxHostless = 32;
+    Published hostless[maxHostless] {};
+    // Only successful exclusive leases grow this prefix. A host-backed
+    // desktop that never issued one has no stale generations to search.
+    // The prefix may contain holes and survives mode changes and close.
+    unsigned hostlessEnd = 0;
     uint32_t unknownHosts = 0;
     uint32_t producerTag = 0; // unique work connection at pin time, not the control client
     bool awaitingProducer = false;
@@ -35,11 +40,13 @@ struct BoundTargets {
     // because B was updated often. Exhaustion means ordinary host rendering.
     Published *entry(uint32_t id) {
         Published *empty = nullptr;
-        for (auto &p : hostless) {
+        for (unsigned i = 0; i < hostlessEnd; ++i) {
+            auto &p = hostless[i];
             if (p.id == id) return &p;
             if (!p.id && !empty) empty = &p;
         }
-        return empty;
+        if (empty || hostlessEnd == maxHostless) return empty;
+        return &hostless[hostlessEnd];
     }
     uint32_t epoch = 1;
     uint32_t blocked = 0; // submitted and superseded before latch confirmation
@@ -56,8 +63,7 @@ struct BoundTargets {
     uint32_t nativeHeld = 0, nativeCpuBusy = 0, nativeWritingBusy = 0, nativeOverlap = 0;
     uint32_t nativeFollowers = 0, nativeFollowerLatched = 0, nativeOutOfOrder = 0;
     uint32_t fallbackId = 0;
-    struct Generation { uint32_t id, seed; };
-    Generation displaced[16] {};
+    Publication displaced[16] {};
     unsigned cursor = 0;
     bool native(uint32_t s) const { return (coherent & bit(s)) != 0; }
 
@@ -194,12 +200,9 @@ struct BoundTargets {
         uint32_t busy = bit(front) | bit(pending) | blocked | (pool.reservedMask() & ~coherent);
         for (unsigned i = 0; i < capacity; ++i) if (leases[i]) busy |= 2u << i;
         if (!extra) busy |= ~busyMask(1,2,3);
-        Generation previous[capacity] {};
-        for (unsigned i = 0; i < capacity; ++i)
-            pool.completed(i + 1, previous[i].id, previous[i].seed);
-        auto lease = pool.begin(pass, busy);
+        Publication old {};
+        auto lease = pool.begin(pass, busy, &old);
         if (!lease) { ++refused; return false; }
-        const auto old = previous[lease.slot - 1];
         if (old.id) {
             ++nativeEvicted;
             displaced[cursor++ % 16] = old;
@@ -213,6 +216,7 @@ struct BoundTargets {
             ++nativeAcquired;
         } else {
             coherent &= ~mask;
+            if (state == hostless + hostlessEnd) ++hostlessEnd;
             state->id = req.iosurface_id;
         }
         leases[lease.slot - 1] = lease;
@@ -294,16 +298,20 @@ struct BoundTargets {
     bool hostStale(uint32_t id, uint32_t seed) const {
         // A missing seed cannot prove a new host generation after a
         // display-only write. Retain the old frame until a real unlock.
-        if (id)
-            for (const auto &p : hostless)
-                if (id == p.id && (p.unknown || !seed || seed == p.seed || seed == p.rejected)) return true;
+        if (id) for (unsigned i = 0; i < hostlessEnd; ++i) {
+            const auto &p = hostless[i];
+            if (id == p.id && (p.unknown || !seed || seed == p.seed || seed == p.rejected)) return true;
+        }
         return false;
     }
     bool repeated(uint32_t id, uint32_t seed, uint32_t actual) const {
         if (!target(actual) || actual != lastSurface || !id || id != lastId || seed != lastSeed) return false;
         if (writing(id)) return false;
         if (native(actual)) return true;
-        for (const auto &p : hostless) if (p.id == id) return p.seed == seed && !p.waiting;
+        for (unsigned i = 0; i < hostlessEnd; ++i) {
+            const auto &p = hostless[i];
+            if (p.id == id) return p.seed == seed && !p.waiting;
+        }
         return false;
     }
     struct Presentation {
@@ -333,7 +341,7 @@ struct BoundTargets {
             lost = true;
         }
         for (unsigned i = 1; i <= capacity; ++i) {
-            Generation g {};
+            Publication g {};
             if (pool.completed(i, g.id, g.seed) && g.id == id) different = true;
         }
         if (lost) ++nativeDisplaced;

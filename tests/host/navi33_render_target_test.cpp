@@ -6,7 +6,36 @@
 
 using namespace rn_dcn_scanout;
 
+static void displacementReport() {
+    RenderTargets pool;
+    const uint32_t all = busyMask(1,2,3);
+    assert(pool.configure(7, all, 0));
+    RenderRequest r {8,7,1920,1080,7680,true,true,true,true};
+    Publication old {9,99};
+    assert(!pool.begin(r,0,&old) && !old.id && !old.seed);
+    for (uint32_t i = 1; i <= 3; ++i) {
+        r.id = 7 + i;
+        pool.observe(r.id);
+        auto lease = pool.begin(r,0,&old);
+        assert(lease.slot == i && !old.id && !old.seed);
+        assert(pool.finish(lease,30+i,true));
+    }
+    // Skip the oldest publication while the display still owns it.
+    auto replace = pool.begin(r,busyMask(1,0),&old);
+    assert(replace.slot == 2 && old.id == 9 && old.seed == 32);
+    assert(!pool.begin(r,busyMask(1,3),&old) && !old.id && !old.seed);
+    assert(pool.finish(replace,0,false));
+    auto empty = pool.begin(r,0,&old);
+    assert(empty.slot == 2 && !old.id && !old.seed);
+    assert(pool.take(8,31) == 1 && pool.take(10,33) == 3);
+    assert(pool.finish(empty,0,false));
+    ++r.generation;
+    old = {12,34};
+    assert(!pool.begin(r,0,&old) && !old.id && !old.seed);
+}
+
 int main() {
+    displacementReport();
     RenderTargets pool;
     const uint32_t all = busyMask(1, 2, 3);
     const RenderRequest pass {7, 42, 1920, 1080, 7680, true, true, true, true};

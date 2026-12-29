@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <thread> // Linux system types precede the DRM UAPI integer aliases.
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include "rn_dcn_bound_targets.h"
 
 using namespace rn_dcn_scanout;
@@ -357,7 +359,93 @@ static void consecutiveWrites() {
     assert(!t.writing(id) && !t.nativeReady);
 }
 
-int main() {
+static void exclusiveHistory(BoundTargets t, rn_uc_dcn_targets r) {
+    rn_uc_dcn_lease a {}, b {}, c {};
+    const auto id = r.iosurface_id;
+    t.pool.observe(id);
+    t.pool.observe(id+1);
+    t.pool.observe(id+2);
+    r.reserved = RN_DCN_TARGET_HOST_VALID;
+    assert(t.begin(r,0,0,a) && t.finish({a.token,a.surface,97,1,0},true));
+    assert(t.take(id,97) && !t.hostStale(id,97));
+    r.reserved = 0;
+    assert(t.begin(r,0,0,a));
+    r.iosurface_id = id+1;
+    assert(t.begin(r,0,0,b));
+    // Cancelling the first reservation leaves a hole before a later READY.
+    assert(t.finish({a.token,a.surface,0,0,0},true));
+    assert(t.finish({b.token,b.surface,98,1,0},true));
+    r.reserved = RN_DCN_TARGET_HOST_VALID;
+    assert(!t.begin(r,0,0,c));
+    assert(t.hostStale(id+1,98) && t.take(id+1,98) == b.surface);
+    r.reserved = 0;
+    r.iosurface_id = id+2;
+    assert(t.begin(r,0,0,c) && t.finish({c.token,c.surface,99,1,0},true));
+    assert(!t.hostStale(id,0) && t.hostStale(id+1,0) && t.hostStale(id+2,99));
+    t.invalidate();
+    int unpin[RN_DCN_TARGET_COUNT] {};
+    t.disconnect(unpin);
+    assert(t.hostStale(id+1,98) && t.hostStale(id+2,99));
+    assert(!t.hostStale(id+1,99) && !t.hostStale(id+2,100));
+}
+
+// CPU-only queue costs. Use a release build with assertions enabled.
+// No driver calls, image transfers, display interrupts or hardware timings.
+static void benchmarkQueue(bool wide, unsigned writers, bool consume) {
+    BoundTargets t;
+    t.init();
+    t.producerTag = 7;
+    rn_uc_dcn_targets r {0,1920,1080,7680,RN_DCN_TARGET_BGRA8,RN_DCN_TARGET_HOST_VALID,{}};
+    uint64_t extra[3] {};
+    const unsigned count = wide ? 6u : 3u;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t va = 0x30000000u + i * 0x800000u;
+        (i < 3 ? r.gpu_va[i] : extra[i-3]) = va;
+        t.pins[i] = {int(i),va,va};
+    }
+    for (uint32_t id = 1; id <= 8; ++id) t.pool.observe(id);
+    uint32_t front = 4, pending = 5;
+    constexpr unsigned warmup = 4096, iterations = 262144;
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    for (unsigned frame = 0; frame < iterations + warmup; ++frame) {
+        if (frame == warmup) start = Clock::now();
+        r.iosurface_id = 1 + frame % 8;
+        rn_uc_dcn_lease lease[2] {};
+        const uint32_t seed = frame * 2 + 1;
+        for (unsigned j = 0; j < writers; ++j) {
+            const bool ok = t.begin(r, front, pending, lease[j], wide ? extra : nullptr);
+            assert(ok && lease[j].surface != front && lease[j].surface != pending);
+        }
+        for (unsigned j = 0; j < writers; ++j) {
+            const bool ok = t.finish({lease[j].token, lease[j].surface, seed+j, RN_DCN_FINISH_READY, 0}, true);
+            assert(ok);
+        }
+        if (consume) {
+            const auto p = t.plan(r.iosurface_id, seed + writers - 1, true);
+            assert(p.hostValid && !p.repeat && p.surface == lease[writers-1].surface);
+            t.didPresent(r.iosurface_id,seed + writers - 1,p.surface);
+            front = pending;
+            pending = p.surface;
+            t.latched(front);
+        }
+    }
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+    assert(t.nativeReady == writers * (warmup + iterations));
+    assert(t.nativeEvicted == (consume ? 0 : t.nativeReady - (count - 2)));
+    std::printf("slots=%u writers=%u consume=%u frames=%u evictions=%u ns_per_frame=%.2f\n",
+                count,writers,unsigned(consume),iterations,t.nativeEvicted,double(ns) / iterations);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
+        benchmarkQueue(false,1,true);
+        benchmarkQueue(true,1,true);
+        benchmarkQueue(true,2,true);
+        benchmarkQueue(true,1,false);
+        return 0;
+    }
+    assert(argc == 1);
     consecutiveWrites();
     delayedConsumer(false);
     delayedConsumer(true);
@@ -383,6 +471,7 @@ int main() {
         targets.pins[i] = {int(i),req.gpu_va[i],base + i * span};
     }
     assert(targets.distinct(targets.pins));
+    exclusiveHistory(targets,req);
     presentationAndRetirement(targets,req);
     connectionOrder(targets,req);
     int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};

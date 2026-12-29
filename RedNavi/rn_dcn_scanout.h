@@ -54,6 +54,10 @@ inline bool nativePlane(const PlaneSource &src, uint64_t width, uint64_t height,
            src.format == kPackedBgraPlane && !src.converted;
 }
 
+struct Publication {
+    uint32_t id, seed;
+};
+
 // Surface numbers 1 to kMaxSlots name the reserved VRAM buffers. Surface 0 is
 // owned by the framebuffer. The caller serializes changes with DCN flips.
 //
@@ -159,12 +163,13 @@ public:
 
     // busy: bit s set when surface s belongs to the display (scanned out now or
     // latched for the next vertical blank) and must not be written.
-    uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token) {
+    uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token, Publication *displaced = nullptr) {
+        if (displaced) *displaced = {};
         // A new render may change the pixels even if its lease is refused.
         if (presentedId == id) presentedSurface = 0;
         bool found = false;
         if (id) {
-            for (unsigned i = 0; i < kDestinations; i++) {
+            for (unsigned i = 0; i < kDestinations && known[i]; i++) {
                 if (known[i] == id) {
                     knownTick[i] = ++nextKnownTick;
                     found = true;
@@ -178,9 +183,14 @@ public:
         unsigned best = kMaxSlots;
         for (unsigned i = 0; i < count; i++) {
             if (writers[i].pending() || (busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            // Token zero is the best possible choice. Ties, including empty
+            // slots, always favor the first available slot.
+            if (!slots[i].token) { best = i; break; }
             if (best == kMaxSlots || slots[i].token < slots[best].token) best = i;
         }
         if (best == kMaxSlots) return 0;
+        if (displaced && slots[best].complete)
+            *displaced = {slots[best].id, slots[best].seed};
         token = ++nextToken;
         if (!token) token = ++nextToken;
         writers[best] = {};
