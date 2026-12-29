@@ -381,7 +381,10 @@ $(OUT)/libvulkan.1.dylib: mesa-bridge/tools/rn_vk_loader_shim.c mesa-bridge/tool
 .PHONY: vk-loader-shim
 vk-loader-shim: $(OUT)/libvulkan.1.dylib
 
-$(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+RN_VIDEO_HEADERS := RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_cm_video_format.h \
+	RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h
+
+$(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h $(RN_VIDEO_HEADERS) $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  if [ -n "$(RN_AIR_NATIVE_SOURCE_HASH)" ]; then \
@@ -432,7 +435,7 @@ VIDEOAPP := $(OUT)/RedNaviVideoHost.app
 VIDEOAPPEX := $(VIDEOAPP)/Contents/Extensions/RedNaviVideoDecoderExt.appex
 SIGN_ENT = for i in 1 2 3 4 5; do xattr -cr $(1); codesign -f -s "$(RN_SIGN_ID)" --timestamp=none --entitlements $(2) $(1) 2>/dev/null && break; sleep 1; done; codesign --verify $(1) || { echo "cannot sign $(1)"; exit 1; }; if [ -d "$(1)" ]; then touch "$(1)" || exit 1; fi
 
-$(VIDEOAPP): Makefile $(RN_FFMPEG_LIBS) RedNaviVideo/RedNaviVideoHostMain.m RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/RedNaviVideoDecoder.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h RedNaviVideo/HostApp-Info.plist RedNaviVideo/Extension-Info.plist RedNaviVideo/entitlements.plist $(wildcard $(RN_RADV_DYLIB))
+$(VIDEOAPP): Makefile $(RN_FFMPEG_LIBS) RedNaviVideo/RedNaviVideoHostMain.m RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/RedNaviVideoDecoder.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(RN_VIDEO_HEADERS) RedNaviVideo/HostApp-Info.plist RedNaviVideo/Extension-Info.plist RedNaviVideo/entitlements.plist $(wildcard $(RN_RADV_DYLIB))
 	@rm -rf $(VIDEOAPP)
 	@mkdir -p $(VIDEOAPP)/Contents/MacOS $(VIDEOAPPEX)/Contents/MacOS $(VIDEOAPPEX)/Contents/Resources/vk
 	clang -O3 -arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra \
@@ -485,18 +488,33 @@ build/rn_scanout_replay: tools/rn_scanout_replay.cpp RedNaviAccel2/scanout_rows.
 	@mkdir -p build
 	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
 
+# Standalone recorder and opt-in RX 7600 test. No bundle rebuild or installation.
+RN_RECORD_SRC := tools/rn_record_writer.m RedNaviVideo/rn_vk_video_encode.c RedNaviMTL/rn_vk.c
+RN_RECORD_DEPS := tools/rn_record_writer.h RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.h \
+	RedNaviVideo/rn_venc_csc_spv.h $(wildcard RedNaviMTL/*.h RedNaviMTL/rn_vk*.inc)
+RN_RECORD_FLAGS := -O2 -Wall -arch x86_64 -mmacosx-version-min=13 -fobjc-arc \
+	-Itools -IRedNaviVideo -IRedNaviMTL -Ibuild/toolchain/vulkan-headers/include \
+	-framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ScreenCaptureKit
+
+$(OUT)/rn_record: tools/rn_record.m $(RN_RECORD_SRC) $(RN_RECORD_DEPS)
+	@mkdir -p $(OUT)
+	clang $(RN_RECORD_FLAGS) -framework CoreGraphics -framework IOKit $(filter %.m %.c,$^) -o $@
+
+$(OUT)/rn_record_test: tests/video/rn_record_test.m $(RN_RECORD_SRC) $(RN_RECORD_DEPS)
+	@mkdir -p $(OUT)
+	clang $(RN_RECORD_FLAGS) -Wno-deprecated-declarations $(filter %.m %.c,$^) -o $@
+
+.PHONY: test-vcn-record
+test-vcn-record: $(OUT)/rn_record_test
+	$(OUT)/rn_record_test
+
 # Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
-$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
+$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore tools/rn_anim_pacing.m -o $@
 
-# Card check: a new private texture reads as zeros where nothing was written (the host half is test-metal-uninit-image-zero).
-$(OUT)/rn_mtl_uninit_texture_check: tools/rn_mtl_uninit_texture_check.m
-	@mkdir -p $(OUT)
-	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal tools/rn_mtl_uninit_texture_check.m -o $@
-
-# Card checks: what a program writes into a texture comes back through every upload path, and a minimum level of detail is kept.
-$(OUT)/rn_mtl_texture_roundtrip $(OUT)/rn_mtl_min_lod_check: $(OUT)/%: tools/%.m
+# Card checks for zeroed private textures, upload paths and minimum level of detail.
+$(OUT)/rn_mtl_uninit_texture_check $(OUT)/rn_mtl_texture_roundtrip $(OUT)/rn_mtl_min_lod_check: $(OUT)/%: tools/%.m tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal $< -o $@
 
@@ -504,12 +522,12 @@ $(OUT)/rn_dcn_lab: tools/rn_dcn_lab.c
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -IRedNavi -framework IOKit -framework CoreFoundation tools/rn_dcn_lab.c -o $@
 
-$(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h tools/rn_mtl_perf.h
+$(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h tools/rn_mtl_perf.h tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $(filter %.m,$^) -o $@
 
 # Core Image filter graphs (stitched Metal libraries) on the plug-in's device against Core Image's software renderer.
-$(OUT)/rn_coreimage_test: tools/rn_coreimage_test.m
+$(OUT)/rn_coreimage_test: tools/rn_coreimage_test.m tools/rn_probe_crash.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework CoreImage -framework IOKit $(filter %.m,$^) -o $@
 

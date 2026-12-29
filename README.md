@@ -120,6 +120,44 @@ pinned external FidelityFX SDK 1.1.4 checkout. SwiftShader tests cover AMD
 pixel output with simulated M2V transfers. The default desktop driver is
 unchanged. RX 7600 execution and game performance remain unverified.
 
+## Screen recording on the RX 7600
+
+The [native VideoToolbox encoder](docs/logs/navi33/recording-2026-12-29.md#native-videotoolbox-encoder)
+supports H.264 on VCN when a client explicitly registers it. **Shift–Command–5
+still used Apple software H.264** in the macOS 26.7.4 installation test.
+The [system encoder registry](docs/logs/navi33/recording-2026-12-29.md#system-encoder-discovery)
+excluded the locally signed bundle. The trial was removed. Building or
+testing the encoder leaves the installed GPU driver unchanged.
+
+Double-click [RedNavi-Record.command](tools/RedNavi-Record.command) in Finder
+to build and start the recorder. If macOS asks for screen recording permission,
+grant it to Terminal and relaunch as prompted. Press Return in that window to
+save a dated H.264 movie in `~/Movies`. **All visible windows on the main
+display are included.** The default is SDR video without audio or the pointer.
+The pointer stays visible on your desktop.
+
+The recorder uses ScreenCaptureKit and the installed RedNavi RADV driver
+directly. It requires the Vulkan headers used by this checkout and a working
+VCN H.264 queue. It stops if hardware encoding is unavailable. It leaves the
+installed bundle and other screen recorders unchanged.
+
+```sh
+make build/Release/rn_record
+build/Release/rn_record --seconds 10 --monitor
+build/Release/rn_record --seconds 10 --benchmark
+build/Release/rn_record --cursor --seconds 30 ~/Movies/demo.mov
+make test-vcn-record
+```
+
+`--monitor` reads system-wide display counters without starting a capture.
+Use it during a recording made with the macOS toolbar to check for longer
+display updates. `--benchmark` captures and encodes in memory only. `--fps` sets a ceiling
+(default 60). The movie follows the capture timestamps, including idle periods.
+`--cursor` includes the pointer and can slow desktop updates during remote
+sharing. The [RX 7600 measurements](docs/logs/navi33/recording-2026-12-29.md)
+separate display updates from encoded frames. The opt-in test uses synthetic
+frames and reads the temporary movies back without screen access.
+
 ## Hardware video decode
 
 The optional external `rn-m2v` desktop bundle has its own admission rules.
