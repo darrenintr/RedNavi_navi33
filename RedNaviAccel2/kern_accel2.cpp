@@ -21,6 +21,7 @@
 #include <IOKit/graphics/IOAccelerator.h>
 #include "../RedNaviAccel/IOGraphicsAccelerator2.h"
 #include "../RedNavi/navi33_vcn_caps_policy.h"
+#include "../RedNaviVideo/rn_gva_identity.h"
 #include "../RedNavi/navi33_multipipe.h"
 #include "../RedNavi/rn_dcn_scanout.h"
 #include "../RedNavi/rn_accel_perf_stats.h"
@@ -1918,6 +1919,53 @@ static void rnPublishCaps(IOService *a) {
     }
 }
 
+// AppleGVA enumerates the accelerator, independently of Metal. This
+// experiment is explicitly armed only for a paired VA bundle on a test boot.
+// No decoder, HEVC plugin or other device is enabled by this switch.
+static void rnPublishGVAEncoder(IOService *accel, rn_accel2::MetalGateDecision gate) {
+    if (!accel || accel->getProperty("IOGVACodec")) return;
+    // Only the separately staged test personality carries the marker.
+    // An explicit zero boot argument always overrides the test default.
+    uint32_t request = accel->getProperty("RedNaviVAEncodeTest") == kOSBooleanTrue ? 1u : 0u;
+    PE_parse_boot_argn("rednavi_gva_encode", &request, sizeof(request));
+    if (request != 1) return;
+    OSNumber *metal = OSDynamicCast(OSNumber, accel->getProperty("RedNaviMetalGate"));
+    if (!metal || metal->unsigned32BitValue() != 2) return;
+    IOService *probe = rnProbeServiceQuiet();
+    if (!probe || probe->getProvider() != gProv) return;
+    OSObject *state = probe->copyProperty("navi33-vcn");
+    if (!state) return;
+    OSDictionary *vcn = OSDynamicCast(OSDictionary, state);
+    auto value = [vcn](const char *key) -> uint32_t {
+        OSNumber *n = vcn ? OSDynamicCast(OSNumber, vcn->getObject(key)) : nullptr;
+        return n ? n->unsigned32BitValue() : 0;
+    };
+    const bool ready = rn_gva_can_publish(request, accelExp(), rnReadPciDeviceId(gProv),
+        gate == rn_accel2::MetalGateDecision::Allow, value("ok"), value("vcn_major"),
+        value("test_fence_expected"), value("test_fence_observed"));
+    state->release();
+    if (!ready || accel->getProperty("IODVDBundleName") || accel->getProperty("IOVARendererID") ||
+        accel->getProperty("IOGVAH264EncodeCapabilities")) return;
+    OSDictionary *caps = OSDictionary::withCapacity(2);
+    OSNumber *rating = OSNumber::withNumber(350ULL, 32);
+    OSNumber *quality = OSNumber::withNumber(50ULL, 32);
+    bool published = caps && rating && quality && caps->setObject("VTRating", rating) &&
+        caps->setObject("VTQualityRating", quality) &&
+        accel->setProperty("IODVDBundleName", RN_GVA_NAME) &&
+        accel->setProperty("IOVARendererID", static_cast<uint64_t>(RN_GVA_RENDERER), 32) &&
+        accel->setProperty("IOGVAH264EncodeCapabilities", caps) &&
+        accel->setProperty("IOGVACodec", RN_GVA_CODEC);
+    if (caps) caps->release();
+    if (quality) quality->release();
+    if (rating) rating->release();
+    if (!published) {
+        accel->removeProperty("IOGVAH264EncodeCapabilities");
+        accel->removeProperty("IOVARendererID");
+        accel->removeProperty("IODVDBundleName");
+    }
+    rnNote("AppleGVA H.264 discovery experiment published=%d", (int)published);
+}
+
 static bool rnHeadless() {
     return !rnHasDisplayFb();
 }
@@ -1938,6 +1986,8 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         }
         static bool gfxCtrlAttached;
         if (!gfxCtrlAttached) { gfxCtrlAttached = true; attachGraphicsControl(); }
+        // Early display attach may have preceded the VCN self-test in start().
+        rnPublishGVAEncoder(gSelf, gateDecision);
         if (!gRegistered) { gSelf->registerService(); gRegistered = true; rnNote("registerService returned"); }
         // If the framebuffer attached before RedNaviAccel2::start() finished (e.g. Navi 33 rematch),
         // discover it from the PCI subtree now so head 0 is never left unpowered at the splash screen.
@@ -2174,6 +2224,7 @@ bool RedNaviAccel2::start(IOService *provider) {
     if (gateArg <= 2) {
         setProperty("RedNaviMetalGate", gateArg, 32);
     }
+    if (gateArg == 2) rnPublishGVAEncoder(this, startGate);
     // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
     uint32_t delayArg = 1;

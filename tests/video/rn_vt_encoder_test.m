@@ -22,8 +22,13 @@ typedef struct {
     const char *argument;
     const char *name;
 } Codec;
+#if defined(RN_VT_GVA_FIRST)
+static const Codec h264 = {kCMVideoCodecType_H264, CFSTR("com.apple.videotoolbox.videoencoder.h264.gva"), "h264", "H.264"};
+static const Codec hevc = {kCMVideoCodecType_HEVC, CFSTR("com.apple.videotoolbox.videoencoder.hevc.gva"), "hevc", "HEVC"};
+#else
 static const Codec h264 = {kCMVideoCodecType_H264, CFSTR("org.rednavi.vcn.h264"), "h264", "H.264"};
 static const Codec hevc = {kCMVideoCodecType_HEVC, CFSTR("org.rednavi.vcn.hevc"), "hevc", "HEVC"};
+#endif
 static const Codec *const codecs[] = {&h264, &hevc};
 
 typedef struct {
@@ -79,7 +84,12 @@ static void encoded(void *context, void *source, OSStatus rc, VTEncodeInfoFlags 
         CHECK(format && CMFormatDescriptionGetMediaSubType(format) == output->codec->type);
         NSArray *a = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sb, true);
         BOOL sync = ![a[0][(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
+#if defined(RN_VT_GVA_FIRST)
+        // GVA can restart the periodic interval at the forced IDR.
+        if (!i || i == 3) CHECK(sync);
+#else
         CHECK(sync == (i == 0 || i == 3 || i == 5));
+#endif
         [samples addObject:(__bridge id)sb];
     }
 }
@@ -181,6 +191,10 @@ static void roundTrip(const Codec *codec, NSString *label, NSDictionary *spec, B
     }
     CFRelease(name);
     CFRelease(hw);
+#if defined(RN_VT_GVA_FIRST)
+    if (codec->type == kCMVideoCodecType_H264)
+        OK(VTSessionSetProperty(cm, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel));
+#endif
     OK(VTSessionSetProperty(cm, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue));
     OK(VTSessionSetProperty(cm, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse));
     OK(VTSessionSetProperty(cm, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@5));
@@ -265,6 +279,15 @@ int main(int argc, char **argv) {
         BOOL driver = mapped("/Contents/MacOS/RedNaviMTLDriver");
         printf("Before first session: native provider %d, Metal driver %d\n", provider, driver);
         CHECK(!driver);
+#if defined(RN_VT_GVA_FIRST)
+        CHECK(!provider);
+        if (!strcmp(argv[2], "low-latency")) {
+            NSMutableDictionary *spec = [requireHardware() mutableCopy];
+            spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+            roundTrip(codec, @"first low latency request", spec, NO);
+            return 0;
+        }
+#endif
         if (!strcmp(argv[2], "nv12") || !strcmp(argv[2], "bgra")) {
             roundTrip(codec, @"first hardware request", requireHardware(), !strcmp(argv[2], "bgra"));
             return 0;

@@ -183,7 +183,7 @@ $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/In
 	@echo "built $(ACCELKEXT)"
 
 # RedNaviAccel2 (M6): the same family dependency, but the family's own start() runs (docs/M6_ACCELERATOR_STUDY.md).
-$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_accel_perf_stats.h RedNavi/rn_dcn_scanout.h $(wildcard RedNaviAccel2/*.h)
+$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc RedNavi/rn_accel_perf_stats.h RedNavi/rn_dcn_scanout.h RedNaviVideo/rn_gva_identity.h $(wildcard RedNaviAccel2/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -1292,7 +1292,7 @@ GVA_TEST_FLAGS := -arch x86_64 -mmacosx-version-min=26.0 -O2 -fobjc-arc -Wall -W
 GVA_TEST_LIBS := -framework Foundation -framework VideoToolbox -framework CoreMedia \
 	-framework CoreVideo -framework IOSurface -framework IOKit
 GVA_ICD_DIR ?= /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk
-.PHONY: gva-driver gva-driver-signed test-gva-driver test-gva-vcn
+.PHONY: gva-driver gva-driver-signed test-gva-driver test-gva-vcn gva-accel-test
 gva-driver: $(GVA_BINARY)
 $(GVA_BINARY): $(GVA_SOURCES) $(GVA_HEADERS) RedNaviVideo/rn_gva_driver.c RedNaviVideo/VA-Info.plist tools/rn_build_gva.sh Makefile
 	tools/rn_build_gva.sh
@@ -1318,6 +1318,10 @@ test-gva-driver: build/rn_gva_driver_test $(GVA_BINARY)
 test-gva-hevc-abi: build/rn_gva_driver_test
 	tools/rn_build_gva.sh --test-hevc
 	$< "$(abspath build/va-abi/RedNaviVADriver.bundle/Contents/MacOS/RedNaviVADriver)" --test-hevc
+
+gva-accel-test:
+	$(MAKE) RN_OUT_SUFFIX=-va-probe build/$(CONFIG)-va-probe/RedNaviAccel2.kext
+	tools/rn_stage_gva_accel.sh "build/$(CONFIG)-va-probe/RedNaviAccel2.kext"
 
 VT_ENCODER_BIN := $(VT_ENCODER_STAGE)/RedNaviVCNEncoder.bundle/Contents/MacOS/RedNaviVCNEncoder
 .PHONY: vt-encoder vt-encoder-signed test-vt-encoder test-vt-encoder-directory test-vt-encoder-system
@@ -1356,6 +1360,15 @@ test-vt-encoder-cold: build/rn_vt_encoder_test
 # discovery test above independent of this object.
 VT_CLIENT_CFLAGS := -O2 -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -Wall -Wextra -Werror
 VT_CLIENT_LIBS := -framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+.PHONY: test-gva-cold
+build/rn_vt_gva_first: tests/video/rn_vt_encoder_test.m Makefile
+	@mkdir -p build
+	clang $(VT_CLIENT_CFLAGS) -DRN_VT_FIRST_ONLY=1 -DRN_VT_GVA_FIRST=1 $< $(VT_CLIENT_LIBS) -o $@
+	@if nm -uj $@ | grep -E '^_(MTL(CreateSystemDefaultDevice|CopyAllDevices.*)|VTCopyVideoEncoderList|VTRegister.*)$$'; then exit 1; fi
+
+test-gva-cold: build/rn_vt_gva_first
+	@rc=0; for mode in nv12 low-latency bgra; do $< h264 "$$mode" || rc=1; done; exit $$rc
+
 .PHONY: vt-encoder-startup test-vt-encoder-linked
 vt-encoder-startup: build/rn_vt_startup.o
 
