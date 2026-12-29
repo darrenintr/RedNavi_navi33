@@ -6,11 +6,57 @@ namespace rn_dcn_scanout {
 // Fourth argument of rednavi-dcn-present-surface. The display pipe, not
 // the producer, confirms the actual plane layout at every transaction.
 constexpr uintptr_t kPackedBgraPlane = 0x42475241u;
-inline bool nativePlane(bool whole, uint64_t sourcePitch, uint64_t pitch, uint64_t depth,
-                        uint32_t format, uint64_t width, uint64_t height) {
-    return whole && !depth && format == kPackedBgraPlane && sourcePitch == 7680 &&
-           pitch == 7680 && width == 1920 && height == 1080;
+constexpr uint32_t kL10r = 0x6c313072u;
+struct PlaneSource {
+    uint32_t width, height, pitch, format;
+    uint64_t x, y, w, h; // effective source window, independent of damage
+    bool converted;
+};
+
+// The first rectangle of IOAccelDeviceRegion is in device coordinates.
+// Its two signed 16-bit origins have a nonnegative difference of at most
+// 65535. Publish all four effective components together, without a lock
+// across the transaction or any access to a missing first rectangle.
+class VisibleShape {
+    alignas(8) uint64_t window = 0;
+public:
+    void update(const int16_t *bounds, const int16_t *rect) {
+        uint64_t value = 0;
+        if (bounds && rect && rect[0] >= bounds[0] && rect[1] >= bounds[1]) {
+            value = uint64_t(rect[0] - bounds[0]) | (uint64_t(rect[1] - bounds[1]) << 16) |
+                    (uint64_t(uint16_t(rect[2])) << 32) | (uint64_t(uint16_t(rect[3])) << 48);
+        }
+        __atomic_store_n(&window, value, __ATOMIC_RELEASE);
+    }
+
+    PlaneSource source(uint32_t sw, uint32_t sh, uint32_t pitch, uint32_t format,
+                       uint64_t width, uint64_t height, uint64_t depth) const {
+        PlaneSource src {sw,sh,pitch,format,0,0,sw,sh,!depth && format == kL10r};
+        // The global shape is not keyed by IOSurface. Do not mistake
+        // transaction damage or a previous surface's shape for a crop.
+        if (sw == width && sh == height) return src;
+        const uint64_t value = __atomic_load_n(&window, __ATOMIC_ACQUIRE);
+        src.x = uint16_t(value);
+        src.y = uint16_t(value >> 16);
+        src.w = uint16_t(value >> 32);
+        src.h = uint16_t(value >> 48);
+        return src;
+    }
+};
+
+// A padded or scaled surface can be eligible for the general GPU copy.
+// Only the exact 1:1 layout can attest an in-place render target.
+inline bool nativePlane(const PlaneSource &src, uint64_t width, uint64_t height,
+                        uint64_t pitch, uint64_t depth) {
+    return width == 1920 && height == 1080 && pitch == 7680 && !depth &&
+           src.width == width && src.height == height && src.pitch == pitch &&
+           !src.x && !src.y && src.w == width && src.h == height &&
+           src.format == kPackedBgraPlane && !src.converted;
 }
+
+struct Publication {
+    uint32_t id, seed;
+};
 
 // Surface numbers 1 to kMaxSlots name the reserved VRAM buffers. Surface 0 is
 // owned by the framebuffer. The caller serializes changes with DCN flips.
@@ -20,9 +66,9 @@ inline bool nativePlane(bool whole, uint64_t sourcePitch, uint64_t pitch, uint64
 // latched for the next vertical blank. The caller passes them as a mask of busy
 // surfaces (bit s for surface s), and a third surface is what keeps the renderer
 // from waiting for either of them.
-class Queue {
+template<unsigned Capacity> class SlotQueue {
 public:
-    static constexpr unsigned kMaxSlots = 3;
+    static constexpr unsigned kMaxSlots = Capacity;
 
 private:
     static constexpr unsigned kDestinations = 32;
@@ -30,10 +76,26 @@ private:
         uint32_t id, seed;
         uint64_t token;
         bool complete;
-        uint32_t fenceOwner;
-        uint32_t fenceSeq;
+        bool invalidated = false, abandoned = false;
+
+        // On a modeset the physical slot survives even if the producer
+        // hasn't reported its EOP yet. Only its own FINISH may release it.
+        void invalidate(bool disconnected) {
+            if (token && !complete) {
+                invalidated = true;
+                abandoned |= disconnected;
+            } else *this = {};
+        }
     };
     Slot slots[kMaxSlots] {};
+    // A presentation can be taken, superseded or cancelled independently
+    // of EOP. A mode reset clears the leases, never these physical writers.
+    struct Writer {
+        uint32_t owner, seq;
+        bool retired;
+        bool pending() const { return seq && !retired; }
+    };
+    Writer writers[kMaxSlots] {};
     unsigned count = 2;
     uint32_t known[kDestinations] {};
     uint64_t knownTick[kDestinations] {};
@@ -44,12 +106,12 @@ private:
     uint32_t presentedSurface = 0;
 
 public:
-    // How many surfaces exist (1 to kMaxSlots). Leases on a surface that no
-    // longer exists are dropped.
+    // Shrinking withdraws presentations. An unfinished writer must still
+    // be accounted for if this physical slot later returns.
     void setCount(unsigned n) {
         if (n < 1) n = 1;
         if (n > kMaxSlots) n = kMaxSlots;
-        for (unsigned i = n; i < kMaxSlots; i++) slots[i] = {};
+        for (unsigned i = n; i < kMaxSlots; i++) slots[i].invalidate(false);
         if (presentedSurface > n) presentedSurface = 0;
         count = n;
     }
@@ -78,19 +140,36 @@ public:
         knownTick[victim] = ++nextKnownTick;
     }
     bool knows(uint32_t id) const {
-        if (id)
-            for (uint32_t value : known) if (value == id) return true;
+        if (id) for (uint32_t value : known) {
+            if (!value) break;
+            if (value == id) return true;
+        }
         return false;
+    }
+    // Retract only the observation. Neither a pending write nor a READY
+    // ticket is retired by a change of plane geometry.
+    void forget(uint32_t id) {
+        for (unsigned i = 0; i < kDestinations && known[i]; ++i) {
+            if (known[i] != id) continue;
+            unsigned last = i;
+            while (last + 1 < kDestinations && known[last + 1]) ++last;
+            known[i] = known[last];
+            knownTick[i] = knownTick[last];
+            known[last] = 0;
+            knownTick[last] = 0;
+            return;
+        }
     }
 
     // busy: bit s set when surface s belongs to the display (scanned out now or
     // latched for the next vertical blank) and must not be written.
-    uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token) {
+    uint32_t acquire(uint32_t id, uint32_t busy, uint64_t &token, Publication *displaced = nullptr) {
+        if (displaced) *displaced = {};
         // A new render may change the pixels even if its lease is refused.
         if (presentedId == id) presentedSurface = 0;
         bool found = false;
         if (id) {
-            for (unsigned i = 0; i < kDestinations; i++) {
+            for (unsigned i = 0; i < kDestinations && known[i]; i++) {
                 if (known[i] == id) {
                     knownTick[i] = ++nextKnownTick;
                     found = true;
@@ -103,25 +182,33 @@ public:
         // transfer and a surface the display owns are never available for reuse.
         unsigned best = kMaxSlots;
         for (unsigned i = 0; i < count; i++) {
-            if ((busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            if (writers[i].pending() || (busy & (1u << (i + 1))) || (slots[i].token && !slots[i].complete)) continue;
+            // Token zero is the best possible choice. Ties, including empty
+            // slots, always favor the first available slot.
+            if (!slots[i].token) { best = i; break; }
             if (best == kMaxSlots || slots[i].token < slots[best].token) best = i;
         }
         if (best == kMaxSlots) return 0;
+        if (displaced && slots[best].complete)
+            *displaced = {slots[best].id, slots[best].seed};
         token = ++nextToken;
         if (!token) token = ++nextToken;
-        slots[best] = {id, 0, token, false, 0, 0};
+        writers[best] = {};
+        slots[best] = {id, 0, token, false};
         return best + 1;
     }
 
     bool finish(uint32_t surface, uint64_t token, uint32_t seed, bool success) {
-        if (surface < 1 || surface > count || !token) return false;
+        if (surface < 1 || surface > kMaxSlots || !token) return false;
         Slot &slot = slots[surface - 1];
-        if (slot.token != token || slot.complete) return false;
+        if (slot.token != token || slot.complete || slot.abandoned) return false;
+        if (slot.invalidated) {
+            slot = {};
+            return !success; // accept cancellation, reject a stale publication
+        }
         if (success) {
             slot.seed = seed;
             slot.complete = true;
-            slot.fenceOwner = 0;
-            slot.fenceSeq = 0;
         } else {
             slot = {};
         }
@@ -133,25 +220,59 @@ public:
     // latch it once the EOP fence is reached without blocking the compositor.
     bool finishPending(uint32_t surface, uint64_t token, uint32_t seed,
                        uint32_t fenceOwner, uint32_t fenceSeq) {
-        if (surface < 1 || surface > count || !token || !fenceOwner || !fenceSeq) return false;
+        if (surface < 1 || surface > kMaxSlots || !token || !fenceOwner || !fenceSeq) return false;
         Slot &slot = slots[surface - 1];
-        if (slot.token != token || slot.complete) return false;
+        if (slot.token != token || slot.complete || slot.abandoned) return false;
+        writers[surface - 1] = {fenceOwner, fenceSeq, false};
+        if (slot.invalidated) {
+            // The caller must recover for the new layout. A subsequent
+            // ABORT must not cancel this already submitted GPU write.
+            slot = {};
+            return false;
+        }
         slot.seed = seed;
         slot.complete = true;
-        slot.fenceOwner = fenceOwner;
-        slot.fenceSeq = fenceSeq;
         return true;
     }
 
-    // Returns true and writes (owner, seq) when `surface` holds a pending GPU fence.
+    // A producer may drain and close between arming a flip and the
+    // display worker running. Keep its positive EOP observation until the
+    // slot is newly leased. Absence of a producer is never a completion.
+    template<typename Reached>
+    bool fenceReached(uint32_t surface, uint32_t owner, uint32_t seq, Reached reached) {
+        if (!surface || surface > kMaxSlots || !owner || !seq) return false;
+        auto &w = writers[surface - 1];
+        if (w.owner != owner || w.seq != seq) return false;
+        if (!w.retired) w.retired = reached(owner, seq);
+        return w.retired;
+    }
+
+    // Already occupied slots stay blocked without polling their fences
+    // again. Producer teardown always checks every outstanding writer.
+    template<typename Reached>
+    uint32_t retireFences(Reached reached, uint32_t occupied = 0) {
+        uint32_t busy = 0;
+        for (unsigned i = 0; i < kMaxSlots; ++i) {
+            auto &w = writers[i];
+            const uint32_t bit = 1u << (i + 1);
+            if (slots[i].invalidated) busy |= bit;
+            if (!w.pending()) continue;
+            if (!(occupied & bit)) w.retired = reached(w.owner, w.seq);
+            if (!w.retired) busy |= bit;
+        }
+        return busy;
+    }
+
+    // Only report the fence attached to a publication that can still be taken.
     bool slotFence(uint32_t surface, uint32_t &owner, uint32_t &seq) const {
         owner = 0;
         seq = 0;
         if (surface < 1 || surface > count) return false;
         const Slot &slot = slots[surface - 1];
-        if (!slot.complete || !slot.fenceSeq) return false;
-        owner = slot.fenceOwner;
-        seq = slot.fenceSeq;
+        const auto &w = writers[surface - 1];
+        if (!slot.complete || !w.pending()) return false;
+        owner = w.owner;
+        seq = w.seq;
         return true;
     }
 
@@ -168,8 +289,9 @@ public:
                 best = i + 1;
         }
         if (best) {
-            if (outFenceOwner) *outFenceOwner = slots[best - 1].fenceOwner;
-            if (outFenceSeq) *outFenceSeq = slots[best - 1].fenceSeq;
+            const auto &w = writers[best - 1];
+            if (outFenceOwner && w.pending()) *outFenceOwner = w.owner;
+            if (outFenceSeq && w.pending()) *outFenceSeq = w.seq;
             const uint64_t consumed = slots[best - 1].token;
             // CoreDisplay can present another IOSurface out of lease order.
             // Retire only older completed copies of this destination.
@@ -179,13 +301,26 @@ public:
         return best;
     }
 
+    bool completed(uint32_t slot, uint32_t &id, uint32_t &seed) const {
+        if (!slot || slot > count || !slots[slot - 1].complete) return false;
+        id = slots[slot - 1].id;
+        seed = slots[slot - 1].seed;
+        return true;
+    }
+
     // A destination rendered directly must survive until the consumer has
     // matched its published seed, even if a later frame acquires first.
     uint32_t reservedMask() const {
         uint32_t mask = 0;
-        for (unsigned i = 0; i < count; ++i)
-            if (slots[i].token) mask |= 1u << (i + 1);
+        for (unsigned i = 0; i < kMaxSlots; ++i)
+            if (slots[i].token || writers[i].pending()) mask |= 1u << (i + 1);
         return mask;
+    }
+
+    unsigned quarantinedSlots() const {
+        unsigned n = 0;
+        for (const auto &slot : slots) n += slot.abandoned;
+        return n;
     }
 
     void didPresent(uint32_t id, uint32_t seed, uint32_t surface) {
@@ -200,14 +335,18 @@ public:
         return true;
     }
 
-    void clear() {
-        for (Slot &slot : slots) slot = {};
+    // Without a reported fence there is no producer identity for a
+    // different control connection to prove. Quarantine those slots.
+    void clear(bool disconnected = false) {
+        for (Slot &slot : slots) slot.invalidate(disconnected);
         for (uint32_t &id : known) id = 0;
         for (uint64_t &t : knownTick) t = 0;
         nextKnownTick = 0;
         presentedSurface = 0;
     }
 };
+
+using Queue = SlotQueue<3>;
 
 struct ArmedFlip {
     bool valid = false;
@@ -250,21 +389,39 @@ struct CpuScanoutLayout {
     }
 };
 
+// Optional kernel-to-kernel extension. Older probes ignore both pointers,
+// so the caller never obtains a nonzero publication from them. A receipt
+// proves residency only. Accel2 must independently compare every source byte.
+struct CpuAcquireOptions {
+    uint64_t publication;
+    bool confirmed;
+    // A real source crop bypasses the direct queue. Check the host
+    // generation and withdraw any older native observation under modeLock.
+    uint32_t croppedId, croppedSeed;
+};
+
 // Invalidation prevents presentation but cannot stop a CPU store already
 // executing outside modeLock. Keep the slot busy until flip or cancellation.
 // Older Accel2 clients cannot cancel after a mapping failure. Preserve their
 // previous replace-on-acquire behavior and never grant them partial copies.
 class CpuWriter {
-    uint32_t slot = 0, generation = 1, acquired = 0;
+    uint32_t slot = 0, generation = 1, acquired = 0, source = 0;
+    uint32_t publishedSlot = 0;
+    uint64_t publication = 0;
     bool tracked = false;
     bool exposed = false;
 public:
     uint32_t busy() const { return tracked ? slot : 0; }
-    void invalidate() { ++generation; }
+    bool disjoint(uint32_t id) const {
+        return busy() && acquired == generation && source && id && source != id;
+    }
+    void invalidate() { ++generation; publishedSlot = 0; }
 
-    bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout) {
+    bool begin(CpuScanoutSlot &out, CpuScanoutLayout *layout, uint32_t sourceId = 0) {
         if (busy() || !out.slot || out.slot > Queue::kMaxSlots) return false;
+        publishedSlot = 0;
         slot = out.slot;
+        source = sourceId;
         out.gen = acquired = generation;
         tracked = layout != nullptr;
         if (layout) layout->exclusive = !exposed;
@@ -274,15 +431,27 @@ public:
     bool expose(uint32_t surface) {
         if (!surface || surface > Queue::kMaxSlots || surface == busy()) return false;
         exposed = true;
+        publishedSlot = 0;
         return true;
     }
 
-    bool finish(const CpuScanoutSlot &in, uint64_t skipped = 0) {
+    bool finish(const CpuScanoutSlot &in, uint64_t skipped = 0, uint64_t *receipt = nullptr) {
+        if (receipt) *receipt = 0;
         if (!slot || slot != in.slot || acquired != in.gen) return false;
-        slot = 0;
         const bool valid = acquired == generation && (!skipped || (tracked && !exposed));
+        if (receipt && valid && tracked && !exposed) {
+            if (!++publication) ++publication;
+            publishedSlot = slot;
+            *receipt = publication;
+        }
+        slot = 0;
         tracked = false;
         return valid;
+    }
+
+    bool confirms(uint64_t receipt, uint32_t actual) const {
+        return receipt && receipt == publication && actual && actual == publishedSlot &&
+               !slot && !exposed;
     }
 };
 
@@ -293,6 +462,7 @@ struct SubmitStats {
     uint32_t buckets[5] {};
     uint32_t maxUs = 0;
     uint64_t cpuFlips = 0, cpuWritten = 0, cpuSkipped = 0;
+    uint64_t cpuRepeats = 0, cpuWaits = 0;
 
     void record(uint64_t nowNs) {
         const uint64_t prev = lastNs;
@@ -309,6 +479,21 @@ struct SubmitStats {
         ++cpuFlips;
         cpuWritten += visible - skipped;
         cpuSkipped += skipped;
+    }
+};
+
+// Accel2 also drains CPU stores that never become accepted P4 slot flips.
+// Keep these disjoint from SubmitStats::cpuWritten. Publish only the first
+// and every eighth event of each kind, as for the other Accel2 counters.
+struct ExtraCpuStores {
+    struct Bucket { uint64_t bytes = 0, events = 0; };
+    Bucket framebuffer, rejected;
+    bool record(uint64_t visible, uint64_t skipped, bool slot, bool accepted) {
+        if ((slot && accepted) || skipped > visible) return false;
+        auto &b = accepted ? framebuffer : rejected;
+        b.bytes += visible - skipped;
+        ++b.events;
+        return b.events == 1 || b.events % 8 == 0;
     }
 };
 
@@ -340,6 +525,25 @@ inline bool isFullSurfaceDirectEligible(uint32_t sw, uint32_t sh,
     if (!sw || !sh || !dstW || !dstH) return false;
     if (sw == dstW && sh == dstH) return true;
     return sx == 0 && sy == 0 && rw == sw && rh == sh;
+}
+
+// Use the same input, window and conversion checks in performTransaction
+// and the host regression. Damage never changes the effective source window.
+struct TransactionPlane {
+    bool supported, fullSurfaceDirect, native;
+};
+inline TransactionPlane transactionPlane(const PlaneSource &s, uint64_t width, uint64_t height,
+                                          uint64_t pitch, uint64_t depth, bool depthKnown) {
+    const bool packed = depth == 1 ? s.format == kL10r : s.format == kPackedBgraPlane;
+    const bool convert = !depth && s.format == kL10r;
+    if (!width || width > UINT32_MAX || !height || height > UINT32_MAX || !s.width || !s.height ||
+        pitch < width * 4 || pitch % 4 || height > UINT64_MAX / pitch ||
+        (!packed && !convert) || s.converted != convert ||
+        s.pitch < static_cast<uint64_t>(s.width) * 4 || s.pitch % 4 ||
+        !s.w || !s.h || s.x >= s.width || s.y >= s.height ||
+        s.w > s.width - s.x || s.h > s.height - s.y) return {};
+    const bool full = isFullSurfaceDirectEligible(s.width, s.height, s.x, s.y, s.w, s.h, width, height);
+    return {true, full, depthKnown && full && nativePlane(s, width, height, pitch, depth)};
 }
 
 // Sanity bounds for RN_UC_DCN_ACQUIRE source IOSurface dimensions when the

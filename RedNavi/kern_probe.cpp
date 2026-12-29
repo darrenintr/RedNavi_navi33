@@ -105,14 +105,16 @@
 #include "navi33_native_compute_dma.h"
 #include "rn_uapi.h"
 #include "rn_va_ranges.h"
+#include "rn_free_slot.h"
+#include "rn_bo_exports.h"
 #include "rn_share.h"
-#include "rn_wait_policy.h"
 #include "rn_sync_order.h"
 #include "rn_gfx_prio.h"
 #include "rn_dcn_scanout.h"
 #include "rn_dcn_bound_targets.h"
 #include "rn_queue_hang_policy.h"
 #include "rn_client_teardown.h"
+#include "rn_host_budget.h"
 #include "navi33_irq_owner.h"
 #include "navi33_dcn_vbl_irq.h"
 #include "navi33_irq_eop.h"
@@ -150,6 +152,7 @@
 #include "navi33_p7_tmr_plan.h"
 #include "navi33_p74_setup_tmr.h"
 #include "navi33_p75_sdma.h"
+#include "navi33_p7_load.h"
 #include "navi33_p76_sdma_th1.h"
 #include "navi33_p77_gc_pfp.h"
 #include "navi33_p78_gc_pfp_p0.h"
@@ -543,7 +546,7 @@ struct Syncobj {
     uint32_t binSeq;                           // work attached to the binary state (0: none)
     uint32_t binOwner;                         // the ownerTag of the connection whose fence binSeq belongs to (0: none)
     uint64_t tlValue;                          // the timeline, as far as it is known to be done
-    struct { uint64_t point; uint32_t seq; uint32_t owner; } pend[kPendCap];   // work attached to timeline points
+    rn_sync_order::PendingEntry pend[kPendCap]; // work attached to timeline points
     uint32_t npend;
     uint32_t sharedIdx;                        // a client slot: 0 = this is the object itself, else index+1 into the probe's shared table
 };
@@ -713,7 +716,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint64_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint64_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; uint8_t hostOwner; uint16_t exportSlot; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch.
     using VramPool = rn_vram_pool::Pool;
     VramPool devPool, visPool;
@@ -951,13 +954,12 @@ class RedNaviProbe : public IOService {
     uint64_t renderMapChanges {0};
     void renderUnmap(task_t task, uint64_t va, uint64_t length);
     bool canRenderLocked(const IOAccelRedNaviClient *client) const;
-    bool pinRenderTargets(task_t task, const rn_uc_dcn_targets &in, rn_dcn_scanout::BoundTargets::Pin (&pins)[3]);
-    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *client, const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out);
+    bool pinRenderTargets(task_t task, const rn_uc_dcn_targets &in,
+                          rn_dcn_scanout::BoundTargets::Pin (&pins)[RN_DCN_TARGET_COUNT], uint32_t &producer, const uint64_t *extra);
+    IOReturn acquireRenderTarget(const IOAccelRedNaviClient *client, const rn_uc_dcn_targets &in, rn_uc_dcn_lease &out, const uint64_t *extra = nullptr);
     rn_dcn_scanout::ArmedFlip armedFlip {};
     bool hasArmedFlip {false};
     uint64_t armedFlipSinceNs {0};
-    uint32_t directSurfaceFenceOwner[rn_dcn_scanout::Queue::kMaxSlots] {};
-    uint32_t directSurfaceFenceSeq[rn_dcn_scanout::Queue::kMaxSlots] {};
     uint64_t gfxSubmitEpoch {0};
     bool navi33GfxPrioEnabled {false};
     uint32_t displayGfxWaiting {0};
@@ -970,7 +972,6 @@ class RedNaviProbe : public IOService {
     bool cpuScanoutFlipEnabled {true};
     rn_dcn_scanout::CpuWriter cpuWriter {};
     uint32_t cpuLastSlot {0};
-    uint32_t cpuSupersededSurface {0};
     uint32_t countNonDisplayGfxInFlight();
     void publishNavi33GfxPrio(bool force = false);
     int present(const IOUserClient *owner, uint32_t surface, bool wait, bool check = false);
@@ -981,7 +982,8 @@ class RedNaviProbe : public IOService {
     bool scanoutAccessPermitted(const IOAccelRedNaviClient *owner);
     bool snapshotTaskGfxFence(task_t task, uint32_t *outOwner, uint32_t *outSeq);
     void clearArmedFlipLocked();
-    void clearDirectSurfaceFencesLocked();
+    uint32_t retireDirectWritersLocked(uint32_t occupied = 0);
+    bool directFenceReachedLocked(uint32_t surface, uint32_t owner, uint32_t seq);
     void resetCpuScanoutLocked(bool clearLastSlot = false);
     IOReturn commitDirectFlipLocked(uint32_t id, uint32_t seed, uint32_t surface, bool skipPublish);
     void drainArmedDirectScanoutLocked(bool allowSync);
@@ -992,8 +994,8 @@ class RedNaviProbe : public IOService {
     IOReturn recordDirectPresentation(IOReturn result);
     IOReturn restoreDirectScanout();
     IOReturn acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out, uint64_t needBytes,
-                                   rn_dcn_scanout::CpuScanoutLayout *layout);
-    IOReturn flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped);
+                                   rn_dcn_scanout::CpuScanoutLayout *layout, rn_dcn_scanout::CpuAcquireOptions *options);
+    IOReturn flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped, uint64_t *receipt);
     void closeScanout(const IOUserClient *owner);
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint64_t kBoMaxBytes = 2ull << 30;   // up to 2 GiB per buffer
@@ -1003,10 +1005,26 @@ class RedNaviProbe : public IOService {
     bool navi33SharedSurfaceEnabled {false};
     bool navi33SharedSurfaceDemandOnly {true};
     bool navi33SharedSurfaceLabEnabled {false};
+    struct HostReservation;
+    rn_host_budget::Tracker hostTracker {}; // charged by backing, under boLock
+    bool keepDisplayMemory(task_t requester) const {
+        const task_t owner = __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE);
+        return rn_host_budget::protect(navi33Card, liveScanoutEnabled, requester == TASK_NULL,
+            owner != TASK_NULL, owner != TASK_NULL && owner == requester && current_task() == owner);
+    }
+    uint64_t hostLimit(task_t requester) const {
+        return boBudget - (keepDisplayMemory(requester) ? rn_host_budget::reserve(boBudget) : 0);
+    }
     uint64_t hostImportBytes {0};
     uint64_t hostImportBudget {2048ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
     uint64_t boBudget {4096ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
     uint32_t boCount {0};
+    rn_slots::FreeCursor freeBoSlots;              // under boLock, including GART and shared surface allocation
+    int firstFreeBoLocked() {
+        if (!bos) return -1;
+        const uint32_t slot = freeBoSlots.find(boCount, [this](uint32_t i) { return bos[i].size != 0; });
+        return slot < kBoCap ? static_cast<int>(slot) : -1;
+    }
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
     struct rn_gmc gmcLive {};
     bool gfxQueueOk {false};                       // the graphics queue is mapped and passed its self test (rednavi_gfx_queue=1)
@@ -1220,8 +1238,9 @@ class RedNaviProbe : public IOService {
                                         int *smuRcOut = nullptr, uint32_t *smuRespOut = nullptr);
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
-    int createHostBo(uint64_t size, bool writeCombine = false, bool gart = true);
-    int importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly);
+    int createHostBo(uint64_t size, bool writeCombine = false, bool gart = true,
+                     task_t requester = TASK_NULL, int32_t pid = 0);
+    int importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly, int32_t pid);
     int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes, uint32_t ownerTag);
     int importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
                                       uint64_t bytes, int expectedBoIdx, uint32_t ownerTag);
@@ -1247,7 +1266,8 @@ class RedNaviProbe : public IOService {
     void releaseSharedSurfacesForOwner(uint32_t ownerTag);
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
-    int createNavi33HostBo(uint64_t size, bool needGart = true); // host BO on Navi 33 (GART-mapped only when needGart)
+    int createNavi33HostBo(uint64_t size, bool needGart = true,
+                           task_t requester = TASK_NULL, int32_t pid = 0); // host BO on Navi 33 (GART-mapped only when needGart)
     bool ensureNavi33BoGartMapped(int idx);        // lazy VMID0 GART mapping for diagnostic RN_UC_NATIVE_COMPUTE
     void navi33GartWritePte(uint32_t page, uint64_t pte);
     void navi33GartFlushWrites();
@@ -1279,6 +1299,7 @@ class RedNaviProbe : public IOService {
     struct RNBoShare { rn_share::Token token; int32_t boIdx; bool used; rn_uc_bo_metadata meta; };
     static constexpr uint32_t kMaxBoShare = 1024;
     RNBoShare *boShare {nullptr};
+    rn_bo::ExportSlots<kMaxBoShare> boExports;
     rn_share::Mixer boShareMixer;                  // under boLock
     rn_share::Mixer syncShareMixer;                // under shareLock
     uint32_t shareStirCount {0};
@@ -1639,6 +1660,14 @@ private:
     void navi33StartMemoryAndP6(Navi33StartCtx &s) __attribute__((noinline));
     void navi33StartP7GartAndPsp(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
     void navi33StartP7PrefixFw(Navi33StartCtx &s) __attribute__((noinline));
+    template<class Input>
+    void navi33LoadP7(Navi33StartCtx &s, const rn_navi33::p7_fw::Image &fw,
+                      const char *bootArg, const char *property, const char *loaded) __attribute__((noinline));
+    rn_navi33::p7_fw::Submission navi33SubmitFirmware(
+        const Navi33StartCtx &s, const rn_navi33::p7_fw::Image &fw,
+        uint32_t priorFence, const uint32_t *words);
+    void navi33PublishP7(const Navi33StartCtx &s, const rn_navi33::p7_fw::Load &load,
+                         const rn_navi33::p7_fw::Submission &r);
     void navi33StartNativeRlc(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
     void navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard &nativeInit) __attribute__((noinline));
     void navi33StartP7TailFw(Navi33StartCtx &s) __attribute__((noinline));
@@ -4882,10 +4911,12 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     if (name && name->isEqualTo("rednavi-dcn-cpu-acquire"))
         return acquireCpuScanoutSlot(static_cast<rn_dcn_scanout::CpuScanoutSlot *>(p1),
                                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2)),
-                                     static_cast<rn_dcn_scanout::CpuScanoutLayout *>(p3));
+                                     static_cast<rn_dcn_scanout::CpuScanoutLayout *>(p3),
+                                     static_cast<rn_dcn_scanout::CpuAcquireOptions *>(p4));
     if (name && name->isEqualTo("rednavi-dcn-cpu-flip"))
         return flipCpuScanoutSlot(static_cast<const rn_dcn_scanout::CpuScanoutSlot *>(p1),
-                                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2)));
+                                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2)),
+                                  static_cast<uint64_t *>(p3));
     if (name && name->isEqualTo("rednavi-dcn-cpu-cancel")) {
         if (!modeLock || !p1) return kIOReturnBadArgument;
         RNLockGuard guard(modeLock);
@@ -6035,13 +6066,17 @@ class IOAccelRedNaviClient : public IOUserClient {
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint64_t *boVramCharged {nullptr};             // bitset (kMaxHandles/64): handle charged against clientPid VRAM in BO_CREATE
     uint32_t boUsed {0};
+    rn_slots::FreeCursor freeHandles;              // under the client lock
+    uint32_t firstFreeHandle() {
+        return freeHandles.find(kMaxHandles, [this](uint32_t i) { return boIdx[i] >= 0; });
+    }
     task_t importTask {nullptr};
     bool admin {false};                            // the opener is an administrator (the laboratory switch asks for it whatever rednavi_uc_anyone says)
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; bool prt; uint32_t offsetPages; };   // prt: an unbacked range (RN_VA_MAP_PRT); handle 0, nothing may be submitted from it
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
     uint32_t mapHighWater {0};                     // 1 past highest occupied slot in maps[]; avoids full 65536-entry scans
-    mutable uint32_t lastIbMapIdx {0};             // last IB mapping hit in inMap() for O(1) steady-state submit validation
+    rn_va::IbMapHints ibMaps[RN_UC_SUBMIT_MAX_IB] {}; // client lock, same lifetime as maps
     int vmSlot {0};                                // 0: none yet; on Navi 33: virtual VM slot (1..64); on Navi 32: HW VMID (1..7)
     int clientRegIdx {-1};                         // index in gpuOwner->clients[], or -1
     uint32_t ownerTag {0};                         // this connection's tag in the probe's owner counter: the work a shared syncobj waits for is found by it (0: none yet)
@@ -6072,6 +6107,10 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
         }
         if (prop) prop->release();
+    }
+    int32_t hostCreatorPid() {
+        if (clientPid <= 0) captureClientCreator();
+        return clientPid;
     }
     friend class RedNaviProbe;
 
@@ -6137,20 +6176,8 @@ class IOAccelRedNaviClient : public IOUserClient {
         return true;
     }
     // Is [va, va + len) inside one mapping of this connection's address space? An unbacked (PRT) range is not: an IB may not live in it.
-    bool inMap(uint64_t va, uint64_t len) const {
-        if (lastIbMapIdx < mapHighWater) {
-            const Map &m = maps[lastIbMapIdx];
-            if (m.used && !m.prt && va >= m.va && len <= m.size && va - m.va <= m.size - len)
-                return true;
-        }
-        for (uint32_t i = 0; i < mapHighWater; i++) {
-            if (!maps[i].used || maps[i].prt) continue;
-            if (va >= maps[i].va && len <= maps[i].size && va - maps[i].va <= maps[i].size - len) {
-                lastIbMapIdx = i;
-                return true;
-            }
-        }
-        return false;
+    bool inMap(uint32_t ib, uint64_t va, uint64_t len) {
+        return ibMaps[ib].contains(maps, mapHighWater, {va, len});
     }
     // On Navi 33 a buffer of a connection is in the GART window and not in an
     // address space of its own: a command buffer has to be inside one of the
@@ -6270,6 +6297,16 @@ class IOAccelRedNaviClient : public IOUserClient {
             vmSlot = 0;
         }
         IOLockUnlock(gpuOwner->queueLock);
+        // A missing producer cannot later certify EOP. Settle only its
+        // observed completions before releasing its fence page, outside
+        // queueLock. Unconfirmed DMA keeps the affected slots unavailable.
+        if (unregistered && gpuOwner->navi33Card && !controlOnly && gpuIdle &&
+            ownerTag && fenceIdx >= 0 && gpuOwner->modeLock) {
+            RNLockGuard guard(gpuOwner->modeLock);
+            gpuOwner->directScanout.retireFences([this](uint32_t owner, uint32_t seq) {
+                return owner == ownerTag && reached(seq);
+            });
+        }
         bool vmGiveAcked = true;
         if (releaseSlot > 0) {
             wakeSharedWaiters();
@@ -6281,6 +6318,17 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (teardown.quarantineBos) {
             IOLog("RedNavi: client close with unconfirmed DMA/TLB flush (idle=%d unmap=%d vm=%d); quarantining client BOs\n",
                   gpuIdle ? 1 : 0, allUnmapsAcked ? 1 : 0, vmGiveAcked ? 1 : 0);
+        } else if (unregistered && gpuOwner->navi33Card && gpuOwner->renderEnabled &&
+                   !controlOnly && ownerTag && gpuOwner->modeLock) {
+            int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
+            {
+                RNLockGuard guard(gpuOwner->modeLock);
+                if (gpuOwner->rendered.producerTag == ownerTag) {
+                    gpuOwner->rendered.producerDrained(ownerTag, unpin);
+                    gpuOwner->publishNavi33ScanMaybe(true);
+                }
+            }
+            for (int index : unpin) if (index >= 0) gpuOwner->destroyBo(index);
         }
         uint64_t freedVram = 0ull;
         for (uint32_t i = 0; i < kMaxHandles; i++) {
@@ -6297,6 +6345,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator, -static_cast<int64_t>(freedVram));
         }
         boUsed = 0;
+        freeHandles = {};
         if (sharedGrants) sharedGrants->clear();
         if (gpuOwner->navi33Card && ownerTag) gpuOwner->releaseSharedSurfacesForOwner(ownerTag);
         if (fenceIdx >= 0) {
@@ -6342,15 +6391,9 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // The timeline value: the highest point whose work is done. Done work leaves the pending list.
     uint64_t tlNow(Syncobj &s) {
-        uint64_t v = s.tlValue;
-        uint32_t keep = 0;
-        for (uint32_t i = 0; i < s.npend; i++) {
-            if (workDone(s.pend[i].owner, s.pend[i].seq)) { if (s.pend[i].point > v) v = s.pend[i].point; }
-            else s.pend[keep++] = s.pend[i];
-        }
-        s.npend = keep;
-        s.tlValue = v;
-        return v;
+        s.tlValue = rn_sync_order::retireTimeline(s.pend, s.npend, s.tlValue,
+            [this](uint32_t owner, uint32_t seq) { return workDone(owner, seq); });
+        return s.tlValue;
     }
     bool binDone(Syncobj &s) {
         if (s.binSignaled) return true;
@@ -6371,18 +6414,11 @@ class IOAccelRedNaviClient : public IOUserClient {
         return s.npend < Syncobj::kPendCap;
     }
     bool canAttachBatch(const rn_uc_sync_ref *pts, uint32_t count) {
-        for (uint32_t i = 0; i < count; i++) {
-            Syncobj *o = findSync(pts[i].handle);
-            if (!o) return false;
-            if (pts[i].point == 0) continue;
-            tlNow(*o);
-            uint32_t extra = 0;
-            for (uint32_t j = 0; j <= i; j++) {
-                if (pts[j].point != 0 && findSync(pts[j].handle) == o) extra++;
-            }
-            if (o->npend + extra > Syncobj::kPendCap) return false;
-        }
-        return true;
+        return rn_sync_order::canAttachBatch<RN_UC_SUBMIT_SYNC_MAX>(
+            pts, count,
+            [this](uint32_t h) { return findSync(h); },
+            [this](Syncobj &s, uint64_t point) { return canAttach(s, point); },
+            [this](Syncobj &s) { tlNow(s); });
     }
     void attachWork(Syncobj &s, uint64_t point, uint32_t seq, uint32_t owner) {
         if (!owner) owner = ownerTag;      // work always belongs to a connection's fence; an owner of 0 would read as "done"
@@ -6497,7 +6533,15 @@ class IOAccelRedNaviClient : public IOUserClient {
         memset(out, 0, outSize);
         const struct rn_drm_info *li = gpuOwner->asic ? gpuOwner->asic->drm_info : nullptr;
         if (!li) return kIOReturnUnsupported;                                // a card outside the ASIC table: nothing to answer with
-        const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
+        const uint64_t gttTotal = gpuOwner->hostLimit(importTask);
+        // A display allocation can temporarily push global usage above a regular
+        // client's usable cap. Never report negative headroom to Mesa.
+        uint64_t gttUsed = 0;
+        if (r->query == AMDGPU_INFO_MEMORY || r->query == AMDGPU_INFO_GTT_USAGE) {
+            RNLockGuard guard(gpuOwner->boLock);
+            const uint64_t used = gpuOwner->boBytes + gpuOwner->hostTracker.pending.total;
+            gttUsed = used < gttTotal ? used : gttTotal;
+        }
         switch (r->query) {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
         case AMDGPU_INFO_DEV_INFO: {
@@ -6890,80 +6934,11 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (publish) gpuOwner->publishNavi33Irq();
     }
 
-    // Waits one bounded step according to the hybrid wait policy, releasing `lock`
-    // while spinning or sleeping so other threads on this connection can submit,
-    // map, or create objects concurrently. Caller holds `lock`; `lock` is held on
-    // return. `shareHeld` says the caller also holds the probe's shareLock — only the syncobj selectors do, and
-    // only when rednavi_share=1 (with the arg absent shareLock does not exist and the flag is never passed true).
-    // It is dropped and retaken wherever `lock` is, so a sleeping syncobj wait never holds it. Returns
-    // kIOReturnSuccess to keep polling, kIOReturnTimeout when the timeout has elapsed, or kIOReturnAborted
-    // if the client is closing.
-    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs, CompletionWait *irq = nullptr, bool shareHeld = false, bool noSpin = false) {
-        if (irq) irq->wokeByEop = false;
-        if (closing) return kIOReturnAborted;
-        IOLock *sLock = shareHeld ? gpuOwner->shareLock : nullptr;
-        const uint64_t now = rn_now_ns();
-        const uint64_t elapsed = now >= startNs ? (now - startNs) : 0;
-        const rn_wait::Step step = rn_wait::nextStep(elapsed, timeoutNs, gpuOwner->fastWaitEnabled);
-        if (step.action == rn_wait::Action::DoneTimeout) return kIOReturnTimeout;
-        activeWaits++;
-        if (irq && irq->armed) {
-            IOLock *irqLock = gpuOwner->navi33IrqLock;
-            IOLockLock(irqLock);
-            IOLockUnlock(lock);
-            if (sLock) IOLockUnlock(sLock);
-            if (irq->wakeSeen == gpuOwner->irqWakeGen) {
-                const uint64_t remaining = timeoutNs - elapsed;
-                const uint32_t ns = remaining < 10000000ull ? static_cast<uint32_t>(remaining) : 10000000u;
-                AbsoluteTime deadline = 0;
-                clock_interval_to_deadline(ns, 1u, &deadline);
-                IOLockSleepDeadline(irqLock, &gpuOwner->irqWakeGen, deadline, THREAD_UNINT);
-            }
-            irq->wokeByEop = irq->eopSeen != gpuOwner->deliveredEops;
-            irq->eopSeen = gpuOwner->deliveredEops;
-            irq->wakeSeen = gpuOwner->irqWakeGen;
-            IOLockUnlock(irqLock);
-            IOLockLock(lock);
-            if (sLock) IOLockLock(sLock);
-        } else if (step.action == rn_wait::Action::SpinUs && !noSpin) {
-            IOLockUnlock(lock);
-            if (sLock) IOLockUnlock(sLock);
-            IODelay(step.durationUs);
-            IOLockLock(lock);
-            if (sLock) IOLockLock(sLock);
-        } else if (step.action == rn_wait::Action::SleepUs || step.action == rn_wait::Action::SpinUs) {
-            if (sLock) IOLockUnlock(sLock);
-            const uint64_t remUs = ((timeoutNs - elapsed) + 999ull) / 1000ull;
-            uint32_t sleepUs = (step.action == rn_wait::Action::SpinUs) ? rn_wait::kSubMsStepUs : step.durationUs;
-            if (remUs < sleepUs) sleepUs = remUs ? static_cast<uint32_t>(remUs) : 1u;
-            AbsoluteTime deadline = 0;
-            clock_interval_to_deadline(sleepUs, 1000u, &deadline);
-            IOLockSleepDeadline(lock, &waitEvent, deadline, THREAD_UNINT);
-            if (sLock) IOLockLock(sLock);
-        } else if (gpuOwner->fastWaitEnabled) {
-            if (sLock) IOLockUnlock(sLock);
-            AbsoluteTime deadline = 0;
-            clock_interval_to_deadline(step.durationUs, 1000u, &deadline);
-            IOLockSleepDeadline(lock, &waitEvent, deadline, THREAD_UNINT);
-            if (sLock) IOLockLock(sLock);
-        } else {
-            IOLockUnlock(lock);
-            if (sLock) IOLockUnlock(sLock);
-            IOSleep(1);
-            IOLockLock(lock);
-            if (sLock) IOLockLock(sLock);
-        }
-        activeWaits--;
-        if (closing) {
-            if (activeWaits == 0) IOLockWakeup(lock, &activeWaits, false);
-            return kIOReturnAborted;
-        }
-        return kIOReturnSuccess;
-    }
+    IOReturn waitStep(uint64_t startNs, uint64_t timeoutNs, CompletionWait *irq = nullptr,
+                      bool *shareHeld = nullptr, bool noSpin = false);
 
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
-    // `shareHeld` says the caller holds the probe's shareLock (the SUBMIT selector does, when rednavi_share=1).
-    IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly, bool shareHeld = false) {
+    IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly, bool &shareHeld) {
         const uint64_t startNs = rn_now_ns();
         const uint64_t timeoutNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
         CompletionWait irq = completionWait(syncsIrqCapable(&handle, &point, 1, forSubmit, availableOnly));
@@ -6975,7 +6950,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (forSubmit && irq.armed && !syncsIrqCapable(&handle, &point, 1, false, availableOnly))
                 irq.armed = false;
             const bool noSpin = !irq.armed && syncsWaitVcn(&handle, &point, 1);
-            const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld, noSpin);
+            const IOReturn wr = waitStep(startNs, timeoutNs, &irq, &shareHeld, noSpin);
             if (wr != kIOReturnSuccess) return wr;
         }
     }
@@ -6984,7 +6959,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     // When work is already attached on the exact same single-FIFO ring, the GPU FIFO
     // and full RELEASE_MEM cache flush enforce ordering with zero CPU wait.
     IOReturn syncWaitForSubmit(uint32_t handle, uint64_t point, uint32_t targetRing,
-                               uint32_t timeoutMs, bool shareHeld, bool *releasedLock) {
+                               uint32_t timeoutMs, bool &shareHeld, bool *releasedLock) {
         const uint64_t startNs = rn_now_ns();
         const uint64_t timeoutNs = static_cast<uint64_t>(timeoutMs) * 1000000ull;
         for (;;) {
@@ -6995,13 +6970,10 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (point == 0u) {
                 act = rn_sync_order::decideBinaryWait(done, s->binSeq, targetRing);
             } else {
-                rn_sync_order::PendingEntry entries[Syncobj::kPendCap];
+                // The client and (when needed) share locks still protect
+                // this list. No entry pointer survives the wait below.
                 const uint32_t n = s->npend <= Syncobj::kPendCap ? s->npend : Syncobj::kPendCap;
-                for (uint32_t j = 0u; j < n; j++) {
-                    entries[j].point = s->pend[j].point;
-                    entries[j].seq = s->pend[j].seq;
-                }
-                act = rn_sync_order::decideTimelineWait(done, point, entries, n, targetRing);
+                act = rn_sync_order::decideTimelineWait(done, point, s->pend, n, targetRing);
             }
             if (act == rn_sync_order::SubmitWaitAction::Done ||
                 act == rn_sync_order::SubmitWaitAction::SameRingOrdered) {
@@ -7202,12 +7174,12 @@ public:
         // local syncobjs (the common Metal/RADV desktop case) stay completely lock-free
         // with respect to other processes even when rednavi_share=1 is active.
         // Lock order: client `lock`, then shareLock, then queueLock/boLock/navi33IrqLock;
-        // waitStep drops and retakes shareLock wherever it drops `lock`.
+        // waitStep rechecks the connection after reacquiring the client lock.
         const bool explicitShareSel =
             (selector >= RN_UC_SYNCOBJ_EXPORT && selector <= RN_UC_SYNCOBJ_IMPORT_FENCE);
         const bool localSyncSel = selector == RN_UC_SUBMIT ||
             (selector >= RN_UC_SYNCOBJ_DESTROY && selector <= RN_UC_SYNCOBJ_TRANSFER);
-        const bool shareHeld = gpuOwner->shareEnabled &&
+        bool shareHeld = gpuOwner->shareEnabled &&
             (explicitShareSel || (localSyncSel && clientUsesSharedSync()));
         if (shareHeld) IOLockLock(gpuOwner->shareLock);
         IOReturn rc = kIOReturnBadArgument;
@@ -7224,7 +7196,7 @@ public:
                                        gpuOwner->navi33NativeReady;
                 o->gart_base = gpuOwner->navi33Card ? gpuOwner->navi33Gmc.gart_start
                                                     : 0x2000000000ull;
-                o->gart_bytes = gpuOwner->boBudget;                // no longer a window: the host memory the kext may wire for buffers
+                o->gart_bytes = gpuOwner->hostLimit(importTask);                // no longer a window: the host memory the kext may wire for buffers
                 o->max_bo_bytes = RedNaviProbe::kBoMaxBytes;
                 o->bo_count = boUsed;
                 o->bo_limit = kMaxHandles;
@@ -7263,9 +7235,10 @@ public:
                 int idx = -1;
                 if (!scan && !in->flags) {
                     const uint64_t reqSize = in->size;
+                    const int32_t pid = hostCreatorPid();
                     {
                         UnlockedOpGuard unlock(this);
-                        idx = gpuOwner->createHostBo(reqSize, false, false);   // not in the GART window: the address spaces map it from its page list
+                        idx = gpuOwner->createHostBo(reqSize, false, false, importTask, pid);   // not in the GART window: the address spaces map it from its page list
                     }
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
                     if (closing) {
@@ -7283,8 +7256,7 @@ public:
                     if (scan) gpuOwner->publishLiveScanout();
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
                 }
-                uint32_t h = 0;
-                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                const uint32_t h = firstFreeHandle();
                 if (h == kMaxHandles) {
                     {
                         UnlockedOpGuard unlock(this);
@@ -7330,8 +7302,7 @@ public:
                         const rn_navi33::shared_surface::Grant *grant =
                             sharedGrants ? sharedGrants->lookup(in.address, in.size) : nullptr;
                         if (!grant) { rc = kIOReturnNotPermitted; break; }
-                        uint32_t h = 0;
-                        while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                        const uint32_t h = firstFreeHandle();
                         if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
                         const int idx = gpuOwner->importNavi33SharedSurfaceGrant(
                             grant->entrySerial, grant->iosurfaceId, grant->plane, in.size, grant->boIdx, ownerTag);
@@ -7356,8 +7327,7 @@ public:
                     // strictly gated on rednavi_surface_share_lab=1 + administrator privilege.
                     if (!gpuOwner->navi33SharedSurfaceLabEnabled) { rc = kIOReturnUnsupported; break; }
                     if (!admin) { rc = kIOReturnNotPrivileged; break; }
-                    uint32_t h = 0;
-                    while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                    const uint32_t h = firstFreeHandle();
                     if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
                     const uint32_t surfId = static_cast<uint32_t>((in.address >> 12) & 0xffffffffu);
                     const uint32_t plane = static_cast<uint32_t>((in.address >> 44) & 0xffu);
@@ -7388,9 +7358,10 @@ public:
                     ((in.address | in.size) & 4095) || in.address >= userLimit || in.size > userLimit - in.address) break;
                 if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
                 int idx = -1;
+                const int32_t pid = hostCreatorPid();
                 {
                     UnlockedOpGuard unlock(this);
-                    idx = gpuOwner->importHostBo(importTask, in.address, in.size, true);
+                    idx = gpuOwner->importHostBo(importTask, in.address, in.size, true, pid);
                 }
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 if (closing) {
@@ -7401,8 +7372,7 @@ public:
                     rc = kIOReturnAborted;
                     break;
                 }
-                uint32_t h = 0;
-                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                const uint32_t h = firstFreeHandle();
                 if (h == kMaxHandles) {
                     {
                         UnlockedOpGuard unlock(this);
@@ -7434,9 +7404,10 @@ public:
                     ((in.addr | in.size) & 4095) || in.addr >= userLimit || in.size > userLimit - in.addr) break;
                 if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
                 int idx = -1;
+                const int32_t pid = hostCreatorPid();
                 {
                     UnlockedOpGuard unlock(this);
-                    idx = gpuOwner->importHostBo(importTask, in.addr, in.size, false);
+                    idx = gpuOwner->importHostBo(importTask, in.addr, in.size, false, pid);
                 }
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 if (closing) {
@@ -7447,8 +7418,7 @@ public:
                     rc = kIOReturnAborted;
                     break;
                 }
-                uint32_t h = 0;
-                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                const uint32_t h = firstFreeHandle();
                 if (h == kMaxHandles) {
                     {
                         UnlockedOpGuard unlock(this);
@@ -7481,6 +7451,7 @@ public:
                 const bool chargedVram = boChargedVram(handle - 1);
                 setBoChargedVram(handle - 1, false);
                 boIdx[handle - 1] = -1;
+                freeHandles.released(handle - 1);
                 boUsed--;
                 if (chargedVram && gpuOwner->bos && gpuOwner->bos[idx].dom != 0 && clientPid > 0) {
                     gpuOwner->recordNavi33PidVramDelta(clientPid, clientCreator,
@@ -7585,7 +7556,7 @@ public:
                         // in that address space: the bound hardware VMID travels in
                         // the indirect buffer packet and the CP fetches through it.
                         // Without user VM enabled on Navi 33 it stays in GART.
-                        !(useVm ? (vmSlot > 0 && inMap(ibVa, dwords * 4ull))
+                        !(useVm ? (vmSlot > 0 && inMap(i, ibVa, dwords * 4ull))
                                 : inGartBuffer(ibVa, dwords * 4ull))) { badIb = true; break; }
                     // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
                     // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
@@ -7639,7 +7610,7 @@ public:
                                 countedYield = true;
                             }
                             releasedLockForWait = true;
-                            const IOReturn wr = waitStep(prioStartNs, capNs, nullptr, shareHeld, true);
+                            const IOReturn wr = waitStep(prioStartNs, capNs, nullptr, &shareHeld, true);
                             if (wr == kIOReturnAborted) { prioRc = kIOReturnAborted; break; }
                             if (wr == kIOReturnTimeout) break;
                         } else {
@@ -7648,7 +7619,7 @@ public:
                                 countedThrottle = true;
                             }
                             releasedLockForWait = true;
-                            const IOReturn wr = waitStep(prioStartNs, capNs, &prioIrq, shareHeld, true);
+                            const IOReturn wr = waitStep(prioStartNs, capNs, &prioIrq, &shareHeld, true);
                             if (wr == kIOReturnAborted) { prioRc = kIOReturnAborted; break; }
                             if (wr == kIOReturnTimeout) break;
                         }
@@ -7659,7 +7630,7 @@ public:
                 // syncWaitOne / prio wait may have released `lock`: re-verify maps and out syncobjs, then lazily allocate fence page.
                 if (releasedLockForWait) {
                     for (uint32_t i = 0; i < ibCount; i++) {
-                        if (!(useVm ? (vmSlot > 0 && inMap(chain[i].va, chain[i].dwords * 4ull))
+                        if (!(useVm ? (vmSlot > 0 && inMap(i, chain[i].va, chain[i].dwords * 4ull))
                                     : inGartBuffer(chain[i].va, chain[i].dwords * 4ull))) { badSync = true; break; }
                     }
                     if (!canAttachBatch(in->out, in->out_count)) badSync = true;
@@ -7707,7 +7678,7 @@ public:
                         waitedForVmid = true;
                     }
                     IOLockUnlock(gpuOwner->queueLock);
-                    const IOReturn wr = waitStep(bindStartNs, bindTimeoutNs, &bindIrq, shareHeld, true);
+                    const IOReturn wr = waitStep(bindStartNs, bindTimeoutNs, &bindIrq, &shareHeld, true);
                     if (wr == kIOReturnAborted) { bindRc = kIOReturnAborted; break; }
                     if (wr == kIOReturnTimeout) {
                         IOLockLock(gpuOwner->queueLock);
@@ -7721,7 +7692,7 @@ public:
                     // waitStep released `lock` (and `shareLock`): re-validate maps & out syncobjs before retrying bind.
                     bool stillValid = true;
                     for (uint32_t i = 0; i < ibCount; i++) {
-                        if (!(useVm ? (vmSlot > 0 && inMap(chain[i].va, chain[i].dwords * 4ull))
+                        if (!(useVm ? (vmSlot > 0 && inMap(i, chain[i].va, chain[i].dwords * 4ull))
                                     : inGartBuffer(chain[i].va, chain[i].dwords * 4ull))) {
                             stillValid = false;
                             break;
@@ -7844,7 +7815,7 @@ public:
                         servedByIrq = 1;
                         if (seqDone(fenceWord(ring), in->seq)) break;
                     }
-                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, false, ring == 2u);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, nullptr, ring == 2u);
                     if (irq.wokeByEop) servedByIrq = 1;
                     if (wr == kIOReturnAborted) { waitAborted = true; break; }
                     if (wr == kIOReturnTimeout) break;
@@ -7914,7 +7885,11 @@ public:
             }
             break;
         case RN_UC_DCN_ACQUIRE:
-            if (sized(args, sizeof(rn_uc_dcn_targets), sizeof(rn_uc_dcn_lease))) {
+            if (sized(args, sizeof(rn_uc_dcn_wide_targets), sizeof(rn_uc_dcn_lease))) {
+                const auto in = *static_cast<const rn_uc_dcn_wide_targets *>(args->structureInput);
+                rc = gpuOwner->acquireRenderTarget(this, in.base,
+                    *static_cast<rn_uc_dcn_lease *>(args->structureOutput), in.extra_va);
+            } else if (sized(args, sizeof(rn_uc_dcn_targets), sizeof(rn_uc_dcn_lease))) {
                 const auto in = *static_cast<const rn_uc_dcn_targets *>(args->structureInput);
                 rc = gpuOwner->acquireRenderTarget(this, in, *static_cast<rn_uc_dcn_lease *>(args->structureOutput));
             } else if (sized(args, sizeof(rn_uc_dcn_acquire), sizeof(rn_uc_dcn_lease))) {
@@ -8189,7 +8164,7 @@ public:
                     if (forSubmit && irq.armed && !syncsIrqCapable(in->handles, in->points, in->count, false, availOnly))
                         irq.armed = false;
                     const bool noSpin = !irq.armed && syncsWaitVcn(in->handles, in->points, in->count);
-                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, shareHeld, noSpin);
+                    const IOReturn wr = waitStep(startNs, timeoutNs, &irq, &shareHeld, noSpin);
                     if (wr != kIOReturnSuccess) {
                         if (wr == kIOReturnTimeout && !availOnly && timeoutNs > 0) {
                             bool didReset = false;
@@ -8281,7 +8256,7 @@ public:
                     o->caps |= RN_CAP_DISPLAY_ROLE;
                     if (gpuOwner->renderEnabled && controlOnly && importTask &&
                         importTask == __atomic_load_n(&gpuOwner->displayRoleTask, __ATOMIC_ACQUIRE))
-                        o->caps |= RN_CAP_DCN_TARGETS | RN_CAP_DCN_HOST_TARGETS;
+                        o->caps |= RN_CAP_DCN_TARGETS | RN_CAP_DCN_HOST_TARGETS | RN_CAP_DCN_WIDE_TARGETS;
                     if (gpuOwner->navi33Card && gpuOwner->asyncFlipConfigured &&
                         gpuOwner->navi33IrqOwner && gpuOwner->navi33IrqPlatform &&
                         gpuOwner->navi33GfxIrq && gpuOwner->gfxQueueOk) {
@@ -8324,8 +8299,7 @@ public:
                 rn_uc_bo_metadata meta {};
                 const int idx = gpuOwner->importSharedBo(tok, &meta);
                 if (idx < 0) { rc = kIOReturnNotFound; break; }
-                uint32_t h = 0;
-                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                const uint32_t h = firstFreeHandle();
                 if (h == kMaxHandles) { gpuOwner->destroyBo(idx); rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
                 setBoChargedVram(h, false);
@@ -8667,6 +8641,8 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(IOAccelRedNaviClient, IOUserClient)
+
+#include "rn_client_wait.h"
 
 IOReturn RedNaviProbe::registerFenceNotify(IOAccelRedNaviClient *client, mach_port_t port, io_user_reference_t refCon) {
     if (!notifyLock || !client) return kIOReturnNotReady;
@@ -9233,6 +9209,7 @@ void RedNaviProbe::destroyBoLocked(int idx, DetachedBoResources *detached) {
         if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
         IOMemoryDescriptor *vmd = bos[idx].vmd;
         bos[idx] = {};
+        freeBoSlots.released(static_cast<uint32_t>(idx));
         if (detached) detached->vmd = vmd;
         else if (vmd) vmd->release();
         return;
@@ -9244,9 +9221,11 @@ void RedNaviProbe::destroyBoLocked(int idx, DetachedBoResources *detached) {
     local.md = bos[idx].md;
     local.size = bos[idx].size;
     local.importReadOnly = bos[idx].importReadOnly;
+    if (bos[idx].navi33) hostTracker.release(bos[idx].hostOwner, bos[idx].size);
     boBytes -= bos[idx].size;
     if (bos[idx].imported) hostImportBytes -= bos[idx].size;
     bos[idx] = {};
+    freeBoSlots.released(static_cast<uint32_t>(idx));
     if (detached) *detached = local;
     else releaseDetachedBo(local);
 }
@@ -10258,13 +10237,19 @@ void RedNaviProbe::publishVramBo() {
 }
 
 void RedNaviProbe::publishNavi33BoStatsLocked() {
+    const auto largest = hostTracker.largest();
+    const bool protecting = navi33Card && (liveScanoutEnabled ||
+        __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE) != TASK_NULL);
     static const char *const n[] = {
         "bo_count", "bo_cap", "bo_bytes_mib", "bo_budget_mib",
         "host_import_mib", "host_import_budget_mib",
         "host_alloc_fails", "host_import_fails", "vm_unmap_inv_fails",
         "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages",
         "dev_pool_dropped_ranges", "vis_pool_dropped_pages", "gart_pool_dropped_pages",
-        "dev_pool_largest_mib", "shared_vram_mib"
+        "dev_pool_largest_mib", "shared_vram_mib",
+        "host_live_bos", "host_unknown_bos", "host_peak_mib", "host_pending_mib",
+        "host_largest_pid", "host_largest_mib", "host_peak_pid", "host_peak_pid_mib",
+        "display_reserve_mib", "display_import_reserve_mib", "display_reserve_denials"
     };
     const uint32_t v[] = {
         boCount,
@@ -10283,8 +10268,16 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         visPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(visPool.droppedPages),
         navi33GartPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(navi33GartPool.droppedPages),
         static_cast<uint32_t>(devPool.largestPages() >> 8),
-        static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20)
+        static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20),
+        hostTracker.live, hostTracker.unattributed, static_cast<uint32_t>(hostTracker.peakBytes >> 20),
+        static_cast<uint32_t>(hostTracker.pending.total >> 20),
+        static_cast<uint32_t>(largest.pid), static_cast<uint32_t>(largest.bytes >> 20),
+        static_cast<uint32_t>(hostTracker.peakOwner.pid), static_cast<uint32_t>(hostTracker.peakOwner.bytes >> 20),
+        protecting ? static_cast<uint32_t>(rn_host_budget::reserve(boBudget) >> 20) : 0u,
+        protecting ? static_cast<uint32_t>(rn_host_budget::reserve(hostImportBudget) >> 20) : 0u,
+        hostTracker.blocked
     };
+    static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]));
     rnPublish(this, "navi33-bo-stats", n, v, sizeof(v) / sizeof(v[0]));
 }
 
@@ -10334,16 +10327,60 @@ void RedNaviProbe::vramBoRefused(uint32_t reason, uint64_t size, const VramPool 
 }
 
 
-int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart) {
+// Reserve the bytes before dropping boLock for XNU wiring. A failure on any
+// path (including descriptor preparation) gives them back. Recheck the role
+// and both limits under the same lock that installs the BO.
+struct RedNaviProbe::HostReservation {
+    RedNaviProbe &probe;
+    task_t requester;
+    bool isImport;
+    uint64_t held {0};
+
+    HostReservation(RedNaviProbe &p, task_t task, bool imported)
+        : probe(p), requester(task), isImport(imported) {}
+    HostReservation(const HostReservation &) = delete;
+    HostReservation &operator=(const HostReservation &) = delete;
+
+    const char *checkLocked(uint64_t size) const {
+        using namespace rn_host_budget;
+        switch (check({probe.boBudget, probe.hostImportBudget},
+                      {probe.boBytes, probe.hostImportBytes}, probe.hostTracker.pending,
+                      size, isImport, probe.keepDisplayMemory(requester))) {
+            case Result::Total: return "bo_budget";
+            case Result::Import: return "import_budget";
+            case Result::Display: ++probe.hostTracker.blocked; return "display_reserve";
+            case Result::Ok: return nullptr;
+        }
+    }
+    const char *beginLocked(uint64_t size) {
+        if (const char *reason = checkLocked(size)) return reason;
+        if (probe.firstFreeBoLocked() < 0) return "no_slot";
+        probe.hostTracker.begin(size, isImport);
+        held = size;
+        return nullptr;
+    }
+    const char *finishLocked() {
+        const uint64_t size = held;
+        probe.hostTracker.end(size, isImport);
+        held = 0;
+        return checkLocked(size);
+    }
+    ~HostReservation() {
+        if (held) {
+            RNLockGuard guard(probe.boLock);
+            probe.hostTracker.end(held, isImport);
+        }
+    }
+};
+
+int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart, task_t requester, int32_t pid) {
     // On Navi 33 with user-VM enabled, user host BOs (gart == false) only need
     // wired physical DMA pages (b.bus[]) for 4-level user VM mapping; they do NOT
     // consume the 1 GiB VMID0 GART window or trigger MES GART TLB flushes.
-    if (navi33Card) return createNavi33HostBo(size, gart || !navi33VmEnabled);
+    if (navi33Card) return createNavi33HostBo(size, gart || !navi33VmEnabled, requester, pid);
     RNLockGuard g(boLock);
     if (!gpuLive || !bos || size == 0 || size > kBoMaxBytes) return -1;
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    const int slot = firstFreeBoLocked();
     if (slot < 0) return -1;
     size = (size + 4095ull) & ~4095ull;
     const uint32_t pages = static_cast<uint32_t>(size / 4096ull);
@@ -10417,11 +10454,12 @@ int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart) {
 // new to the hub, so no invalidation is needed for them (the same reason the
 // boot path does not need one for the queue memory).
 // Pinned user pages have no GART address or driver-provided CPU mapping.
-int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly) {
+int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly, int32_t pid) {
     if (!size || (size & 4095ull) || size > kBoMaxBytes) {
         recordHostBoFail(true, "bad_size", size);
         return -1;
     }
+    HostReservation reservation {*this, task, true};
     const char *failReason = "unknown";
     // Pre-check budgets and slot availability briefly under boLock, then drop boLock
     // across XNU VM page wiring and DMA scatter-gather so other processes (such as
@@ -10429,14 +10467,7 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
     {
         RNLockGuard guard(boLock);
         if (!bos) { failReason = "no_bos"; }
-        else if (boBytes + size > boBudget) { failReason = "bo_budget"; }
-        else if (hostImportBytes + size > hostImportBudget) { failReason = "import_budget"; }
-        else {
-            uint32_t slot = 0;
-            while (slot < boCount && bos[slot].size) slot++;
-            if (slot == kBoCap) failReason = "no_slot";
-            else failReason = nullptr;
-        }
+        else failReason = reservation.beginLocked(size);
     }
     if (failReason) {
         recordHostBoFail(true, failReason, size);
@@ -10477,22 +10508,23 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
     }
     if (ready) {
         RNLockGuard guard(boLock);
-        if (bos && boBytes + size <= boBudget && hostImportBytes + size <= hostImportBudget) {
-            uint32_t slot = 0;
-            while (slot < boCount && bos[slot].size) slot++;
-            if (slot < kBoCap) {
-                if (slot == boCount) boCount++;
+        failReason = reservation.finishLocked();
+        if (bos && !failReason) {
+            const int slot = firstFreeBoLocked();
+            if (slot >= 0) {
+                if (static_cast<uint32_t>(slot) == boCount) boCount++;
                 bos[slot] = {nullptr, dma, 0, size, bus, false};
                 bos[slot].navi33 = navi33Card;
                 bos[slot].imported = md;
                 bos[slot].importReadOnly = readOnly;
                 boBytes += size;
                 hostImportBytes += size;
+                if (navi33Card) bos[slot].hostOwner = hostTracker.charge(pid, size, boBytes);
                 return static_cast<int>(slot);
             }
             failReason = "race_no_slot";
-        } else {
-            failReason = "race_budget";
+        } else if (!bos) {
+            failReason = "no_bos";
         }
     }
     if (bus) IOFree(bus, busBytes);
@@ -10687,9 +10719,7 @@ IOReturn RedNaviProbe::handleSharedSurfaceV2(const rn_uc_shared_surface_req_v2 &
     if (req.op == RN_SHARED_SURF_RESERVE) {
         auto allocBo = [this](uint32_t needBytes) -> int {
             if (!bos) return -1;
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            const int slot = firstFreeBoLocked();
             if (slot < 0) return -1;
             uint64_t off = 0;
             bool allocOk = false;
@@ -10784,9 +10814,7 @@ IOReturn RedNaviProbe::handleSharedSurface(const rn_uc_shared_surface_req &req, 
     if (req.op == RN_SHARED_SURF_RESERVE) {
         auto allocBo = [this](uint32_t needBytes) -> int {
             if (!bos) return -1;
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+            const int slot = firstFreeBoLocked();
             if (slot < 0) return -1;
             uint64_t off = 0;
             bool allocOk = false;
@@ -10847,15 +10875,14 @@ IOReturn RedNaviProbe::exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t
     if (!bos || !boShare || idx < 0 || idx >= static_cast<int>(kBoCap)) return kIOReturnBadArgument;
     RNBo &b = bos[idx];
     if (!b.size || b.quarantined || b.imported || b.fixed) return kIOReturnUnsupported;
-    for (uint32_t i = 0; i < kMaxBoShare; i++) {
-        if (!boShare[i].used || boShare[i].boIdx != idx) continue;
-        if ((flags & RN_BO_EXPORT_SET_META) && meta) boShare[i].meta = *meta;
-        *out = boShare[i].token;
+    const bool existing = b.exportSlot != 0;
+    const uint32_t slot = boExports.acquire(boShare, idx, b.exportSlot);
+    if (slot == kMaxBoShare) return kIOReturnNoResources;
+    if ((flags & RN_BO_EXPORT_SET_META) && meta) boShare[slot].meta = *meta;
+    if (existing) {
+        *out = boShare[slot].token;
         return kIOReturnSuccess;
     }
-    uint32_t slot = kMaxBoShare;
-    for (uint32_t i = 0; i < kMaxBoShare; i++) if (!boShare[i].used) { slot = i; break; }
-    if (slot == kMaxBoShare) return kIOReturnNoResources;
     // Stir hardware entropy (RDRAND on x86_64) + kernel PRNG + monotonic time + pointers into the 256-bit sponge.
     boShareMixer.stirHardwareEntropy();
     boShareMixer.stir((static_cast<uint64_t>(random()) << 32) ^ static_cast<uint64_t>(random()));
@@ -10864,9 +10891,6 @@ IOReturn RedNaviProbe::exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t
     boShareMixer.stir(reinterpret_cast<uint64_t>(&b));
     boShareMixer.stir(++shareStirCount);
     boShare[slot].token = boShareMixer.next();
-    boShare[slot].boIdx = idx;
-    boShare[slot].used = true;
-    if ((flags & RN_BO_EXPORT_SET_META) && meta) boShare[slot].meta = *meta;
     *out = boShare[slot].token;
     return kIOReturnSuccess;
 }
@@ -10875,12 +10899,18 @@ IOReturn RedNaviProbe::exportBo(int idx, const rn_uc_bo_metadata *meta, uint32_t
 // alive until the last connection frees its handle. The stored metadata comes back with it. Caller holds the client lock; boLock is taken here.
 int RedNaviProbe::importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata *meta) {
     RNLockGuard g(boLock);
-    if (!boShare) return -1;
-    for (uint32_t i = 0; i < kMaxBoShare; i++) {
+    if (!bos || !boShare) return -1;
+    for (uint32_t i = 0; i < boExports.limit(); i++) {
         if (!boShare[i].used || boShare[i].token.lo != token.lo || boShare[i].token.hi != token.hi) continue;
         const int idx = boShare[i].boIdx;
-        if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size || bos[idx].quarantined) {
-            boShare[i] = RNBoShare {};      // the entry outlived its buffer: drop it
+        // Slot reuse cannot confer access through an old token. Verify the
+        // reverse link as well as the buffer's current lifetime.
+        if (idx < 0 || idx >= static_cast<int>(kBoCap) || bos[idx].exportSlot != i + 1u) {
+            boExports.erase(boShare, i);
+            return -1;
+        }
+        if (!bos[idx].size || bos[idx].quarantined) {
+            dropBoShare(idx);
             return -1;
         }
         if (!rn_bo_add_ref(&bos[idx].extraRefs)) return -1;
@@ -10893,9 +10923,7 @@ int RedNaviProbe::importSharedBo(const rn_share::Token &token, rn_uc_bo_metadata
 // The export entry of a buffer goes away with the buffer itself: called from destroyBoLocked once the last reference is gone, on every
 // path including the quarantine one, so a token never outlives what it names. Under boLock.
 void RedNaviProbe::dropBoShare(int idx) {
-    if (!boShare) return;
-    for (uint32_t i = 0; i < kMaxBoShare; i++)
-        if (boShare[i].used && boShare[i].boIdx == idx) boShare[i] = RNBoShare {};
+    if (boShare) boExports.drop(boShare, idx, bos[idx].exportSlot);
 }
 
 // The done-ness of the fence of the connection that owns `owner`: the work a shared syncobj waits for belongs to the connection that
@@ -10977,24 +11005,19 @@ bool RedNaviProbe::ensureNavi33BoGartMapped(int idx) {
     return true;
 }
 
-int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
+int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart, task_t requester, int32_t pid) {
     if (!navi33Card || !navi33NativeReady || size == 0 || size > kBoMaxBytes) {
         recordHostBoFail(false, "bad_state_or_size", size);
         return -1;
     }
     size = (size + 4095ull) & ~4095ull;
     const uint32_t pages = static_cast<uint32_t>(size / 4096ull);
+    HostReservation reservation {*this, requester, false};
     const char *failReason = nullptr;
     {
         RNLockGuard g(boLock);
         if (!navi33Card || !navi33NativeReady || !bos) failReason = "no_bos";
-        else if (boBytes + size > boBudget) failReason = "bo_budget";
-        else {
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
-            if (slot < 0) failReason = "no_slot";
-        }
+        else failReason = reservation.beginLocked(size);
     }
     if (failReason) {
         recordHostBoFail(false, failReason, size);
@@ -11044,19 +11067,19 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
         recordHostBoFail(false, "dma_pages", size);
         return -1;
     }
-    failReason = "race_budget_or_gart";
     {
         RNLockGuard g(boLock);
-        if (navi33Card && navi33NativeReady && bos && boBytes + size <= boBudget) {
-            int slot = -1;
-            for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-            if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        failReason = reservation.finishLocked();
+        if (!navi33Card || !navi33NativeReady || !bos) failReason = "no_bos";
+        if (!failReason) {
+            const int slot = firstFreeBoLocked();
             if (slot >= 0 && !needGart) {
                 const int idx = slot;
                 if (static_cast<uint32_t>(slot) == boCount) boCount++;
                 bos[idx] = {md, dma, 0, size, bus, false};
                 bos[idx].navi33 = true;
                 boBytes += size;
+                bos[idx].hostOwner = hostTracker.charge(pid, size, boBytes);
                 return idx;
             }
             // The pages of the window a buffer may take: the pool over the pages above
@@ -11100,6 +11123,7 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
                     bos[idx] = {md, dma, navi33Gmc.gart_start + pageOff, size, bus, true};
                     bos[idx].navi33 = true;
                     boBytes += size;
+                    bos[idx].hostOwner = hostTracker.charge(pid, size, boBytes);
                     publishNavi33GartPool();
                     return idx;
                 }
@@ -11191,9 +11215,7 @@ void RedNaviProbe::logGpuHangSnapshot(uint32_t ring, uint32_t seq, uint32_t fenc
 // one is not (nothing but the GPU can write it: rn_uapi.h). Every step that can refuse says which one it was (checkpoint 0.0.99).
 int RedNaviProbe::createVramBo(uint64_t size, bool visible) {
     RNLockGuard g(boLock);
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    int slot = firstFreeBoLocked();
     // The gate is the native path of this card, not gpuLive: that flag
     // belongs to the other card and is never set here (checkpoint 0.0.91).
     const bool live = navi33Card ? navi33NativeReady : gpuLive;
@@ -11250,9 +11272,7 @@ int RedNaviProbe::createVramBo(uint64_t size, bool visible) {
             return -1;
         }
         // Re-scan slot after dropping boLock.
-        slot = -1;
-        for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-        if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+        slot = firstFreeBoLocked();
         if (!bos || slot < 0) {
             pool.release(off, size);
             vramBoRefused(kVramBoNoSlot, size, &pool);
@@ -11291,8 +11311,8 @@ constexpr uint32_t kNavi33FlipImmediate = 1u << 1;
 
 uint32_t RedNaviProbe::navi33SurfaceAt(uint64_t mc) const {
     if (renderOwner)
-        for (unsigned i = 0; i < 3; ++i)
-            if (mc == kRNVramMcBase + rendered.pins[i].off) return RN_DCN_TARGET_FIRST + i;
+        for (unsigned i = 0; i < RN_DCN_TARGET_COUNT; ++i)
+            if (rendered.pins[i].bo >= 0 && mc == kRNVramMcBase + rendered.pins[i].off) return RN_DCN_TARGET_FIRST + i;
     for (uint32_t i = 0; i < navi33Scan.ownCount; i++)
         if (mc == kRNVramMcBase + navi33Scan.ownOff[i]) return i + 1;
     return 0;
@@ -11321,8 +11341,7 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
         return pending ? kScanPending : kScanOk;
     }
     if (!pending && inUse == navi33Scan.pendingSurface) {
-        if (rendered.native(inUse)) ++rendered.nativeLatched;
-        rendered.latched();
+        rendered.latched(inUse);
         navi33Scan.latched++;
         navi33Scan.pendingSurface = 0;
         navi33Scan.pendingSinceNs = 0;
@@ -11344,7 +11363,8 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
 int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool skipPublish) {
     using namespace rn_navi33::dcn321;
     navi33Scan.requests++;
-    const bool privateTarget = renderOwner && rendered.target(surface);
+    const bool privateTarget = renderOwner && rendered.target(surface) &&
+        rendered.pins[surface - RN_DCN_TARGET_FIRST].bo >= 0;
     if (!liveScanoutEnabled || !liveSurface.valid || !navi33Scan.known || (!privateTarget && surface > navi33Scan.ownCount)) {
         navi33Scan.status = kScanRefused;
         if (!skipPublish) publishNavi33ScanMaybe(true);
@@ -11359,7 +11379,12 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool sk
     if (previous == kScanFailed) return previous;
     const uint64_t mc = privateTarget ? kRNVramMcBase + rendered.pins[surface - RN_DCN_TARGET_FIRST].off :
         surface ? kRNVramMcBase + navi33Scan.ownOff[surface - 1] : navi33Scan.savedMc;
-    if (renderOwner && previous == kScanPending) rendered.supersede(navi33Scan.pendingSurface);
+    // Track every superseded slot, including more than one CPU flip
+    // before a latch and handoffs between CPU and private targets.
+    if (previous == kScanPending) {
+        if (!navi33Scan.pendingSurface) return kScanRefused;
+        rendered.supersede(navi33Scan.pendingSurface);
+    }
     const bool alreadyRestored = !surface && !(rd(flipCtl) & kNavi33FlipPending) &&
         rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32);
     if (!alreadyRestored) {
@@ -11398,11 +11423,10 @@ int RedNaviProbe::presentNavi33(uint32_t surface, bool wait, bool check, bool sk
     }
     navi33Scan.pendingSurface = 0;
     navi33Scan.pendingSinceNs = 0;
-    rendered.latched();
+    rendered.latched(surface);
     navi33Scan.inuseMc = mc;
     navi33Scan.held = surface != 0;
     frontSurface = surface;
-    if (rendered.native(surface)) ++rendered.nativeLatched;
     if (surface) {
         navi33Scan.takes++;
         navi33Scan.latched++;
@@ -11437,6 +11461,8 @@ int RedNaviProbe::present(const IOUserClient *owner, uint32_t surface, bool wait
     // Published framebuffer geometry does not populate selMode on Navi 33.
     // Its scanout addresses must come from the live DCN state.
     if (navi33Card) {
+        if (surface && surface <= rn_dcn_scanout::Queue::kMaxSlots &&
+            (retireDirectWritersLocked() & (1u << surface))) return -EBUSY;
         const int status = presentNavi33(surface, wait, check);
         if (status == kScanOk) {
             legacyScanoutOwner = owner;
@@ -11473,6 +11499,8 @@ void RedNaviProbe::setDisplayOwner(task_t task) {
     {
         RNLockGuard guard(modeLock);
         if (displayRoleTask != task) {
+            clearArmedFlipLocked();
+            directScanout.clear();
             rendered.invalidate();
             if (renderOwner) rendered.revoked = true;
         }
@@ -11583,11 +11611,16 @@ void RedNaviProbe::clearArmedFlipLocked() {
     __atomic_store_n(&hasArmedFlip, false, __ATOMIC_RELEASE);
 }
 
-void RedNaviProbe::clearDirectSurfaceFencesLocked() {
-    for (uint32_t i = 0; i < rn_dcn_scanout::Queue::kMaxSlots; i++) {
-        directSurfaceFenceOwner[i] = 0;
-        directSurfaceFenceSeq[i] = 0;
-    }
+uint32_t RedNaviProbe::retireDirectWritersLocked(uint32_t occupied) {
+    return directScanout.retireFences([this](uint32_t owner, uint32_t seq) {
+        return foreignReached(owner, seq);
+    }, occupied);
+}
+
+bool RedNaviProbe::directFenceReachedLocked(uint32_t surface, uint32_t owner, uint32_t seq) {
+    return directScanout.fenceReached(surface, owner, seq, [this](uint32_t tag, uint32_t value) {
+        return foreignReached(tag, value);
+    });
 }
 
 IOReturn RedNaviProbe::commitDirectFlipLocked(uint32_t id, uint32_t seed, uint32_t surface, bool skipPublish) {
@@ -11611,7 +11644,7 @@ void RedNaviProbe::drainArmedDirectScanoutLocked(bool allowSync) {
         clearArmedFlipLocked();
         return;
     }
-    if (!foreignReached(armedFlip.fenceOwner, armedFlip.fenceSeq)) {
+    if (!directFenceReachedLocked(armedFlip.surface, armedFlip.fenceOwner, armedFlip.fenceSeq)) {
         if (armedFlipSinceNs && rn_now_ns() > armedFlipSinceNs + 2000000000ull) {
             clearArmedFlipLocked();
         }
@@ -11654,21 +11687,8 @@ IOReturn RedNaviProbe::acquireDirectScanout(const IOAccelRedNaviClient *owner, c
     const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
     uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface,
                                              armedFlip.valid ? armedFlip.surface : 0u);
-    busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), navi33Scan.pendingSurface ? cpuSupersededSurface : 0u);
-    for (uint32_t s = 1; s <= directScanout.slotCount(); s++) {
-        uint32_t fOwner = 0, fSeq = 0;
-        if (directScanout.slotFence(s, fOwner, fSeq) && !foreignReached(fOwner, fSeq)) {
-            busy |= 1u << s;
-        }
-        if (directSurfaceFenceSeq[s - 1] != 0) {
-            if (foreignReached(directSurfaceFenceOwner[s - 1], directSurfaceFenceSeq[s - 1])) {
-                directSurfaceFenceOwner[s - 1] = 0;
-                directSurfaceFenceSeq[s - 1] = 0;
-            } else {
-                busy |= 1u << s;
-            }
-        }
-    }
+    busy |= rn_dcn_scanout::busyMask(cpuWriter.busy(), 0) | rendered.blockedCpu;
+    busy |= retireDirectWritersLocked(busy);
     out.surface = directScanout.acquire(in.iosurface_id, busy, out.token);
     if (!out.surface) {
         navi33Scan.leaseMisses++;
@@ -11687,7 +11707,9 @@ IOReturn RedNaviProbe::finishDirectScanout(const IOAccelRedNaviClient *owner, co
     if (rendered.target(in.surface)) {
         if (!owner || owner != renderOwner) return kIOReturnNotPermitted;
         const bool valid = canRenderLocked(owner) && owner->importTask == current_task();
-        return rendered.finish(in, valid) ? kIOReturnSuccess : kIOReturnNotReady;
+        const bool accepted = rendered.finish(in, valid);
+        if (!accepted || !in.ready) publishNavi33ScanMaybe(false);
+        return accepted ? kIOReturnSuccess : kIOReturnNotReady;
     }
     if (!owner || owner != directScanoutOwner) return kIOReturnNotPermitted;
     if (in.ready == RN_DCN_FINISH_PENDING_GPU) {
@@ -11737,37 +11759,43 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
     RNLockGuard guard(modeLock);
     drainArmedDirectScanoutLocked(true);
     if (renderEnabled) {
-        if (nativePlane) ++rendered.nativePlanes;
-        // Between the producer's write-unlock and FINISH the new seed
-        // is visible but the host pages are not a valid fallback.
-        if (rendered.writing(id)) return kIOReturnBusy;
-        const uint32_t target = rendered.take(id, seed, nativePlane);
-        const bool nativeRepeat = nativePlane && rendered.native(rendered.lastSurface) &&
-                                  rendered.lastId == id && rendered.lastSeed == seed;
-        if (target || nativeRepeat || rendered.hostStale(id, seed)) {
-            const IOReturn unavailable = rendered.native(target) || nativeRepeat ? kIOReturnNotReady : kIOReturnBusy;
-            // A display-only generation has no authoritative host fallback.
-            if (!renderOwner || !canRenderLocked(renderOwner))
-                return unavailable;
-            if (!target) {
+        rendered.fallbackId = 0;
+        const auto plan = rendered.plan(id, seed, nativePlane, directScanoutOwner ? nullptr : &directScanout);
+        const IOReturn unavailable = plan.hostValid ? kIOReturnNotReady : kIOReturnBusy;
+        // A hold or a repeat may be the last event in the interval. In
+        // particular refreshNavi33Flip can confirm a previous native flip
+        // without submitting a new one. Keep the normal publication limit.
+        auto report = [this](IOReturn rc) {
+            publishNavi33ScanMaybe(false);
+            return rc;
+        };
+        if (plan.surface) {
+            if (!renderOwner || !canRenderLocked(renderOwner)) return report(unavailable);
+            if (plan.repeat) {
                 uint32_t base = 0;
-                if (!ipBase(kRNHwIdDmu, &base, 2)) return kIOReturnBusy;
+                if (!ipBase(kRNHwIdDmu, &base, 2)) return report(unavailable);
                 const int state = refreshNavi33Flip(base);
-                if (state == kScanFailed || !rendered.repeated(id, seed,
-                    state == kScanPending ? navi33Scan.pendingSurface : frontSurface)) return unavailable;
+                const auto actual = state == kScanPending ? navi33Scan.pendingSurface : frontSurface;
+                if (state == kScanFailed || actual != plan.surface) return report(unavailable);
                 if (reused) *reused = true;
-                return kIOReturnSuccess;
+                return report(kIOReturnSuccess);
             }
             const uint64_t now = rn_now_ns();
-            if (presentNavi33(target, false, false, true) != kScanOk) {
-                rendered.revoked = true;
-                return kIOReturnBusy;
+            const int status = presentNavi33(plan.surface, false, false, true);
+            if (status != kScanOk) {
+                // Quarantine an uncertain flip. A coherent IOSurface can
+                // still use the ordinary CPU recovery path.
+                if (status == kScanFailed) rendered.revoked = true;
+                return report(unavailable);
             }
-            rendered.didPresent(id, seed, target);
+            rendered.didPresent(id, seed, plan.surface);
             navi33Scan.submits.record(now);
-            publishNavi33ScanMaybe(false);
-            return kIOReturnSuccess;
+            return report(kIOReturnSuccess);
         }
+        if (!plan.hostValid) return report(kIOReturnBusy);
+        // Accel2 serializes present -> acquire -> flip/cancel under
+        // gXferLock. A crop bypasses present and supplies its own ID.
+        if (nativePlane && !directScanoutOwner) rendered.fallbackId = id;
     }
     // A host-only compositor has no GPU lease to miss. Still learn the
     // destination so a future direct renderer can acquire its first lease.
@@ -11802,11 +11830,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         if (reused) *reused = true;
         return recordDirectPresentation(kIOReturnSuccess);
     }
-    if (fenceSeq != 0 && surface >= 1 && surface <= rn_dcn_scanout::Queue::kMaxSlots) {
-        directSurfaceFenceOwner[surface - 1] = fenceOwner;
-        directSurfaceFenceSeq[surface - 1] = fenceSeq;
-    }
-    if (fenceSeq != 0 && !foreignReached(fenceOwner, fenceSeq)) {
+    if (fenceSeq != 0 && !directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
         if (asyncFlipEnabled && navi33IrqOwner && navi33IrqPlatform && navi33GfxIrq) {
             armedFlip.valid = true;
             armedFlip.surface = surface;
@@ -11818,7 +11842,7 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
             __atomic_store_n(&hasArmedFlip, true, __ATOMIC_RELEASE);
             // Re-check once after publishing hasArmedFlip to close the race with an
             // EOP IRQ that arrived between the initial foreignReached() check and now.
-            if (foreignReached(fenceOwner, fenceSeq)) {
+            if (directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
                 const rn_dcn_scanout::ArmedFlip ready = armedFlip;
                 clearArmedFlipLocked();
                 return recordDirectPresentation(commitDirectFlipLocked(ready.id, ready.seed, ready.surface, false));
@@ -11827,11 +11851,11 @@ IOReturn RedNaviProbe::presentDirectScanout(uint32_t id, uint32_t seed, bool *re
         }
         // Fallback when async flip was disabled between finishPending and present.
         const uint64_t deadlineNs = rn_now_ns() + 50000000ull;
-        for (int spin = 0; !foreignReached(fenceOwner, fenceSeq) && rn_now_ns() < deadlineNs; spin++) {
+        for (int spin = 0; !directFenceReachedLocked(surface, fenceOwner, fenceSeq) && rn_now_ns() < deadlineNs; spin++) {
             if (spin < 50) IODelay(20);
             else IOSleep(1);
         }
-        if (!foreignReached(fenceOwner, fenceSeq)) {
+        if (!directFenceReachedLocked(surface, fenceOwner, fenceSeq)) {
             return recordDirectPresentation(kIOReturnNotReady);
         }
     }
@@ -11844,7 +11868,6 @@ IOReturn RedNaviProbe::restoreDirectScanout() {
     RNLockGuard guard(modeLock);
     if (legacyScanoutOwner) return kIOReturnBusy;
     clearArmedFlipLocked();
-    clearDirectSurfaceFencesLocked();
     resetCpuScanoutLocked(false);
     if (!frontSurface && !navi33Scan.pendingSurface && !directFlipFailed) return kIOReturnSuccess;
     if (presentNavi33(0, true, false) != kScanRestored) return kIOReturnIOError;
@@ -11854,19 +11877,24 @@ IOReturn RedNaviProbe::restoreDirectScanout() {
 
 void RedNaviProbe::resetCpuScanoutLocked(bool clearLastSlot) {
     cpuWriter.invalidate();
-    if (!navi33Scan.pendingSurface) cpuSupersededSurface = 0;
     if (clearLastSlot) cpuLastSlot = 0;
 }
 
 IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out, uint64_t needBytes,
-                                             rn_dcn_scanout::CpuScanoutLayout *layout) {
+                                             rn_dcn_scanout::CpuScanoutLayout *layout,
+                                             rn_dcn_scanout::CpuAcquireOptions *options) {
     if (!out) return kIOReturnBadArgument;
     *out = {};
     if (layout) layout->exclusive = false;
+    if (options) options->confirmed = false;
     if (!modeLock) return kIOReturnUnsupported;
-    for (int attempt = 0; attempt < 20; attempt++) {
+    constexpr int attempts = 20;
+    for (int attempt = 0; attempt < attempts; attempt++) {
         {
             RNLockGuard guard(modeLock);
+            if (options && options->croppedId && renderEnabled &&
+                !rendered.hostOnly(options->croppedId, options->croppedSeed))
+                return kIOReturnAborted;
             if (!navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
                 !navi33Aperture || !cpuScanoutFlipEnabled)
                 return kIOReturnUnsupported;
@@ -11887,11 +11915,21 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 return kIOReturnIOError;
             if (st == kScanPending && !navi33Scan.pendingSurface)
                 return kIOReturnAborted;
-            if (!navi33Scan.pendingSurface)
-                cpuSupersededSurface = 0;
             const uint32_t inUse = navi33SurfaceAt(navi33Scan.inuseMc);
-            const uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface, cpuSupersededSurface)
-                                  | rendered.blockedCpu;
+            const uint32_t writers = retireDirectWritersLocked();
+            const uint32_t actual = st == kScanPending ? navi33Scan.pendingSurface : inUse;
+            if (options && options->publication && layout && layout->matches(1920,1080,7680,0) &&
+                needBytes == rn_dcn_scanout::BoundTargets::bytes && !armedFlip.valid &&
+                cpuWriter.confirms(options->publication, actual) && !(writers & (1u << actual))) {
+                // Acknowledge the existing publication without leasing,
+                // modifying or counting another frame on the active slot.
+                options->confirmed = true;
+                ++navi33Scan.submits.cpuRepeats;
+                publishNavi33ScanMaybe(false);
+                return kIOReturnSuccess;
+            }
+            const uint32_t busy = rn_dcn_scanout::busyMask(inUse, navi33Scan.pendingSurface)
+                                  | rendered.blockedCpu | writers;
             const uint32_t slot = rn_dcn_scanout::pickCpuSlot(navi33Scan.ownCount, busy, cpuLastSlot);
             if (slot != 0) {
                 const uint64_t off = navi33Scan.ownOff[slot - 1];
@@ -11901,22 +11939,31 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 out->slot = slot;
                 out->phys = static_cast<uint64_t>(navi33Aperture->getPhysicalAddress()) + off;
                 out->bytes = navi33Scan.ownBytes;
-                if (!cpuWriter.begin(*out, layout)) return kIOReturnAborted;
+                const uint32_t source = options && options->croppedId ? options->croppedId : rendered.fallbackId;
+                rendered.fallbackId = 0;
+                if (!cpuWriter.begin(*out, layout, source)) return kIOReturnAborted;
                 cpuLastSlot = slot;
                 return kIOReturnSuccess;
             }
-            if (st != kScanPending && !navi33Scan.pendingSurface)
+            if ((st != kScanPending && !navi33Scan.pendingSurface) || attempt + 1 == attempts) {
+                if (attempt) publishNavi33ScanMaybe(false);
                 return kIOReturnBusy;
+            }
+            ++navi33Scan.submits.cpuWaits;
         }
         IOSleep(1);
     }
     return kIOReturnBusy;
 }
 
-IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped) {
+IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped,
+                                         uint64_t *receipt) {
+    if (receipt) *receipt = 0;
     if (!in || !modeLock) return kIOReturnBadArgument;
     RNLockGuard guard(modeLock);
-    if (!cpuWriter.finish(*in, skipped) || in->slot > navi33Scan.ownCount) return kIOReturnAborted;
+    uint64_t issued = 0;
+    if (!cpuWriter.finish(*in, skipped, receipt ? &issued : nullptr) ||
+        in->slot > navi33Scan.ownCount) return kIOReturnAborted;
     if (!navi33Card || !navi33NativeReady || !liveScanoutEnabled || !liveSurface.valid ||
         !navi33Scan.known || !cpuScanoutFlipEnabled)
         return kIOReturnUnsupported;
@@ -11924,8 +11971,6 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
         return kIOReturnBusy;
     const uint64_t visible = static_cast<uint64_t>(liveSurface.width) * liveSurface.height * 4u;
     if (skipped > visible) return kIOReturnAborted;
-    const uint32_t prevPending = navi33Scan.pendingSurface;
-    const uint32_t prevSuperseded = navi33Scan.superseded;
     const uint64_t submitNs = rn_now_ns();
     const int rc = presentNavi33(in->slot, !asyncFlipEnabled, false, true);
     if (rc != kScanOk) {
@@ -11935,14 +11980,7 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
         return kIOReturnIOError;
     }
     navi33Scan.submits.recordCpu(submitNs, visible, skipped);
-    if (asyncFlipEnabled) {
-        if (navi33Scan.superseded != prevSuperseded && prevPending != 0 && prevPending != in->slot)
-            cpuSupersededSurface = prevPending;
-        else if (navi33Scan.superseded == prevSuperseded)
-            cpuSupersededSurface = 0;
-    } else {
-        cpuSupersededSurface = 0;
-    }
+    if (receipt) *receipt = issued;
     publishNavi33ScanMaybe(false);
     return kIOReturnSuccess;
 }
@@ -11950,7 +11988,7 @@ IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *
 void RedNaviProbe::closeScanout(const IOUserClient *owner) {
     if (!modeLock) return;
     if (navi33Card) {
-        int unpin[3] = {-1,-1,-1};
+        int unpin[RN_DCN_TARGET_COUNT] = {-1,-1,-1,-1,-1,-1};
         {
             RNLockGuard guard(modeLock);
             if (owner == gpuFrameOwner) gpuFrameOwner = nullptr;
@@ -11961,18 +11999,18 @@ void RedNaviProbe::closeScanout(const IOUserClient *owner) {
                 const bool released = safe || (!navi33Dpms.isAsleep() && presentNavi33(0, true, false) == kScanRestored);
                 renderOwner = nullptr;
                 if (released) {
-                    for (unsigned i = 0; i < 3; ++i) unpin[i] = rendered.pins[i].bo;
-                    rendered.unbind();
+                    rendered.disconnect(unpin);
                 } else {
                     rendered.revoked = true;
                     directFlipFailed = true;
                 }
+                publishNavi33ScanMaybe(true);
             } else if (owner == directScanoutOwner) {
                 clearArmedFlipLocked();
-                clearDirectSurfaceFencesLocked();
                 if (frontSurface || navi33Scan.pendingSurface || directFlipFailed) directFlipFailed = presentNavi33(0, true, false) != kScanRestored;
-                directScanout.clear();
+                directScanout.clear(true);
                 directScanoutOwner = nullptr;
+                if (directScanout.quarantinedSlots()) publishNavi33ScanMaybe(true);
                 asyncScanoutHealth.reset();
                 if (asyncFlipConfigured && !directFlipFailed && navi33Scan.ownCount == rn_dcn_scanout::Queue::kMaxSlots)
                     asyncFlipEnabled = true;
@@ -11999,12 +12037,11 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     // Serialize with CPU acquire/flip without nesting modeLock and boLock.
     if (navi33Card && surface && modeLock) {
         RNLockGuard mg(modeLock);
-        if (surface <= navi33Scan.ownCount && !cpuWriter.expose(surface)) return -EBUSY;
+        if (surface <= navi33Scan.ownCount &&
+            ((retireDirectWritersLocked() & (1u << surface)) || !cpuWriter.expose(surface))) return -EBUSY;
     }
     RNLockGuard g(boLock);
-    int slot = -1;
-    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
-    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    const int slot = firstFreeBoLocked();
     // The gate is the native path of this card, not gpuLive: that flag belongs to the other card and is never set here (checkpoint
     // 0.0.91, the gate createVramBo uses).
     const bool live = navi33Card ? navi33NativeReady : gpuLive;
@@ -12094,6 +12131,9 @@ void RedNaviProbe::publishScanoutGeometry() {
     setProperty("fb-width", liveSurface.width, 32);
     setProperty("fb-height", liveSurface.height, 32);
     setProperty("fb-pitch", liveSurface.pitchBytes, 32);
+    // The initial 8-bit mode need not receive a set-depth transaction.
+    // Give Accel2 an explicit value to attest before the first native lease.
+    setProperty("fb-depth-index", navi33DepthIndex, 32);
     setProperty("fb-scanout-phys", phys, 64);
     if (liveScanoutEnabled && navi33Scan.known && navi33Scan.ownCount >= 2)
         setProperty("rednavi-dcn-direct-capable", kOSBooleanTrue);
@@ -12218,12 +12258,27 @@ void RedNaviProbe::publishNavi33Scan() {
     if (renderEnabled) {
         const char *const keys[] = {"acquired", "ready", "aborted", "refused", "presented", "revoked",
                                      "native_ready", "native_presented", "native_latched", "exclusive_enabled",
-                                     "native_planes", "native_requests", "pin_misses"};
+                                     "native_planes", "native_requests", "pin_misses",
+                                     "native_acquired", "epoch", "awaiting_producer", "unknown_hosts",
+                                     "direct_quarantined", "native_unobserved", "native_pin_misses",
+                                     "native_va_mismatches", "native_blocked",
+                                     "native_evicted", "native_displaced", "native_other_seed", "native_absent",
+                                     "native_held", "native_cpu_busy", "native_writing_busy", "native_overlap",
+                                     "native_followers", "native_follower_latched", "native_out_of_order"};
         const uint32_t values[] = {rendered.acquired, rendered.ready, rendered.aborted,
                                    rendered.refused, rendered.presented, rendered.revoked ? 1u : 0u,
                                    rendered.nativeReady, rendered.nativePresented, rendered.nativeLatched,
                                    renderExclusive ? 1u : 0u, rendered.nativePlanes,
-                                   rendered.nativeRequests, rendered.pinMisses};
+                                   rendered.nativeRequests, rendered.pinMisses,
+                                   rendered.nativeAcquired, rendered.epoch,
+                                   rendered.awaitingProducer ? 1u : 0u, rendered.unknownHosts,
+                                   directScanout.quarantinedSlots(), rendered.nativeUnobserved,
+                                   rendered.nativePinMisses, rendered.nativeVaMismatches, rendered.nativeBlocked,
+                                   rendered.nativeEvicted, rendered.nativeDisplaced, rendered.nativeOtherSeed,
+                                   rendered.nativeAbsent, rendered.nativeHeld, rendered.nativeCpuBusy,
+                                   rendered.nativeWritingBusy, rendered.nativeOverlap,
+                                   rendered.nativeFollowers, rendered.nativeFollowerLatched,
+                                   rendered.nativeOutOfOrder};
         static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(values) / sizeof(values[0]),
                       "DCN target counters");
         rnPublish(this, "navi33-render-targets", keys, values, sizeof(values) / sizeof(values[0]));
@@ -12236,13 +12291,15 @@ void RedNaviProbe::publishNavi33Scan() {
 void RedNaviProbe::publishNavi33PresentPacing() {
     static const char *const keys[8] = {"vblanks", "new_frames", "repeat_1", "repeat_2", "repeat_3_plus",
                                         "idle_gaps", "max_repeat", "hold"};
-    OSDictionary *d = OSDictionary::withCapacity(13);
+    OSDictionary *d = OSDictionary::withCapacity(15);
     if (!d) return;
     for (unsigned i = 0; i < 8; i++) rnPublishOne(d, keys[i], __atomic_load_n(&presentPacingPub[i], __ATOMIC_RELAXED));
     rnPublishOne(d, "flip_generation", __atomic_load_n(&navi33FlipGeneration, __ATOMIC_RELAXED));
     rnPublishOne(d, "cpu_flips", navi33Scan.submits.cpuFlips);
     rnPublishOne(d, "cpu_written_bytes", navi33Scan.submits.cpuWritten);
     rnPublishOne(d, "cpu_skipped_bytes", navi33Scan.submits.cpuSkipped);
+    rnPublishOne(d, "cpu_repeats", navi33Scan.submits.cpuRepeats);
+    rnPublishOne(d, "cpu_slot_waits", navi33Scan.submits.cpuWaits);
     rnPublishOne(d, "period_ns", __atomic_load_n(&dcnVblPeriodNs, __ATOMIC_ACQUIRE));
     setProperty("navi33-present-pacing", d);
     d->release();
@@ -13996,7 +14053,6 @@ IOReturn RedNaviProbe::navi33SetModeLive(uint32_t index) {
         frontSurface = 0;
         gpuFrameOwner = nullptr;
         clearArmedFlipLocked();
-        clearDirectSurfaceFencesLocked();
         rendered.invalidate();
         directScanout.clear();
         directScanout.setCount(navi33Scan.ownCount);
@@ -14328,7 +14384,6 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                             frontSurface = 0;
                                             gpuFrameOwner = nullptr;
                                             clearArmedFlipLocked();
-                                            clearDirectSurfaceFencesLocked();
                                             rendered.invalidate();
                                             directScanout.clear();
                                             directScanout.setCount(navi33Scan.ownCount);
@@ -14445,7 +14500,6 @@ void RedNaviProbe::navi33HandleHpdEvent(uint8_t hpdSel, rn_navi33::modeset::HpdE
                                     frontSurface = 0;
                                     gpuFrameOwner = nullptr;
                                     clearArmedFlipLocked();
-                                    clearDirectSurfaceFencesLocked();
                                     rendered.invalidate();
                                     directScanout.clear();
                                     directScanout.setCount(navi33Scan.ownCount);
@@ -14776,6 +14830,8 @@ IOReturn RedNaviProbe::navi33SetDepth(uint32_t depthIndex, uint32_t pipeIndex) {
     if (navi33DepthIndex != depthIndex) {
         if ((rendered.target(frontSurface) || rendered.target(navi33Scan.pendingSurface)) &&
             presentNavi33(0, true, false) != kScanRestored) return kIOReturnBusy;
+        clearArmedFlipLocked();
+        directScanout.clear();
         rendered.invalidate();
         resetCpuScanoutLocked();
     }
@@ -16341,40 +16397,8 @@ struct RedNaviProbe::Navi33StartCtx {
     uint32_t p74FenceExpected {0u};
     uint32_t p74FenceObserved {0u};
 
-    rn_navi33::p75_sdma::Input p75Input {};
-    rn_navi33::p76_sdma::Input p76Input {};
-    rn_navi33::p77_gc_pfp::Input p77Input {};
-    rn_navi33::p78_gc_pfp_p0::Input p78Input {};
-    rn_navi33::p79_gc_pfp_p1::Input p79Input {};
-    rn_navi33::p710_gc_me::Input p710Input {};
-    rn_navi33::p711_gc_me_p0::Input p711Input {};
-    rn_navi33::p712_gc_me_p1::Input p712Input {};
-    rn_navi33::p713_gc_mec::Input p713Input {};
-    rn_navi33::p714_gc_mec_p0::Input p714Input {};
-    rn_navi33::p715_gc_mec_p1::Input p715Input {};
-    rn_navi33::p716_gc_mec_p2::Input p716Input {};
-    rn_navi33::p717_gc_mec_p3::Input p717Input {};
-    rn_navi33::p718_rlc_g::Input p718Input {};
-    rn_navi33::p719_imu_i::Input p719Input {};
-    rn_navi33::p720_imu_d::Input p720Input {};
-    rn_navi33::p721_mes_sched_code::Input p721Input {};
-    rn_navi33::p722_mes_sched_data::Input p722Input {};
-    rn_navi33::p723_mes_kiq_code::Input p723Input {};
-    rn_navi33::p724_mes_kiq_data::Input p724Input {};
-
-    struct StepStatus {
-        bool fenceOk {false};
-        bool responseValid {false};
-        bool accepted {false};
-        uint32_t transportError {0u};
-        bool quarantined {false};
-        uint32_t wptrAfter {0u};
-        uint32_t rptrFinal {0u};
-        uint32_t fenceExpected {0u};
-        uint32_t fenceObserved {0u};
-        uint32_t fwVersion {0u};
-    };
-    StepStatus step[25] {};
+    rn_navi33::p7_fw::Staging fwStage{};
+    rn_navi33::p7_fw::StepStatus step[25]{};
 
     struct rn_navi33_compute_boot computeBoot {};
     struct rn_gart_flush_result gfxFlushResult {};
@@ -18283,2783 +18307,253 @@ void RedNaviProbe::navi33StartP7GartAndPsp(Navi33StartCtx &s, RNNativeInitGuard 
     }();
 }
 
+// P7.5 through P7.24 share one LOAD_IP_FW transport. No GART remapping or
+// engine start here. Keep the native RLC/compute boundary between P7.17/18.
+rn_navi33::p7_fw::Submission RedNaviProbe::navi33SubmitFirmware(
+    const Navi33StartCtx &s, const rn_navi33::p7_fw::Image &fw,
+    uint32_t priorFence, const uint32_t *words) {
+    using namespace rn_navi33::p7_fw;
+    Submission result{};
+    result.quarantined = p7SubmitTransportQuarantined;
+    // Only reuse the retained host-DMA stage after the previous fence.
+    uint8_t *stage = nullptr;
+    if (pspFence == priorFence && !result.quarantined && navi33PmfwBuf)
+        stage = static_cast<uint8_t *>(navi33PmfwBuf->getBytesNoCopy());
+    if (!stage || !fw.data || fw.size != fw.bytes) {
+        result.transportError = 10u;
+        return result;
+    }
+    memset(stage, 0, navi33PmfwStageBytes);
+    memcpy(stage, fw.data, fw.bytes);
+    __sync_synchronize();
+
+    uint32_t response[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    result.fenceOk = pspSubmitP7(s.p71RingGpuVa, s.p71CmdGpuVa, s.p71FenceGpuVa,
+                                  kCommandId, words, kArgumentCount, response, 4);
+    result.submitted = p7SubmitWasIssued;
+    result.responseValid = p7SubmitResponseValid;
+    result.transportError = p7SubmitTransportError;
+    result.quarantined = p7SubmitTransportQuarantined;
+    result.wptrBefore = p7SubmitWptrBefore;
+    result.wptrAfter = p7SubmitWptrAfter;
+    result.rptrBefore = p7SubmitRptrBefore;
+    result.rptrAfterKick = p7SubmitRptrAfterKick;
+    result.rptrFinal = p7SubmitRptrFinal;
+    result.fenceBefore = p7SubmitFenceBefore;
+    result.fenceExpected = p7SubmitFenceExpected;
+    result.fenceObserved = p7SubmitFenceObserved;
+    result.polls = p7SubmitPolls;
+    result.finish(response, priorFence + 1);
+    return result;
+}
+
+template<class Input>
+void RedNaviProbe::navi33LoadP7(Navi33StartCtx &s, const rn_navi33::p7_fw::Image &fw,
+                               const char *bootArg, const char *property, const char *loaded) {
+    using namespace rn_navi33::p7_fw;
+    constexpr unsigned n = Input::step;
+    uint32_t raw = 0;
+    const bool optIn = (s.nativeInitRequested && s.nativeSmuArg >= 3) ||
+        (PE_parse_boot_argn(bootArg, &raw, sizeof(raw)) && raw == 1);
+    const bool expanded = s.p713StagePlan.mayExpand && s.p73StagePrepared &&
+        s.p73StageMapped && s.p73StagePteVerified &&
+        navi33PmfwStageBytes == s.p713StagePlan.targetStageBytes;
+    const Input in = prepare<Input>(s.fwStage, s.step, fw, s.p7StepArg, optIn,
+                                    s.postTmrGate.mayLoadIpFirmware, expanded,
+                                    p7SubmitTransportQuarantined);
+    const auto gate = inspect(in);
+    Submission result{};
+    result.quarantined = p7SubmitTransportQuarantined;
+    if (gate.mayLoad)
+        result = navi33SubmitFirmware(s, fw, n - 2, gate.words);
+    navi33PublishP7(s, {n, Input::type, property, loaded, fw, in.requested, optIn, expanded,
+                       static_cast<uint32_t>(gate.error), gate.mayLoad}, result);
+    s.step[n] = result;
+}
+
+// Publish each key with its value so adding a stage cannot shift the remaining
+// fields. All keys retain the original 32-bit values stored as 64-bit OSNumbers.
+void RedNaviProbe::navi33PublishP7(const Navi33StartCtx &s, const rn_navi33::p7_fw::Load &load,
+                                  const rn_navi33::p7_fw::Submission &r) {
+    const unsigned n = load.step;
+    const bool sdma = n <= 6;
+    const auto &prev = s.step[n - 1];
+    const auto &stage = s.fwStage;
+    const auto &fw = load.image;
+    // 40 common keys, then the loaded flag, SDMA result, GC history,
+    // immediate predecessor (P7.15+) and stage expansion details (P7.13+).
+    static const char *const gcKeys[] = {
+        "pfp_accepted", "p0_accepted", "p1_accepted", "me_accepted",
+        "me_p0_accepted", "me_p1_accepted", "mec_accepted"
+    };
+    constexpr unsigned firstGc = 7;
+    constexpr unsigned gcCount = sizeof(gcKeys) / sizeof(gcKeys[0]);
+    const unsigned history = sdma ? 0 : (n - firstGc < gcCount ? n - firstGc : gcCount);
+    const unsigned count = 40 + (load.loaded != nullptr) + (n >= 6) +
+                           history + (n >= 15) + (n >= 13 ? 3 : 0);
+    OSDictionary *d = OSDictionary::withCapacity(count);
+    if (!d) return;
+    auto put = [d](const char *key, uint32_t value) { rnPublishOne(d, key, value); };
+    put("step", s.p7StepArg);
+    put("gate_error", load.error);
+    put("requested", load.requested);
+    put("explicit_opt_in", load.optIn);
+    put("may_load", load.mayLoad);
+    put("firmware_present", fw.source.present);
+    put("metadata_verified", fw.source.metadataVerified);
+    put("source_verified", fw.source.sourceVerified);
+    if (sdma) {
+        put("observed_ip_revision", stage.observedSdmaRevision);
+        put("firmware_ip_revision", fw.source.revision);
+    } else {
+        put("observed_gc_revision", stage.observedGcRevision);
+        put("firmware_gc_revision", fw.source.revision);
+    }
+    put("firmware_version", fw.source.version);
+    put("firmware_bytes", static_cast<uint32_t>(fw.bytes));
+    put("stage_capacity", static_cast<uint32_t>(stage.stageBytes));
+    put("stage_mapped", stage.stageMapped);
+    put("stage_pte_verified", stage.stagePteVerified);
+    put("stage_va_lo", static_cast<uint32_t>(stage.stageGpuVa));
+    put("stage_va_hi", static_cast<uint32_t>(stage.stageGpuVa >> 32));
+    put("command_id", rn_navi33::p7_fw::kCommandId);
+    put("fw_type", load.firmwareType);
+    put("prior_fence_expected", prev.fenceExpected);
+    put("prior_fence_observed", prev.fenceObserved);
+    if (n == 6) put("th0_accepted", prev.accepted);
+    for (unsigned i = 0; i < history; ++i)
+        put(gcKeys[i], s.step[firstGc + i].accepted);
+    if (n >= 15) {
+        static const char *const predecessor[] = {
+            "mec_p0_accepted", "mec_p1_accepted", "mec_p2_accepted",
+            "mec_p3_accepted", "rlc_g_accepted", "imu_i_accepted"
+        };
+        put(n < 21 ? predecessor[n - 15] : "prior_stage_accepted", prev.accepted);
+    }
+    if (n >= 13) {
+        put("stage_expansion_verified", load.expanded);
+        put("stage_expand_opt_in", s.p713StageOptIn);
+        put("stage_plan_error", static_cast<uint32_t>(s.p713StagePlan.error));
+    }
+    if (!sdma) put("sdma_both_accepted", s.step[5].accepted && s.step[6].accepted);
+    put("submitted", r.submitted);
+    put("submit_wptr_before", r.wptrBefore);
+    put("submit_wptr_after", r.wptrAfter);
+    put("submit_rptr_before", r.rptrBefore);
+    put("submit_rptr_after_kick", r.rptrAfterKick);
+    put("submit_rptr_final", r.rptrFinal);
+    put("fence_before", r.fenceBefore);
+    put("fence_expected", r.fenceExpected);
+    put("fence_observed", r.fenceObserved);
+    put("fence_polls", r.polls);
+    put("fence_ok", r.fenceOk);
+    put("response_valid", r.responseValid);
+    put("status", r.status);
+    put("fw_addr_lo", r.fwAddrLo);
+    put("fw_addr_hi", r.fwAddrHi);
+    put("transport_error", r.transportError);
+    put("transport_quarantined", r.quarantined);
+    const bool accepted = r.accepted && (n != 6 || prev.accepted);
+    put("accepted", accepted);
+    if (load.loaded) put(load.loaded, accepted);
+    put(sdma ? "sdma_engine_started" : "gc_engine_started", 0);
+    setProperty(load.property, d);
+    d->release();
+}
+
 void RedNaviProbe::navi33StartP7PrefixFw(Navi33StartCtx &s) {
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const auto &check = s.check;
-        const auto &gartPlan = s.gartPlan;
-        const bool p7PspOk = s.p7PspOk;
-        const bool p71RingCreated = s.p71RingCreated;
-        const bool p71RuntimeMapped = s.p71RuntimeMapped;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const uint64_t p73StageGpuVa = s.p73StageGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p74FenceOk = s.p74FenceOk;
-        const bool p74ResponseValid = s.p74ResponseValid;
-        const uint32_t p74TransportError = s.p74TransportError;
-        const bool p74Quarantined = s.p74Quarantined;
-        const uint32_t p74FenceExpected = s.p74FenceExpected;
-        const uint32_t p74FenceObserved = s.p74FenceObserved;
-        const auto &postTmrGate = s.postTmrGate;
-                uint32_t p75OptInRaw = 0u;
-                const bool p75OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn("rednavi_navi33_p75_sdma_th0",
-                        &p75OptInRaw, sizeof(p75OptInRaw)) &&
-                    p75OptInRaw == 1u);
+    using namespace rn_navi33;
+    using namespace rn_navi33::p7_fw;
+    auto &stage = s.fwStage;
+    stage.identityVerified = s.check.eligibleForComputeBringup();
+    stage.pspRingReady = s.p7PspOk && s.p71RingCreated && s.p71RuntimeMapped;
+    stage.observedSdmaMajor = s.check.observed.sdma.major;
+    stage.observedSdmaMinor = s.check.observed.sdma.minor;
+    stage.observedSdmaRevision = s.check.observed.sdma.revision;
+    stage.observedGcMajor = s.check.observed.gc.major;
+    stage.observedGcMinor = s.check.observed.gc.minor;
+    stage.observedGcRevision = s.check.observed.gc.revision;
+    stage.stageOwnerRetained = navi33PmfwPrepared && navi33PmfwMapped &&
+        navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy();
+    stage.stageMapped = s.p73StageMapped;
+    stage.stagePteVerified = s.p73StagePteVerified;
+    stage.stageBytes = navi33PmfwStageBytes;
+    stage.stageGpuVa = s.p73StageGpuVa;
+    stage.gartStart = s.gartPlan.gartStart;
+    stage.gartEnd = s.gartPlan.gartEnd;
+    s.step[4] = {s.p74FenceOk, s.p74ResponseValid, s.p74Accepted, s.p74TransportError,
+                 s.p74Quarantined, 0, 0, s.p74FenceExpected, s.p74FenceObserved};
 
-                auto &p75Input = s.p75Input; p75Input = {};
-                p75Input.requested = p7StepArg >= 7u;
-                p75Input.explicitOptIn = p75OptIn;
-                p75Input.identityVerified =
-                    check.eligibleForComputeBringup();
-                p75Input.observedSdmaMajor = check.observed.sdma.major;
-                p75Input.observedSdmaMinor = check.observed.sdma.minor;
-                p75Input.observedSdmaRevision = check.observed.sdma.revision;
-                p75Input.pspRingReady =
-                    p7PspOk && p71RingCreated && p71RuntimeMapped;
-                p75Input.tmrAccepted =
-                    p74Accepted && postTmrGate.mayLoadIpFirmware;
-                p75Input.previousFenceExpected = p74FenceExpected;
-                p75Input.previousFenceObserved = p74FenceObserved;
-                p75Input.transportHealthy =
-                    p74FenceOk && p74ResponseValid &&
-                    p74TransportError == 0u &&
-                    !p74Quarantined && !p7SubmitTransportQuarantined;
-                p75Input.stageOwnerRetained =
-                    navi33PmfwPrepared && navi33PmfwMapped &&
-                    navi33PmfwBuf &&
-                    navi33PmfwBuf->getBytesNoCopy();
-                p75Input.stageMapped = p73StageMapped;
-                p75Input.stagePteVerified = p73StagePteVerified;
-                p75Input.stageBytes = navi33PmfwStageBytes;
-                p75Input.stageGpuVa = p73StageGpuVa;
-                p75Input.gartStart = gartPlan.gartStart;
-                p75Input.gartEnd = gartPlan.gartEnd;
-
-                uint32_t p75FwVersion = 0u;
+    Image sdmaCtx{}, sdmaCtl{};
 #ifdef RN_HAVE_NAVI33_SDMA_FW
-                p75Input.firmwarePresent = true;
 #ifdef RN_NAVI33_SDMA_FW_METADATA_V1
-                p75Input.firmwareMetadataVerified = true;
-                p75Input.firmwareSourceVerified =
-                    RN_NAVI33_SDMA_FW_SOURCE_VERIFIED == 1;
-                p75Input.firmwareIpMajor = kRNNavi33SdmaIpMajor;
-                p75Input.firmwareIpMinor = kRNNavi33SdmaIpMinor;
-                p75Input.firmwareIpRevision = kRNNavi33SdmaIpRevision;
-                p75Input.firmwareBytes = kRNNavi33SdmaCtxBytes;
-                p75FwVersion = kRNNavi33SdmaVersion;
+    const Source sdma{true, true, RN_NAVI33_SDMA_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33SdmaIpMajor, kRNNavi33SdmaIpMinor, kRNNavi33SdmaIpRevision, kRNNavi33SdmaVersion};
+    sdmaCtx = image(sdma, kRNNavi33SdmaCtxFw, kRNNavi33SdmaCtxBytes);
+    sdmaCtl = image(sdma, kRNNavi33SdmaCtlFw, kRNNavi33SdmaCtlBytes);
+#else
+    sdmaCtx.source.present = sdmaCtl.source.present = true;
 #endif
 #endif
-                const auto p75Gate =
-                    rn_navi33::p75_sdma::inspect(p75Input);
+    navi33LoadP7<p75_sdma::Input>(s, sdmaCtx, "rednavi_navi33_p75_sdma_th0",
+        "navi33-p7-sdma-runtime", nullptr);
+    navi33LoadP7<p76_sdma::Input>(s, sdmaCtl, "rednavi_navi33_p76_sdma_th1",
+        "navi33-p7-sdma-th1-runtime", "sdma_firmware_both_loaded");
+    s.postInput.sdmaFirmwareLoaded = s.step[5].accepted && s.step[6].accepted;
 
-                bool p75FenceOk = false;
-                bool p75Submitted = false;
-                bool p75ResponseValid = false;
-                bool p75Accepted = false;
-                uint32_t p75Status = 0xffffffffu;
-                uint32_t p75FwAddrLo = 0u, p75FwAddrHi = 0u;
-                uint32_t p75TransportError = 0u;
-                bool p75Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p75WptrBefore = 0u, p75WptrAfter = 0u;
-                uint32_t p75RptrBefore = 0u, p75RptrAfterKick = 0u;
-                uint32_t p75RptrFinal = 0u;
-                uint32_t p75FenceBefore = 0u, p75FenceExpected = 0u;
-                uint32_t p75FenceObserved = 0u, p75FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_SDMA_FW
-                if (p75Gate.mayLoad &&
-                    pspFence == rn_navi33::p75_sdma::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33SdmaCtxFw) ==
-                        static_cast<size_t>(kRNNavi33SdmaCtxBytes)) {
-                    // No GART PTE mutation: only copy new firmware bytes
-                    // into the retained CPU-visible host-DMA stage after
-                    // SETUP_TMR fence 3 proved PSP has finished the last
-                    // transaction. Preserve the backing until reboot.
-                    uint8_t *const stage =
-                        static_cast<uint8_t *>(
-                            navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33SdmaCtxFw,
-                           kRNNavi33SdmaCtxBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p75FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p75_sdma::kCommandId,
-                        p75Gate.words,
-                        rn_navi33::p75_sdma::kArgumentCount,
-                        resp, 4u);
-                    p75Submitted = p7SubmitWasIssued;
-                    p75ResponseValid = p7SubmitResponseValid;
-                    p75TransportError = p7SubmitTransportError;
-                    p75Quarantined = p7SubmitTransportQuarantined;
-                    p75WptrBefore = p7SubmitWptrBefore;
-                    p75WptrAfter = p7SubmitWptrAfter;
-                    p75RptrBefore = p7SubmitRptrBefore;
-                    p75RptrAfterKick = p7SubmitRptrAfterKick;
-                    p75RptrFinal = p7SubmitRptrFinal;
-                    p75FenceBefore = p7SubmitFenceBefore;
-                    p75FenceExpected = p7SubmitFenceExpected;
-                    p75FenceObserved = p7SubmitFenceObserved;
-                    p75FencePolls = p7SubmitPolls;
-                    if (p75ResponseValid) {
-                        p75Status = resp[0];
-                        p75FwAddrLo = resp[2];
-                        p75FwAddrHi = resp[3];
-                    }
-                    p75Accepted = p75FenceOk && p75ResponseValid &&
-                        p75Status == 0u &&
-                        p75FenceExpected ==
-                            rn_navi33::p75_sdma::kExpectedFence &&
-                        p75FenceObserved ==
-                            rn_navi33::p75_sdma::kExpectedFence;
-                } else if (p75Gate.mayLoad) {
-                    // Fail closed on unexpected fence/shared-DMA state.
-                    p75TransportError = 10u;
-                }
-#endif
-                static const char *const p75Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_ip_revision",
-                    "firmware_ip_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "sdma_engine_started"
-                };
-                const uint32_t p75Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p75Gate.error),
-                    static_cast<uint32_t>(p75Input.requested),
-                    static_cast<uint32_t>(p75OptIn),
-                    static_cast<uint32_t>(p75Gate.mayLoad),
-                    static_cast<uint32_t>(p75Input.firmwarePresent),
-                    static_cast<uint32_t>(p75Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p75Input.firmwareSourceVerified),
-                    p75Input.observedSdmaRevision,
-                    p75Input.firmwareIpRevision, p75FwVersion,
-                    static_cast<uint32_t>(p75Input.firmwareBytes),
-                    static_cast<uint32_t>(p75Input.stageBytes),
-                    static_cast<uint32_t>(p75Input.stageMapped),
-                    static_cast<uint32_t>(p75Input.stagePteVerified),
-                    static_cast<uint32_t>(p75Input.stageGpuVa),
-                    static_cast<uint32_t>(p75Input.stageGpuVa >> 32),
-                    rn_navi33::p75_sdma::kCommandId,
-                    rn_navi33::p75_sdma::kFirmwareType,
-                    p75Input.previousFenceExpected,
-                    p75Input.previousFenceObserved,
-                    static_cast<uint32_t>(p75Submitted),
-                    p75WptrBefore, p75WptrAfter,
-                    p75RptrBefore, p75RptrAfterKick, p75RptrFinal,
-                    p75FenceBefore, p75FenceExpected, p75FenceObserved,
-                    p75FencePolls, static_cast<uint32_t>(p75FenceOk),
-                    static_cast<uint32_t>(p75ResponseValid),
-                    p75Status, p75FwAddrLo, p75FwAddrHi,
-                    p75TransportError, static_cast<uint32_t>(p75Quarantined),
-                    static_cast<uint32_t>(p75Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-sdma-runtime",
-                          p75Names, p75Values,
-                          sizeof(p75Values) / sizeof(p75Values[0]));
-        s.step[5] = {p75FenceOk, p75ResponseValid, p75Accepted, p75TransportError, p75Quarantined, p75WptrAfter, p75RptrFinal, p75FenceExpected, p75FenceObserved, p75FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        auto &postInput = s.postInput;
-        const auto &p75Input = s.p75Input;
-        const bool p75Accepted = s.step[5].accepted;
-        const bool p75FenceOk = s.step[5].fenceOk;
-        const bool p75ResponseValid = s.step[5].responseValid;
-        const uint32_t p75TransportError = s.step[5].transportError;
-        const bool p75Quarantined = s.step[5].quarantined;
-        const uint32_t p75FenceExpected = s.step[5].fenceExpected;
-        const uint32_t p75FenceObserved = s.step[5].fenceObserved;
-        const uint32_t p75FwVersion = s.step[5].fwVersion;
-                uint32_t p76OptInRaw = 0u;
-                const bool p76OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p76_sdma_th1",
-                        &p76OptInRaw, sizeof(p76OptInRaw)) &&
-                    p76OptInRaw == 1u);
-                auto &p76Input = s.p76Input; p76Input = {};
-                p76Input.requested = p7StepArg >= 8u;
-                p76Input.explicitOptIn = p76OptIn;
-                p76Input.identityVerified = p75Input.identityVerified;
-                p76Input.observedSdmaMajor = p75Input.observedSdmaMajor;
-                p76Input.observedSdmaMinor = p75Input.observedSdmaMinor;
-                p76Input.observedSdmaRevision =
-                    p75Input.observedSdmaRevision;
-                p76Input.pspRingReady = p75Input.pspRingReady;
-                p76Input.tmrAccepted = p74Accepted;
-                p76Input.th0Accepted = p75Accepted;
-                p76Input.previousFenceExpected = p75FenceExpected;
-                p76Input.previousFenceObserved = p75FenceObserved;
-                p76Input.transportHealthy =
-                    p75FenceOk && p75ResponseValid &&
-                    p75TransportError == 0u &&
-                    !p75Quarantined && !p7SubmitTransportQuarantined;
-                p76Input.stageOwnerRetained =
-                    p75Input.stageOwnerRetained;
-                p76Input.stageMapped = p75Input.stageMapped;
-                p76Input.stagePteVerified =
-                    p75Input.stagePteVerified;
-                p76Input.stageBytes = p75Input.stageBytes;
-                p76Input.stageGpuVa = p75Input.stageGpuVa;
-                p76Input.gartStart = p75Input.gartStart;
-                p76Input.gartEnd = p75Input.gartEnd;
-                p76Input.firmwarePresent = p75Input.firmwarePresent;
-                p76Input.firmwareMetadataVerified =
-                    p75Input.firmwareMetadataVerified;
-                p76Input.firmwareSourceVerified =
-                    p75Input.firmwareSourceVerified;
-                p76Input.firmwareIpMajor = p75Input.firmwareIpMajor;
-                p76Input.firmwareIpMinor = p75Input.firmwareIpMinor;
-                p76Input.firmwareIpRevision =
-                    p75Input.firmwareIpRevision;
-#if defined(RN_HAVE_NAVI33_SDMA_FW) && \
-    defined(RN_NAVI33_SDMA_FW_METADATA_V1)
-                p76Input.firmwareBytes = kRNNavi33SdmaCtlBytes;
-#endif
-                const auto p76Gate =
-                    rn_navi33::p76_sdma::inspect(p76Input);
-
-                bool p76FenceOk = false;
-                bool p76Submitted = false;
-                bool p76ResponseValid = false;
-                bool p76Accepted = false;
-                uint32_t p76Status = 0xffffffffu;
-                uint32_t p76FwAddrLo = 0u, p76FwAddrHi = 0u;
-                uint32_t p76TransportError = 0u;
-                bool p76Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p76WptrBefore = 0u, p76WptrAfter = 0u;
-                uint32_t p76RptrBefore = 0u, p76RptrAfterKick = 0u;
-                uint32_t p76RptrFinal = 0u;
-                uint32_t p76FenceBefore = 0u, p76FenceExpected = 0u;
-                uint32_t p76FenceObserved = 0u, p76FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_SDMA_FW
-                if (p76Gate.mayLoad &&
-                    pspFence == rn_navi33::p76_sdma::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33SdmaCtlFw) ==
-                        static_cast<size_t>(kRNNavi33SdmaCtlBytes)) {
-                    // TH0 was already copied into PSP-owned TMR storage by
-                    // the prior completed command. It is now safe to reuse
-                    // this mapped staging page range for the TH1 bytes.
-                    uint8_t *const stage =
-                        static_cast<uint8_t *>(
-                            navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33SdmaCtlFw,
-                           kRNNavi33SdmaCtlBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p76FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p76_sdma::kCommandId,
-                        p76Gate.words,
-                        rn_navi33::p76_sdma::kArgumentCount,
-                        resp, 4u);
-                    p76Submitted = p7SubmitWasIssued;
-                    p76ResponseValid = p7SubmitResponseValid;
-                    p76TransportError = p7SubmitTransportError;
-                    p76Quarantined = p7SubmitTransportQuarantined;
-                    p76WptrBefore = p7SubmitWptrBefore;
-                    p76WptrAfter = p7SubmitWptrAfter;
-                    p76RptrBefore = p7SubmitRptrBefore;
-                    p76RptrAfterKick = p7SubmitRptrAfterKick;
-                    p76RptrFinal = p7SubmitRptrFinal;
-                    p76FenceBefore = p7SubmitFenceBefore;
-                    p76FenceExpected = p7SubmitFenceExpected;
-                    p76FenceObserved = p7SubmitFenceObserved;
-                    p76FencePolls = p7SubmitPolls;
-                    if (p76ResponseValid) {
-                        p76Status = resp[0];
-                        p76FwAddrLo = resp[2];
-                        p76FwAddrHi = resp[3];
-                    }
-                    p76Accepted = p76FenceOk && p76ResponseValid &&
-                        p76Status == 0u &&
-                        p76FenceExpected ==
-                            rn_navi33::p76_sdma::kExpectedFence &&
-                        p76FenceObserved ==
-                            rn_navi33::p76_sdma::kExpectedFence;
-                } else if (p76Gate.mayLoad) {
-                    // Fail closed rather than touching the PSP ring with an
-                    // unexpected prior fence or lost staging owner.
-                    p76TransportError = 10u;
-                }
-#endif
-
-                static const char *const p76Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_ip_revision",
-                    "firmware_ip_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "th0_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "sdma_firmware_both_loaded",
-                    "sdma_engine_started"
-                };
-                const uint32_t p76Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p76Gate.error),
-                    static_cast<uint32_t>(p76Input.requested),
-                    static_cast<uint32_t>(p76OptIn),
-                    static_cast<uint32_t>(p76Gate.mayLoad),
-                    static_cast<uint32_t>(p76Input.firmwarePresent),
-                    static_cast<uint32_t>(p76Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p76Input.firmwareSourceVerified),
-                    p76Input.observedSdmaRevision,
-                    p76Input.firmwareIpRevision, p75FwVersion,
-                    static_cast<uint32_t>(p76Input.firmwareBytes),
-                    static_cast<uint32_t>(p76Input.stageBytes),
-                    static_cast<uint32_t>(p76Input.stageMapped),
-                    static_cast<uint32_t>(p76Input.stagePteVerified),
-                    static_cast<uint32_t>(p76Input.stageGpuVa),
-                    static_cast<uint32_t>(p76Input.stageGpuVa >> 32),
-                    rn_navi33::p76_sdma::kCommandId,
-                    rn_navi33::p76_sdma::kFirmwareType,
-                    p76Input.previousFenceExpected,
-                    p76Input.previousFenceObserved,
-                    static_cast<uint32_t>(p75Accepted),
-                    static_cast<uint32_t>(p76Submitted),
-                    p76WptrBefore, p76WptrAfter,
-                    p76RptrBefore, p76RptrAfterKick, p76RptrFinal,
-                    p76FenceBefore, p76FenceExpected, p76FenceObserved,
-                    p76FencePolls, static_cast<uint32_t>(p76FenceOk),
-                    static_cast<uint32_t>(p76ResponseValid),
-                    p76Status, p76FwAddrLo, p76FwAddrHi,
-                    p76TransportError, static_cast<uint32_t>(p76Quarantined),
-                    static_cast<uint32_t>(p75Accepted && p76Accepted),
-                    static_cast<uint32_t>(p75Accepted && p76Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-sdma-th1-runtime",
-                          p76Names, p76Values,
-                          sizeof(p76Values) / sizeof(p76Values[0]));
-
-                // This flag means the two SDMA microcode threads were
-                // accepted by PSP, NOT that SDMA rings or engines are live.
-                postInput.sdmaFirmwareLoaded = p75Accepted && p76Accepted;
-        s.step[6] = {p76FenceOk, p76ResponseValid, p76Accepted, p76TransportError, p76Quarantined, p76WptrAfter, p76RptrFinal, p76FenceExpected, p76FenceObserved, 0u};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const auto &check = s.check;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const auto &p75Input = s.p75Input;
-        const bool p75Accepted = s.step[5].accepted;
-        const auto &p76Input = s.p76Input;
-        const bool p76Accepted = s.step[6].accepted;
-        const bool p76FenceOk = s.step[6].fenceOk;
-        const bool p76ResponseValid = s.step[6].responseValid;
-        const uint32_t p76TransportError = s.step[6].transportError;
-        const bool p76Quarantined = s.step[6].quarantined;
-        const uint32_t p76FenceExpected = s.step[6].fenceExpected;
-        const uint32_t p76FenceObserved = s.step[6].fenceObserved;
-                uint32_t p77OptInRaw = 0u;
-                const bool p77OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p77_gc_pfp",
-                        &p77OptInRaw, sizeof(p77OptInRaw)) &&
-                    p77OptInRaw == 1u);
-                auto &p77Input = s.p77Input; p77Input = {};
-                p77Input.requested = p7StepArg >= 9u;
-                p77Input.explicitOptIn = p77OptIn;
-                p77Input.identityVerified = p75Input.identityVerified;
-                p77Input.observedGcMajor = check.observed.gc.major;
-                p77Input.observedGcMinor = check.observed.gc.minor;
-                p77Input.observedGcRevision = check.observed.gc.revision;
-                p77Input.pspRingReady = p76Input.pspRingReady;
-                p77Input.tmrAccepted = p74Accepted;
-                p77Input.sdmaBothAccepted =
-                    p75Accepted && p76Accepted;
-                p77Input.previousFenceExpected = p76FenceExpected;
-                p77Input.previousFenceObserved = p76FenceObserved;
-                p77Input.transportHealthy =
-                    p76FenceOk && p76ResponseValid &&
-                    p76TransportError == 0u &&
-                    !p76Quarantined && !p7SubmitTransportQuarantined;
-                p77Input.stageOwnerRetained =
-                    p76Input.stageOwnerRetained;
-                p77Input.stageMapped = p76Input.stageMapped;
-                p77Input.stagePteVerified = p76Input.stagePteVerified;
-                p77Input.stageBytes = p76Input.stageBytes;
-                p77Input.stageGpuVa = p76Input.stageGpuVa;
-                p77Input.gartStart = p76Input.gartStart;
-                p77Input.gartEnd = p76Input.gartEnd;
-
-                uint32_t p77FwVersion = 0u;
+    Image pfpCode{}, pfpData{};
 #ifdef RN_HAVE_NAVI33_GC_PFP_FW
-                p77Input.firmwarePresent = true;
 #ifdef RN_NAVI33_GC_PFP_FW_METADATA_V1
-                p77Input.firmwareMetadataVerified = true;
-                p77Input.firmwareSourceVerified =
-                    RN_NAVI33_GC_PFP_FW_SOURCE_VERIFIED == 1;
-                p77Input.firmwareIpMajor = kRNNavi33GcPfpIpMajor;
-                p77Input.firmwareIpMinor = kRNNavi33GcPfpIpMinor;
-                p77Input.firmwareIpRevision = kRNNavi33GcPfpIpRevision;
-                p77Input.firmwareBytes = kRNNavi33GcPfpCodeBytes;
-                p77FwVersion = kRNNavi33GcPfpVersion;
+    const Source pfp{true, true, RN_NAVI33_GC_PFP_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33GcPfpIpMajor, kRNNavi33GcPfpIpMinor, kRNNavi33GcPfpIpRevision,
+        kRNNavi33GcPfpVersion};
+    pfpCode = image(pfp, kRNNavi33GcPfpCodeFw, kRNNavi33GcPfpCodeBytes);
+    pfpData = image(pfp, kRNNavi33GcPfpDataFw, kRNNavi33GcPfpDataBytes);
+#else
+    pfpCode.source.present = pfpData.source.present = true;
 #endif
 #endif
-                const auto p77Gate =
-                    rn_navi33::p77_gc_pfp::inspect(p77Input);
+    navi33LoadP7<p77_gc_pfp::Input>(s, pfpCode, "rednavi_navi33_p77_gc_pfp",
+        "navi33-p7-gc-pfp-runtime", "gc_pfp_firmware_loaded");
+    navi33LoadP7<p78_gc_pfp_p0::Input>(s, pfpData, "rednavi_navi33_p78_pfp_p0",
+        "navi33-p7-gc-pfp-p0-runtime", "gc_pfp_p0_loaded");
+    navi33LoadP7<p79_gc_pfp_p1::Input>(s, pfpData, "rednavi_navi33_p79_pfp_p1",
+        "navi33-p7-gc-pfp-p1-runtime", "gc_pfp_p1_loaded");
 
-                bool p77FenceOk = false;
-                bool p77Submitted = false;
-                bool p77ResponseValid = false;
-                bool p77Accepted = false;
-                uint32_t p77Status = 0xffffffffu;
-                uint32_t p77FwAddrLo = 0u, p77FwAddrHi = 0u;
-                uint32_t p77TransportError = 0u;
-                bool p77Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p77WptrBefore = 0u, p77WptrAfter = 0u;
-                uint32_t p77RptrBefore = 0u, p77RptrAfterKick = 0u;
-                uint32_t p77RptrFinal = 0u;
-                uint32_t p77FenceBefore = 0u, p77FenceExpected = 0u;
-                uint32_t p77FenceObserved = 0u, p77FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_PFP_FW
-                if (p77Gate.mayLoad &&
-                    pspFence == rn_navi33::p77_gc_pfp::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcPfpCodeFw) ==
-                        static_cast<size_t>(kRNNavi33GcPfpCodeBytes)) {
-                    // Reuse the retained host-DMA PSP firmware stage only
-                    // after SDMA TH1 has completed successfully at fence 5.
-                    // No change to the GART page tables or VRAM ledger.
-                    uint8_t *const stage =
-                        static_cast<uint8_t *>(
-                            navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcPfpCodeFw,
-                           kRNNavi33GcPfpCodeBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p77FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p77_gc_pfp::kCommandId,
-                        p77Gate.words,
-                        rn_navi33::p77_gc_pfp::kArgumentCount,
-                        resp, 4u);
-                    p77Submitted = p7SubmitWasIssued;
-                    p77ResponseValid = p7SubmitResponseValid;
-                    p77TransportError = p7SubmitTransportError;
-                    p77Quarantined = p7SubmitTransportQuarantined;
-                    p77WptrBefore = p7SubmitWptrBefore;
-                    p77WptrAfter = p7SubmitWptrAfter;
-                    p77RptrBefore = p7SubmitRptrBefore;
-                    p77RptrAfterKick = p7SubmitRptrAfterKick;
-                    p77RptrFinal = p7SubmitRptrFinal;
-                    p77FenceBefore = p7SubmitFenceBefore;
-                    p77FenceExpected = p7SubmitFenceExpected;
-                    p77FenceObserved = p7SubmitFenceObserved;
-                    p77FencePolls = p7SubmitPolls;
-                    if (p77ResponseValid) {
-                        p77Status = resp[0];
-                        p77FwAddrLo = resp[2];
-                        p77FwAddrHi = resp[3];
-                    }
-                    p77Accepted = p77FenceOk && p77ResponseValid &&
-                        p77Status == 0u &&
-                        p77FenceExpected ==
-                            rn_navi33::p77_gc_pfp::kExpectedFence &&
-                        p77FenceObserved ==
-                            rn_navi33::p77_gc_pfp::kExpectedFence;
-                } else if (p77Gate.mayLoad) {
-                    p77TransportError = 10u;
-                }
+    Image meCode{}, meData{};
+#if defined(RN_HAVE_NAVI33_GC_ME_FW) && defined(RN_NAVI33_GC_ME_FW_METADATA_V1)
+    const Source me{true, true, RN_NAVI33_GC_ME_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33GcMeIpMajor, kRNNavi33GcMeIpMinor, kRNNavi33GcMeIpRevision, kRNNavi33GcMeVersion};
+    meCode = image(me, kRNNavi33GcMeCodeFw, kRNNavi33GcMeCodeBytes);
+    meData = image(me, kRNNavi33GcMeDataFw, kRNNavi33GcMeDataBytes);
 #endif
+    navi33LoadP7<p710_gc_me::Input>(s, meCode, "rednavi_navi33_p710_gc_me",
+        "navi33-p7-gc-me-runtime", "gc_me_firmware_loaded");
+    navi33LoadP7<p711_gc_me_p0::Input>(s, meData, "rednavi_navi33_p711_gc_me_p0",
+        "navi33-p7-gc-me-p0-runtime", "gc_me_p0_loaded");
+    navi33LoadP7<p712_gc_me_p1::Input>(s, meData, "rednavi_navi33_p712_gc_me_p1",
+        "navi33-p7-gc-me-p1-runtime", "gc_me_p1_loaded");
 
-                static const char *const p77Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "sdma_both_accepted",
-                    "submitted", "submit_wptr_before",
-                    "submit_wptr_after", "submit_rptr_before",
-                    "submit_rptr_after_kick", "submit_rptr_final",
-                    "fence_before", "fence_expected", "fence_observed",
-                    "fence_polls", "fence_ok", "response_valid",
-                    "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_pfp_firmware_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p77Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p77Gate.error),
-                    static_cast<uint32_t>(p77Input.requested),
-                    static_cast<uint32_t>(p77OptIn),
-                    static_cast<uint32_t>(p77Gate.mayLoad),
-                    static_cast<uint32_t>(p77Input.firmwarePresent),
-                    static_cast<uint32_t>(p77Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p77Input.firmwareSourceVerified),
-                    p77Input.observedGcRevision,
-                    p77Input.firmwareIpRevision, p77FwVersion,
-                    static_cast<uint32_t>(p77Input.firmwareBytes),
-                    static_cast<uint32_t>(p77Input.stageBytes),
-                    static_cast<uint32_t>(p77Input.stageMapped),
-                    static_cast<uint32_t>(p77Input.stagePteVerified),
-                    static_cast<uint32_t>(p77Input.stageGpuVa),
-                    static_cast<uint32_t>(p77Input.stageGpuVa >> 32),
-                    rn_navi33::p77_gc_pfp::kCommandId,
-                    rn_navi33::p77_gc_pfp::kFirmwareType,
-                    p77Input.previousFenceExpected,
-                    p77Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p77Submitted),
-                    p77WptrBefore, p77WptrAfter,
-                    p77RptrBefore, p77RptrAfterKick, p77RptrFinal,
-                    p77FenceBefore, p77FenceExpected,
-                    p77FenceObserved, p77FencePolls,
-                    static_cast<uint32_t>(p77FenceOk),
-                    static_cast<uint32_t>(p77ResponseValid),
-                    p77Status, p77FwAddrLo, p77FwAddrHi,
-                    p77TransportError, static_cast<uint32_t>(p77Quarantined),
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p77Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-pfp-runtime",
-                          p77Names, p77Values,
-                          sizeof(p77Values) / sizeof(p77Values[0]));
-
-        s.step[7] = {p77FenceOk, p77ResponseValid, p77Accepted, p77TransportError, p77Quarantined, p77WptrAfter, p77RptrFinal, p77FenceExpected, p77FenceObserved, p77FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const auto &p77Input = s.p77Input;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p77FenceOk = s.step[7].fenceOk;
-        const bool p77ResponseValid = s.step[7].responseValid;
-        const uint32_t p77TransportError = s.step[7].transportError;
-        const bool p77Quarantined = s.step[7].quarantined;
-        const uint32_t p77FenceExpected = s.step[7].fenceExpected;
-        const uint32_t p77FenceObserved = s.step[7].fenceObserved;
-        const uint32_t p77FwVersion = s.step[7].fwVersion;
-                uint32_t p78OptInRaw = 0u;
-                const bool p78OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p78_pfp_p0",
-                        &p78OptInRaw, sizeof(p78OptInRaw)) &&
-                    p78OptInRaw == 1u);
-                auto &p78Input = s.p78Input; p78Input = {};
-                p78Input.requested = p7StepArg >= 10u;
-                p78Input.explicitOptIn = p78OptIn;
-                p78Input.identityVerified = p77Input.identityVerified;
-                p78Input.observedGcMajor = p77Input.observedGcMajor;
-                p78Input.observedGcMinor = p77Input.observedGcMinor;
-                p78Input.observedGcRevision = p77Input.observedGcRevision;
-                p78Input.pspRingReady = p77Input.pspRingReady;
-                p78Input.tmrAccepted = p74Accepted;
-                p78Input.sdmaBothAccepted = p77Input.sdmaBothAccepted;
-                p78Input.pfpAccepted = p77Accepted;
-                p78Input.previousFenceExpected = p77FenceExpected;
-                p78Input.previousFenceObserved = p77FenceObserved;
-                p78Input.transportHealthy =
-                    p77FenceOk && p77ResponseValid &&
-                    p77TransportError == 0u &&
-                    !p77Quarantined && !p7SubmitTransportQuarantined;
-                p78Input.stageOwnerRetained = p77Input.stageOwnerRetained;
-                p78Input.stageMapped = p77Input.stageMapped;
-                p78Input.stagePteVerified = p77Input.stagePteVerified;
-                p78Input.stageBytes = p77Input.stageBytes;
-                p78Input.stageGpuVa = p77Input.stageGpuVa;
-                p78Input.gartStart = p77Input.gartStart;
-                p78Input.gartEnd = p77Input.gartEnd;
-                p78Input.firmwarePresent = p77Input.firmwarePresent;
-                p78Input.firmwareMetadataVerified =
-                    p77Input.firmwareMetadataVerified;
-                p78Input.firmwareSourceVerified =
-                    p77Input.firmwareSourceVerified;
-                p78Input.firmwareIpMajor = p77Input.firmwareIpMajor;
-                p78Input.firmwareIpMinor = p77Input.firmwareIpMinor;
-                p78Input.firmwareIpRevision = p77Input.firmwareIpRevision;
-#if defined(RN_HAVE_NAVI33_GC_PFP_FW) && \
-    defined(RN_NAVI33_GC_PFP_FW_METADATA_V1)
-                p78Input.firmwareBytes = kRNNavi33GcPfpDataBytes;
+    // MEC instruction code exceeds the legacy stage. Use the independently
+    // verified expansion source for both the code and the four data loads.
+    Image mecCode{}, mecData{};
+#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
+    const Source mec{true, true, s.p713StageInput.firmwareVerified,
+        kRNNavi33GcMecIpMajor, kRNNavi33GcMecIpMinor, kRNNavi33GcMecIpRevision,
+        kRNNavi33GcMecVersion};
+    mecCode = image(mec, kRNNavi33GcMecCodeFw, kRNNavi33GcMecCodeBytes);
+    mecData = image(mec, kRNNavi33GcMecDataFw, kRNNavi33GcMecDataBytes);
 #endif
-                const auto p78Gate =
-                    rn_navi33::p78_gc_pfp_p0::inspect(p78Input);
-
-                bool p78FenceOk = false;
-                bool p78Submitted = false;
-                bool p78ResponseValid = false;
-                bool p78Accepted = false;
-                uint32_t p78Status = 0xffffffffu;
-                uint32_t p78FwAddrLo = 0u, p78FwAddrHi = 0u;
-                uint32_t p78TransportError = 0u;
-                bool p78Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p78WptrBefore = 0u, p78WptrAfter = 0u;
-                uint32_t p78RptrBefore = 0u, p78RptrAfterKick = 0u;
-                uint32_t p78RptrFinal = 0u;
-                uint32_t p78FenceBefore = 0u, p78FenceExpected = 0u;
-                uint32_t p78FenceObserved = 0u, p78FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_PFP_FW
-                if (p78Gate.mayLoad &&
-                    pspFence == rn_navi33::p78_gc_pfp_p0::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcPfpDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcPfpDataBytes)) {
-                    // PFP code was accepted at fence=6; PSP has copied
-                    // its data into TMR. Now reuse the retained DMA stage
-                    // for the 139,264-byte RS64 PFP P0 stack.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcPfpDataFw,
-                           kRNNavi33GcPfpDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p78FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p78_gc_pfp_p0::kCommandId,
-                        p78Gate.words,
-                        rn_navi33::p78_gc_pfp_p0::kArgumentCount,
-                        resp, 4u);
-                    p78Submitted = p7SubmitWasIssued;
-                    p78ResponseValid = p7SubmitResponseValid;
-                    p78TransportError = p7SubmitTransportError;
-                    p78Quarantined = p7SubmitTransportQuarantined;
-                    p78WptrBefore = p7SubmitWptrBefore;
-                    p78WptrAfter = p7SubmitWptrAfter;
-                    p78RptrBefore = p7SubmitRptrBefore;
-                    p78RptrAfterKick = p7SubmitRptrAfterKick;
-                    p78RptrFinal = p7SubmitRptrFinal;
-                    p78FenceBefore = p7SubmitFenceBefore;
-                    p78FenceExpected = p7SubmitFenceExpected;
-                    p78FenceObserved = p7SubmitFenceObserved;
-                    p78FencePolls = p7SubmitPolls;
-                    if (p78ResponseValid) {
-                        p78Status = resp[0];
-                        p78FwAddrLo = resp[2];
-                        p78FwAddrHi = resp[3];
-                    }
-                    p78Accepted = p78FenceOk && p78ResponseValid &&
-                        p78Status == 0u &&
-                        p78FenceExpected ==
-                            rn_navi33::p78_gc_pfp_p0::kExpectedFence &&
-                        p78FenceObserved ==
-                            rn_navi33::p78_gc_pfp_p0::kExpectedFence;
-                } else if (p78Gate.mayLoad) {
-                    p78TransportError = 10u;
-                }
-#endif
-
-                static const char *const p78Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_pfp_p0_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p78Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p78Gate.error),
-                    static_cast<uint32_t>(p78Input.requested),
-                    static_cast<uint32_t>(p78OptIn),
-                    static_cast<uint32_t>(p78Gate.mayLoad),
-                    static_cast<uint32_t>(p78Input.firmwarePresent),
-                    static_cast<uint32_t>(p78Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p78Input.firmwareSourceVerified),
-                    p78Input.observedGcRevision,
-                    p78Input.firmwareIpRevision, p77FwVersion,
-                    static_cast<uint32_t>(p78Input.firmwareBytes),
-                    static_cast<uint32_t>(p78Input.stageBytes),
-                    static_cast<uint32_t>(p78Input.stageMapped),
-                    static_cast<uint32_t>(p78Input.stagePteVerified),
-                    static_cast<uint32_t>(p78Input.stageGpuVa),
-                    static_cast<uint32_t>(p78Input.stageGpuVa >> 32),
-                    rn_navi33::p78_gc_pfp_p0::kCommandId,
-                    rn_navi33::p78_gc_pfp_p0::kFirmwareType,
-                    p78Input.previousFenceExpected,
-                    p78Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p78Submitted),
-                    p78WptrBefore, p78WptrAfter,
-                    p78RptrBefore, p78RptrAfterKick, p78RptrFinal,
-                    p78FenceBefore, p78FenceExpected,
-                    p78FenceObserved, p78FencePolls,
-                    static_cast<uint32_t>(p78FenceOk),
-                    static_cast<uint32_t>(p78ResponseValid),
-                    p78Status, p78FwAddrLo, p78FwAddrHi,
-                    p78TransportError, static_cast<uint32_t>(p78Quarantined),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-pfp-p0-runtime",
-                          p78Names, p78Values,
-                          sizeof(p78Values) / sizeof(p78Values[0]));
-        s.step[8] = {p78FenceOk, p78ResponseValid, p78Accepted, p78TransportError, p78Quarantined, p78WptrAfter, p78RptrFinal, p78FenceExpected, p78FenceObserved, 0u};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const uint32_t p77FwVersion = s.step[7].fwVersion;
-        const auto &p78Input = s.p78Input;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p78FenceOk = s.step[8].fenceOk;
-        const bool p78ResponseValid = s.step[8].responseValid;
-        const uint32_t p78TransportError = s.step[8].transportError;
-        const bool p78Quarantined = s.step[8].quarantined;
-        const uint32_t p78FenceExpected = s.step[8].fenceExpected;
-        const uint32_t p78FenceObserved = s.step[8].fenceObserved;
-                uint32_t p79OptInRaw = 0u;
-                const bool p79OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p79_pfp_p1",
-                        &p79OptInRaw, sizeof(p79OptInRaw)) &&
-                    p79OptInRaw == 1u);
-                auto &p79Input = s.p79Input; p79Input = {};
-                p79Input.requested = p7StepArg >= 11u;
-                p79Input.explicitOptIn = p79OptIn;
-                p79Input.identityVerified = p78Input.identityVerified;
-                p79Input.observedGcMajor = p78Input.observedGcMajor;
-                p79Input.observedGcMinor = p78Input.observedGcMinor;
-                p79Input.observedGcRevision = p78Input.observedGcRevision;
-                p79Input.pspRingReady = p78Input.pspRingReady;
-                p79Input.tmrAccepted = p74Accepted;
-                p79Input.sdmaBothAccepted = p78Input.sdmaBothAccepted;
-                p79Input.pfpAccepted = p77Accepted;
-                p79Input.p0Accepted = p78Accepted;
-                p79Input.previousFenceExpected = p78FenceExpected;
-                p79Input.previousFenceObserved = p78FenceObserved;
-                p79Input.transportHealthy =
-                    p78FenceOk && p78ResponseValid &&
-                    p78TransportError == 0u &&
-                    !p78Quarantined && !p7SubmitTransportQuarantined;
-                p79Input.stageOwnerRetained = p78Input.stageOwnerRetained;
-                p79Input.stageMapped = p78Input.stageMapped;
-                p79Input.stagePteVerified = p78Input.stagePteVerified;
-                p79Input.stageBytes = p78Input.stageBytes;
-                p79Input.stageGpuVa = p78Input.stageGpuVa;
-                p79Input.gartStart = p78Input.gartStart;
-                p79Input.gartEnd = p78Input.gartEnd;
-                p79Input.firmwarePresent = p78Input.firmwarePresent;
-                p79Input.firmwareMetadataVerified =
-                    p78Input.firmwareMetadataVerified;
-                p79Input.firmwareSourceVerified =
-                    p78Input.firmwareSourceVerified;
-                p79Input.firmwareIpMajor = p78Input.firmwareIpMajor;
-                p79Input.firmwareIpMinor = p78Input.firmwareIpMinor;
-                p79Input.firmwareIpRevision = p78Input.firmwareIpRevision;
-#if defined(RN_HAVE_NAVI33_GC_PFP_FW) && \
-    defined(RN_NAVI33_GC_PFP_FW_METADATA_V1)
-                p79Input.firmwareBytes = kRNNavi33GcPfpDataBytes;
-#endif
-                const auto p79Gate =
-                    rn_navi33::p79_gc_pfp_p1::inspect(p79Input);
-
-                bool p79FenceOk = false;
-                bool p79Submitted = false;
-                bool p79ResponseValid = false;
-                bool p79Accepted = false;
-                uint32_t p79Status = 0xffffffffu;
-                uint32_t p79FwAddrLo = 0u, p79FwAddrHi = 0u;
-                uint32_t p79TransportError = 0u;
-                bool p79Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p79WptrBefore = 0u, p79WptrAfter = 0u;
-                uint32_t p79RptrBefore = 0u, p79RptrAfterKick = 0u;
-                uint32_t p79RptrFinal = 0u;
-                uint32_t p79FenceBefore = 0u, p79FenceExpected = 0u;
-                uint32_t p79FenceObserved = 0u, p79FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_PFP_FW
-                if (p79Gate.mayLoad &&
-                    pspFence == rn_navi33::p79_gc_pfp_p1::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcPfpDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcPfpDataBytes)) {
-                    // PFP P0 Stack (type=90) was accepted at fence=7.
-                    // PSP owns the prior firmware in TMR. Reuse retained
-                    // DMA staging for the same 139264-byte P1 data
-                    // with a separate PSP LOAD_IP_FW(type 91).
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcPfpDataFw,
-                           kRNNavi33GcPfpDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p79FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p79_gc_pfp_p1::kCommandId,
-                        p79Gate.words,
-                        rn_navi33::p79_gc_pfp_p1::kArgumentCount,
-                        resp, 4u);
-                    p79Submitted = p7SubmitWasIssued;
-                    p79ResponseValid = p7SubmitResponseValid;
-                    p79TransportError = p7SubmitTransportError;
-                    p79Quarantined = p7SubmitTransportQuarantined;
-                    p79WptrBefore = p7SubmitWptrBefore;
-                    p79WptrAfter = p7SubmitWptrAfter;
-                    p79RptrBefore = p7SubmitRptrBefore;
-                    p79RptrAfterKick = p7SubmitRptrAfterKick;
-                    p79RptrFinal = p7SubmitRptrFinal;
-                    p79FenceBefore = p7SubmitFenceBefore;
-                    p79FenceExpected = p7SubmitFenceExpected;
-                    p79FenceObserved = p7SubmitFenceObserved;
-                    p79FencePolls = p7SubmitPolls;
-                    if (p79ResponseValid) {
-                        p79Status = resp[0];
-                        p79FwAddrLo = resp[2];
-                        p79FwAddrHi = resp[3];
-                    }
-                    p79Accepted = p79FenceOk && p79ResponseValid &&
-                        p79Status == 0u &&
-                        p79FenceExpected ==
-                            rn_navi33::p79_gc_pfp_p1::kExpectedFence &&
-                        p79FenceObserved ==
-                            rn_navi33::p79_gc_pfp_p1::kExpectedFence;
-                } else if (p79Gate.mayLoad) {
-                    p79TransportError = 10u;
-                }
-#endif
-
-                static const char *const p79Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_pfp_p1_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p79Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p79Gate.error),
-                    static_cast<uint32_t>(p79Input.requested),
-                    static_cast<uint32_t>(p79OptIn),
-                    static_cast<uint32_t>(p79Gate.mayLoad),
-                    static_cast<uint32_t>(p79Input.firmwarePresent),
-                    static_cast<uint32_t>(p79Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p79Input.firmwareSourceVerified),
-                    p79Input.observedGcRevision,
-                    p79Input.firmwareIpRevision, p77FwVersion,
-                    static_cast<uint32_t>(p79Input.firmwareBytes),
-                    static_cast<uint32_t>(p79Input.stageBytes),
-                    static_cast<uint32_t>(p79Input.stageMapped),
-                    static_cast<uint32_t>(p79Input.stagePteVerified),
-                    static_cast<uint32_t>(p79Input.stageGpuVa),
-                    static_cast<uint32_t>(p79Input.stageGpuVa >> 32),
-                    rn_navi33::p79_gc_pfp_p1::kCommandId,
-                    rn_navi33::p79_gc_pfp_p1::kFirmwareType,
-                    p79Input.previousFenceExpected,
-                    p79Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p79Submitted),
-                    p79WptrBefore, p79WptrAfter,
-                    p79RptrBefore, p79RptrAfterKick, p79RptrFinal,
-                    p79FenceBefore, p79FenceExpected,
-                    p79FenceObserved, p79FencePolls,
-                    static_cast<uint32_t>(p79FenceOk),
-                    static_cast<uint32_t>(p79ResponseValid),
-                    p79Status, p79FwAddrLo, p79FwAddrHi,
-                    p79TransportError, static_cast<uint32_t>(p79Quarantined),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-pfp-p1-runtime",
-                          p79Names, p79Values,
-                          sizeof(p79Values) / sizeof(p79Values[0]));
-        s.step[9] = {p79FenceOk, p79ResponseValid, p79Accepted, p79TransportError, p79Quarantined, p79WptrAfter, p79RptrFinal, p79FenceExpected, p79FenceObserved, 0u};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const auto &p79Input = s.p79Input;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p79FenceOk = s.step[9].fenceOk;
-        const bool p79ResponseValid = s.step[9].responseValid;
-        const uint32_t p79TransportError = s.step[9].transportError;
-        const bool p79Quarantined = s.step[9].quarantined;
-        const uint32_t p79FenceExpected = s.step[9].fenceExpected;
-        const uint32_t p79FenceObserved = s.step[9].fenceObserved;
-                uint32_t p710OptInRaw = 0u;
-                const bool p710OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p710_gc_me",
-                        &p710OptInRaw, sizeof(p710OptInRaw)) &&
-                    p710OptInRaw == 1u);
-                auto &p710Input = s.p710Input; p710Input = {};
-                p710Input.requested = p7StepArg >= 12u;
-                p710Input.explicitOptIn = p710OptIn;
-                p710Input.identityVerified = p79Input.identityVerified;
-                p710Input.observedGcMajor = p79Input.observedGcMajor;
-                p710Input.observedGcMinor = p79Input.observedGcMinor;
-                p710Input.observedGcRevision = p79Input.observedGcRevision;
-                p710Input.pspRingReady = p79Input.pspRingReady;
-                p710Input.tmrAccepted = p74Accepted;
-                p710Input.sdmaBothAccepted = p79Input.sdmaBothAccepted;
-                p710Input.pfpAccepted = p77Accepted;
-                p710Input.p0Accepted = p78Accepted;
-                p710Input.p1Accepted = p79Accepted;
-                p710Input.previousFenceExpected = p79FenceExpected;
-                p710Input.previousFenceObserved = p79FenceObserved;
-                p710Input.transportHealthy =
-                    p79FenceOk && p79ResponseValid &&
-                    p79TransportError == 0u &&
-                    !p79Quarantined && !p7SubmitTransportQuarantined;
-                p710Input.stageOwnerRetained = p79Input.stageOwnerRetained;
-                p710Input.stageMapped = p79Input.stageMapped;
-                p710Input.stagePteVerified = p79Input.stagePteVerified;
-                p710Input.stageBytes = p79Input.stageBytes;
-                p710Input.stageGpuVa = p79Input.stageGpuVa;
-                p710Input.gartStart = p79Input.gartStart;
-                p710Input.gartEnd = p79Input.gartEnd;
-                // ME must be verified against its own pinned source,
-                // never inherit PFP's source verification.
-                uint32_t p710FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_GC_ME_FW) && \
-    defined(RN_NAVI33_GC_ME_FW_METADATA_V1)
-                p710Input.firmwarePresent = true;
-                p710Input.firmwareMetadataVerified = true;
-                p710Input.firmwareSourceVerified =
-                    RN_NAVI33_GC_ME_FW_SOURCE_VERIFIED == 1;
-                p710Input.firmwareIpMajor = kRNNavi33GcMeIpMajor;
-                p710Input.firmwareIpMinor = kRNNavi33GcMeIpMinor;
-                p710Input.firmwareIpRevision = kRNNavi33GcMeIpRevision;
-                p710Input.firmwareBytes = kRNNavi33GcMeCodeBytes;
-                p710FwVersion = kRNNavi33GcMeVersion;
-#endif
-                const auto p710Gate =
-                    rn_navi33::p710_gc_me::inspect(p710Input);
-
-                bool p710FenceOk = false;
-                bool p710Submitted = false;
-                bool p710ResponseValid = false;
-                bool p710Accepted = false;
-                uint32_t p710Status = 0xffffffffu;
-                uint32_t p710FwAddrLo = 0u, p710FwAddrHi = 0u;
-                uint32_t p710TransportError = 0u;
-                bool p710Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p710WptrBefore = 0u, p710WptrAfter = 0u;
-                uint32_t p710RptrBefore = 0u, p710RptrAfterKick = 0u;
-                uint32_t p710RptrFinal = 0u;
-                uint32_t p710FenceBefore = 0u, p710FenceExpected = 0u;
-                uint32_t p710FenceObserved = 0u, p710FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_ME_FW
-                if (p710Gate.mayLoad &&
-                    pspFence == rn_navi33::p710_gc_me::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMeCodeFw) ==
-                        static_cast<size_t>(kRNNavi33GcMeCodeBytes)) {
-                    // PSP accepted PFP P1 Stack at fence=8.
-                    // Copy only the verified RS64 ME instruction image
-                    // into the retained host-DMA PSP staging buffer.
-                    // PFP and SDMA firmware are now PSP-owned in TMR.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMeCodeFw,
-                           kRNNavi33GcMeCodeBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p710FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p710_gc_me::kCommandId,
-                        p710Gate.words,
-                        rn_navi33::p710_gc_me::kArgumentCount,
-                        resp, 4u);
-                    p710Submitted = p7SubmitWasIssued;
-                    p710ResponseValid = p7SubmitResponseValid;
-                    p710TransportError = p7SubmitTransportError;
-                    p710Quarantined = p7SubmitTransportQuarantined;
-                    p710WptrBefore = p7SubmitWptrBefore;
-                    p710WptrAfter = p7SubmitWptrAfter;
-                    p710RptrBefore = p7SubmitRptrBefore;
-                    p710RptrAfterKick = p7SubmitRptrAfterKick;
-                    p710RptrFinal = p7SubmitRptrFinal;
-                    p710FenceBefore = p7SubmitFenceBefore;
-                    p710FenceExpected = p7SubmitFenceExpected;
-                    p710FenceObserved = p7SubmitFenceObserved;
-                    p710FencePolls = p7SubmitPolls;
-                    if (p710ResponseValid) {
-                        p710Status = resp[0];
-                        p710FwAddrLo = resp[2];
-                        p710FwAddrHi = resp[3];
-                    }
-                    p710Accepted = p710FenceOk && p710ResponseValid &&
-                        p710Status == 0u &&
-                        p710FenceExpected ==
-                            rn_navi33::p710_gc_me::kExpectedFence &&
-                        p710FenceObserved ==
-                            rn_navi33::p710_gc_me::kExpectedFence;
-                } else if (p710Gate.mayLoad) {
-                    p710TransportError = 10u;
-                }
-#endif
-
-                static const char *const p710Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted",
-                    "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_me_firmware_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p710Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p710Gate.error),
-                    static_cast<uint32_t>(p710Input.requested),
-                    static_cast<uint32_t>(p710OptIn),
-                    static_cast<uint32_t>(p710Gate.mayLoad),
-                    static_cast<uint32_t>(p710Input.firmwarePresent),
-                    static_cast<uint32_t>(p710Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p710Input.firmwareSourceVerified),
-                    p710Input.observedGcRevision,
-                    p710Input.firmwareIpRevision, p710FwVersion,
-                    static_cast<uint32_t>(p710Input.firmwareBytes),
-                    static_cast<uint32_t>(p710Input.stageBytes),
-                    static_cast<uint32_t>(p710Input.stageMapped),
-                    static_cast<uint32_t>(p710Input.stagePteVerified),
-                    static_cast<uint32_t>(p710Input.stageGpuVa),
-                    static_cast<uint32_t>(p710Input.stageGpuVa >> 32),
-                    rn_navi33::p710_gc_me::kCommandId,
-                    rn_navi33::p710_gc_me::kFirmwareType,
-                    p710Input.previousFenceExpected,
-                    p710Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p710Submitted),
-                    p710WptrBefore, p710WptrAfter,
-                    p710RptrBefore, p710RptrAfterKick, p710RptrFinal,
-                    p710FenceBefore, p710FenceExpected,
-                    p710FenceObserved, p710FencePolls,
-                    static_cast<uint32_t>(p710FenceOk),
-                    static_cast<uint32_t>(p710ResponseValid),
-                    p710Status, p710FwAddrLo, p710FwAddrHi,
-                    p710TransportError, static_cast<uint32_t>(p710Quarantined),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-me-runtime",
-                          p710Names, p710Values,
-                          sizeof(p710Values) / sizeof(p710Values[0]));
-        s.step[10] = {p710FenceOk, p710ResponseValid, p710Accepted, p710TransportError, p710Quarantined, p710WptrAfter, p710RptrFinal, p710FenceExpected, p710FenceObserved, p710FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const auto &p710Input = s.p710Input;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p710FenceOk = s.step[10].fenceOk;
-        const bool p710ResponseValid = s.step[10].responseValid;
-        const uint32_t p710TransportError = s.step[10].transportError;
-        const bool p710Quarantined = s.step[10].quarantined;
-        const uint32_t p710FenceExpected = s.step[10].fenceExpected;
-        const uint32_t p710FenceObserved = s.step[10].fenceObserved;
-        const uint32_t p710FwVersion = s.step[10].fwVersion;
-                uint32_t p711OptInRaw = 0u;
-                const bool p711OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p711_gc_me_p0",
-                        &p711OptInRaw, sizeof(p711OptInRaw)) &&
-                    p711OptInRaw == 1u);
-                auto &p711Input = s.p711Input; p711Input = {};
-                p711Input.requested = p7StepArg >= 13u;
-                p711Input.explicitOptIn = p711OptIn;
-                p711Input.identityVerified = p710Input.identityVerified;
-                p711Input.observedGcMajor = p710Input.observedGcMajor;
-                p711Input.observedGcMinor = p710Input.observedGcMinor;
-                p711Input.observedGcRevision = p710Input.observedGcRevision;
-                p711Input.pspRingReady = p710Input.pspRingReady;
-                p711Input.tmrAccepted = p74Accepted;
-                p711Input.sdmaBothAccepted = p710Input.sdmaBothAccepted;
-                p711Input.pfpAccepted = p77Accepted;
-                p711Input.p0Accepted = p78Accepted;
-                p711Input.p1Accepted = p79Accepted;
-                p711Input.meAccepted = p710Accepted;
-                p711Input.previousFenceExpected = p710FenceExpected;
-                p711Input.previousFenceObserved = p710FenceObserved;
-                p711Input.transportHealthy =
-                    p710FenceOk && p710ResponseValid &&
-                    p710TransportError == 0u &&
-                    !p710Quarantined && !p7SubmitTransportQuarantined;
-                p711Input.stageOwnerRetained = p710Input.stageOwnerRetained;
-                p711Input.stageMapped = p710Input.stageMapped;
-                p711Input.stagePteVerified = p710Input.stagePteVerified;
-                p711Input.stageBytes = p710Input.stageBytes;
-                p711Input.stageGpuVa = p710Input.stageGpuVa;
-                p711Input.gartStart = p710Input.gartStart;
-                p711Input.gartEnd = p710Input.gartEnd;
-                // This is the same reviewed, independently pinned ME
-                // source as Step 12, but its GFX2.0 data region.
-                p711Input.firmwarePresent = p710Input.firmwarePresent;
-                p711Input.firmwareMetadataVerified =
-                    p710Input.firmwareMetadataVerified;
-                p711Input.firmwareSourceVerified =
-                    p710Input.firmwareSourceVerified;
-                p711Input.firmwareIpMajor = p710Input.firmwareIpMajor;
-                p711Input.firmwareIpMinor = p710Input.firmwareIpMinor;
-                p711Input.firmwareIpRevision = p710Input.firmwareIpRevision;
-                uint32_t p711FwVersion = p710FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_ME_FW) && \
-    defined(RN_NAVI33_GC_ME_FW_METADATA_V1)
-                p711Input.firmwareBytes = kRNNavi33GcMeDataBytes;
-#endif
-                const auto p711Gate =
-                    rn_navi33::p711_gc_me_p0::inspect(p711Input);
-
-                bool p711FenceOk = false;
-                bool p711Submitted = false;
-                bool p711ResponseValid = false;
-                bool p711Accepted = false;
-                uint32_t p711Status = 0xffffffffu;
-                uint32_t p711FwAddrLo = 0u, p711FwAddrHi = 0u;
-                uint32_t p711TransportError = 0u;
-                bool p711Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p711WptrBefore = 0u, p711WptrAfter = 0u;
-                uint32_t p711RptrBefore = 0u, p711RptrAfterKick = 0u;
-                uint32_t p711RptrFinal = 0u;
-                uint32_t p711FenceBefore = 0u, p711FenceExpected = 0u;
-                uint32_t p711FenceObserved = 0u, p711FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_ME_FW
-                if (p711Gate.mayLoad &&
-                    pspFence == rn_navi33::p711_gc_me_p0::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMeDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMeDataBytes)) {
-                    // PSP accepted ME instruction (type=88) at fence9.
-                    // Stage only pinned ME GFX2.0 Data region for P0
-                    // in retained host-DMA buffer. No MMIO/queue start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMeDataFw,
-                           kRNNavi33GcMeDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p711FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p711_gc_me_p0::kCommandId,
-                        p711Gate.words,
-                        rn_navi33::p711_gc_me_p0::kArgumentCount,
-                        resp, 4u);
-                    p711Submitted = p7SubmitWasIssued;
-                    p711ResponseValid = p7SubmitResponseValid;
-                    p711TransportError = p7SubmitTransportError;
-                    p711Quarantined = p7SubmitTransportQuarantined;
-                    p711WptrBefore = p7SubmitWptrBefore;
-                    p711WptrAfter = p7SubmitWptrAfter;
-                    p711RptrBefore = p7SubmitRptrBefore;
-                    p711RptrAfterKick = p7SubmitRptrAfterKick;
-                    p711RptrFinal = p7SubmitRptrFinal;
-                    p711FenceBefore = p7SubmitFenceBefore;
-                    p711FenceExpected = p7SubmitFenceExpected;
-                    p711FenceObserved = p7SubmitFenceObserved;
-                    p711FencePolls = p7SubmitPolls;
-                    if (p711ResponseValid) {
-                        p711Status = resp[0];
-                        p711FwAddrLo = resp[2];
-                        p711FwAddrHi = resp[3];
-                    }
-                    p711Accepted = p711FenceOk && p711ResponseValid &&
-                        p711Status == 0u &&
-                        p711FenceExpected ==
-                            rn_navi33::p711_gc_me_p0::kExpectedFence &&
-                        p711FenceObserved ==
-                            rn_navi33::p711_gc_me_p0::kExpectedFence;
-                } else if (p711Gate.mayLoad) {
-                    p711TransportError = 10u;
-                }
-#endif
-
-                static const char *const p711Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_me_p0_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p711Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p711Gate.error),
-                    static_cast<uint32_t>(p711Input.requested),
-                    static_cast<uint32_t>(p711OptIn),
-                    static_cast<uint32_t>(p711Gate.mayLoad),
-                    static_cast<uint32_t>(p711Input.firmwarePresent),
-                    static_cast<uint32_t>(p711Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p711Input.firmwareSourceVerified),
-                    p711Input.observedGcRevision,
-                    p711Input.firmwareIpRevision, p711FwVersion,
-                    static_cast<uint32_t>(p711Input.firmwareBytes),
-                    static_cast<uint32_t>(p711Input.stageBytes),
-                    static_cast<uint32_t>(p711Input.stageMapped),
-                    static_cast<uint32_t>(p711Input.stagePteVerified),
-                    static_cast<uint32_t>(p711Input.stageGpuVa),
-                    static_cast<uint32_t>(p711Input.stageGpuVa >> 32),
-                    rn_navi33::p711_gc_me_p0::kCommandId,
-                    rn_navi33::p711_gc_me_p0::kFirmwareType,
-                    p711Input.previousFenceExpected,
-                    p711Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p711Submitted),
-                    p711WptrBefore, p711WptrAfter,
-                    p711RptrBefore, p711RptrAfterKick, p711RptrFinal,
-                    p711FenceBefore, p711FenceExpected,
-                    p711FenceObserved, p711FencePolls,
-                    static_cast<uint32_t>(p711FenceOk),
-                    static_cast<uint32_t>(p711ResponseValid),
-                    p711Status, p711FwAddrLo, p711FwAddrHi,
-                    p711TransportError, static_cast<uint32_t>(p711Quarantined),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-me-p0-runtime",
-                          p711Names, p711Values,
-                          sizeof(p711Values) / sizeof(p711Values[0]));
-        s.step[11] = {p711FenceOk, p711ResponseValid, p711Accepted, p711TransportError, p711Quarantined, p711WptrAfter, p711RptrFinal, p711FenceExpected, p711FenceObserved, p711FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const auto &p711Input = s.p711Input;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p711FenceOk = s.step[11].fenceOk;
-        const bool p711ResponseValid = s.step[11].responseValid;
-        const uint32_t p711TransportError = s.step[11].transportError;
-        const bool p711Quarantined = s.step[11].quarantined;
-        const uint32_t p711FenceExpected = s.step[11].fenceExpected;
-        const uint32_t p711FenceObserved = s.step[11].fenceObserved;
-        const uint32_t p711FwVersion = s.step[11].fwVersion;
-                uint32_t p712OptInRaw = 0u;
-                const bool p712OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p712_gc_me_p1",
-                        &p712OptInRaw, sizeof(p712OptInRaw)) &&
-                    p712OptInRaw == 1u);
-                auto &p712Input = s.p712Input; p712Input = {};
-                p712Input.requested = p7StepArg >= 14u;
-                p712Input.explicitOptIn = p712OptIn;
-                p712Input.identityVerified = p711Input.identityVerified;
-                p712Input.observedGcMajor = p711Input.observedGcMajor;
-                p712Input.observedGcMinor = p711Input.observedGcMinor;
-                p712Input.observedGcRevision = p711Input.observedGcRevision;
-                p712Input.pspRingReady = p711Input.pspRingReady;
-                p712Input.tmrAccepted = p74Accepted;
-                p712Input.sdmaBothAccepted = p711Input.sdmaBothAccepted;
-                p712Input.pfpAccepted = p77Accepted;
-                p712Input.p0Accepted = p78Accepted;
-                p712Input.p1Accepted = p79Accepted;
-                p712Input.meAccepted = p710Accepted;
-                p712Input.meP0Accepted = p711Accepted;
-                p712Input.previousFenceExpected = p711FenceExpected;
-                p712Input.previousFenceObserved = p711FenceObserved;
-                p712Input.transportHealthy =
-                    p711FenceOk && p711ResponseValid &&
-                    p711TransportError == 0u &&
-                    !p711Quarantined && !p7SubmitTransportQuarantined;
-                p712Input.stageOwnerRetained = p711Input.stageOwnerRetained;
-                p712Input.stageMapped = p711Input.stageMapped;
-                p712Input.stagePteVerified = p711Input.stagePteVerified;
-                p712Input.stageBytes = p711Input.stageBytes;
-                p712Input.stageGpuVa = p711Input.stageGpuVa;
-                p712Input.gartStart = p711Input.gartStart;
-                p712Input.gartEnd = p711Input.gartEnd;
-                // This is the same reviewed, independently pinned ME
-                // source as Step 12, but its GFX2.0 data region.
-                p712Input.firmwarePresent = p711Input.firmwarePresent;
-                p712Input.firmwareMetadataVerified =
-                    p711Input.firmwareMetadataVerified;
-                p712Input.firmwareSourceVerified =
-                    p711Input.firmwareSourceVerified;
-                p712Input.firmwareIpMajor = p711Input.firmwareIpMajor;
-                p712Input.firmwareIpMinor = p711Input.firmwareIpMinor;
-                p712Input.firmwareIpRevision = p711Input.firmwareIpRevision;
-                uint32_t p712FwVersion = p711FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_ME_FW) && \
-    defined(RN_NAVI33_GC_ME_FW_METADATA_V1)
-                p712Input.firmwareBytes = kRNNavi33GcMeDataBytes;
-#endif
-                const auto p712Gate =
-                    rn_navi33::p712_gc_me_p1::inspect(p712Input);
-
-                bool p712FenceOk = false;
-                bool p712Submitted = false;
-                bool p712ResponseValid = false;
-                bool p712Accepted = false;
-                uint32_t p712Status = 0xffffffffu;
-                uint32_t p712FwAddrLo = 0u, p712FwAddrHi = 0u;
-                uint32_t p712TransportError = 0u;
-                bool p712Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p712WptrBefore = 0u, p712WptrAfter = 0u;
-                uint32_t p712RptrBefore = 0u, p712RptrAfterKick = 0u;
-                uint32_t p712RptrFinal = 0u;
-                uint32_t p712FenceBefore = 0u, p712FenceExpected = 0u;
-                uint32_t p712FenceObserved = 0u, p712FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_ME_FW
-                if (p712Gate.mayLoad &&
-                    pspFence == rn_navi33::p712_gc_me_p1::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMeDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMeDataBytes)) {
-                    // PSP accepted ME P0 Stack (type=92) at fence10.
-                    // PSP owns previous firmware in TMR. Reuse the same
-                    // verified ME GFX2.0 data region for separate P1
-                    // firmware type 93. No MMIO/queue start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMeDataFw,
-                           kRNNavi33GcMeDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p712FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p712_gc_me_p1::kCommandId,
-                        p712Gate.words,
-                        rn_navi33::p712_gc_me_p1::kArgumentCount,
-                        resp, 4u);
-                    p712Submitted = p7SubmitWasIssued;
-                    p712ResponseValid = p7SubmitResponseValid;
-                    p712TransportError = p7SubmitTransportError;
-                    p712Quarantined = p7SubmitTransportQuarantined;
-                    p712WptrBefore = p7SubmitWptrBefore;
-                    p712WptrAfter = p7SubmitWptrAfter;
-                    p712RptrBefore = p7SubmitRptrBefore;
-                    p712RptrAfterKick = p7SubmitRptrAfterKick;
-                    p712RptrFinal = p7SubmitRptrFinal;
-                    p712FenceBefore = p7SubmitFenceBefore;
-                    p712FenceExpected = p7SubmitFenceExpected;
-                    p712FenceObserved = p7SubmitFenceObserved;
-                    p712FencePolls = p7SubmitPolls;
-                    if (p712ResponseValid) {
-                        p712Status = resp[0];
-                        p712FwAddrLo = resp[2];
-                        p712FwAddrHi = resp[3];
-                    }
-                    p712Accepted = p712FenceOk && p712ResponseValid &&
-                        p712Status == 0u &&
-                        p712FenceExpected ==
-                            rn_navi33::p712_gc_me_p1::kExpectedFence &&
-                        p712FenceObserved ==
-                            rn_navi33::p712_gc_me_p1::kExpectedFence;
-                } else if (p712Gate.mayLoad) {
-                    p712TransportError = 10u;
-                }
-#endif
-
-                static const char *const p712Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_me_p1_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p712Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p712Gate.error),
-                    static_cast<uint32_t>(p712Input.requested),
-                    static_cast<uint32_t>(p712OptIn),
-                    static_cast<uint32_t>(p712Gate.mayLoad),
-                    static_cast<uint32_t>(p712Input.firmwarePresent),
-                    static_cast<uint32_t>(p712Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p712Input.firmwareSourceVerified),
-                    p712Input.observedGcRevision,
-                    p712Input.firmwareIpRevision, p712FwVersion,
-                    static_cast<uint32_t>(p712Input.firmwareBytes),
-                    static_cast<uint32_t>(p712Input.stageBytes),
-                    static_cast<uint32_t>(p712Input.stageMapped),
-                    static_cast<uint32_t>(p712Input.stagePteVerified),
-                    static_cast<uint32_t>(p712Input.stageGpuVa),
-                    static_cast<uint32_t>(p712Input.stageGpuVa >> 32),
-                    rn_navi33::p712_gc_me_p1::kCommandId,
-                    rn_navi33::p712_gc_me_p1::kFirmwareType,
-                    p712Input.previousFenceExpected,
-                    p712Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p712Submitted),
-                    p712WptrBefore, p712WptrAfter,
-                    p712RptrBefore, p712RptrAfterKick, p712RptrFinal,
-                    p712FenceBefore, p712FenceExpected,
-                    p712FenceObserved, p712FencePolls,
-                    static_cast<uint32_t>(p712FenceOk),
-                    static_cast<uint32_t>(p712ResponseValid),
-                    p712Status, p712FwAddrLo, p712FwAddrHi,
-                    p712TransportError, static_cast<uint32_t>(p712Quarantined),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-me-p1-runtime",
-                          p712Names, p712Values,
-                          sizeof(p712Values) / sizeof(p712Values[0]));
-        s.step[12] = {p712FenceOk, p712ResponseValid, p712Accepted, p712TransportError, p712Quarantined, p712WptrAfter, p712RptrFinal, p712FenceExpected, p712FenceObserved, p712FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StageInput = s.p713StageInput;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const auto &p712Input = s.p712Input;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p712FenceOk = s.step[12].fenceOk;
-        const bool p712ResponseValid = s.step[12].responseValid;
-        const uint32_t p712TransportError = s.step[12].transportError;
-        const bool p712Quarantined = s.step[12].quarantined;
-        const uint32_t p712FenceExpected = s.step[12].fenceExpected;
-        const uint32_t p712FenceObserved = s.step[12].fenceObserved;
-                uint32_t p713OptInRaw = 0u;
-                const bool p713OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p713_gc_mec",
-                        &p713OptInRaw, sizeof(p713OptInRaw)) &&
-                    p713OptInRaw == 1u);
-                auto &p713Input = s.p713Input; p713Input = {};
-                p713Input.requested = p7StepArg >= 15u;
-                p713Input.explicitOptIn = p713OptIn;
-                p713Input.identityVerified = p712Input.identityVerified;
-                p713Input.observedGcMajor = p712Input.observedGcMajor;
-                p713Input.observedGcMinor = p712Input.observedGcMinor;
-                p713Input.observedGcRevision = p712Input.observedGcRevision;
-                p713Input.pspRingReady = p712Input.pspRingReady;
-                p713Input.tmrAccepted = p74Accepted;
-                p713Input.sdmaBothAccepted = p712Input.sdmaBothAccepted;
-                p713Input.pfpAccepted = p77Accepted;
-                p713Input.p0Accepted = p78Accepted;
-                p713Input.p1Accepted = p79Accepted;
-                p713Input.meAccepted = p710Accepted;
-                p713Input.meP0Accepted = p711Accepted;
-                p713Input.meP1Accepted = p712Accepted;
-                p713Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p713Input.previousFenceExpected = p712FenceExpected;
-                p713Input.previousFenceObserved = p712FenceObserved;
-                p713Input.transportHealthy =
-                    p712FenceOk && p712ResponseValid &&
-                    p712TransportError == 0u &&
-                    !p712Quarantined && !p7SubmitTransportQuarantined;
-                p713Input.stageOwnerRetained = p712Input.stageOwnerRetained;
-                p713Input.stageMapped = p712Input.stageMapped;
-                p713Input.stagePteVerified = p712Input.stagePteVerified;
-                p713Input.stageBytes = p712Input.stageBytes;
-                p713Input.stageGpuVa = p712Input.stageGpuVa;
-                p713Input.gartStart = p712Input.gartStart;
-                p713Input.gartEnd = p712Input.gartEnd;
-                // MEC is from its OWN pinned GC11.0.2 GFX2.0 source;
-                // do not inherit ME source metadata and never stage
-                // the entire full-source firmware image.
-                uint32_t p713FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
-    defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
-                p713Input.firmwarePresent = true;
-                p713Input.firmwareMetadataVerified = true;
-                p713Input.firmwareSourceVerified =
-                    p713StageInput.firmwareVerified;
-                p713Input.firmwareIpMajor = kRNNavi33GcMecIpMajor;
-                p713Input.firmwareIpMinor = kRNNavi33GcMecIpMinor;
-                p713Input.firmwareIpRevision = kRNNavi33GcMecIpRevision;
-                p713Input.firmwareBytes = kRNNavi33GcMecCodeBytes;
-                p713FwVersion = kRNNavi33GcMecVersion;
-#endif
-                const auto p713Gate =
-                    rn_navi33::p713_gc_mec::inspect(p713Input);
-
-                bool p713FenceOk = false;
-                bool p713Submitted = false;
-                bool p713ResponseValid = false;
-                bool p713Accepted = false;
-                uint32_t p713Status = 0xffffffffu;
-                uint32_t p713FwAddrLo = 0u, p713FwAddrHi = 0u;
-                uint32_t p713TransportError = 0u;
-                bool p713Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p713WptrBefore = 0u, p713WptrAfter = 0u;
-                uint32_t p713RptrBefore = 0u, p713RptrAfterKick = 0u;
-                uint32_t p713RptrFinal = 0u;
-                uint32_t p713FenceBefore = 0u, p713FenceExpected = 0u;
-                uint32_t p713FenceObserved = 0u, p713FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_MEC_FW
-                if (p713Gate.mayLoad &&
-                    pspFence == rn_navi33::p713_gc_mec::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMecCodeFw) ==
-                        static_cast<size_t>(kRNNavi33GcMecCodeBytes)) {
-                    // PSP accepted ME P1 Stack at fence11. Stage only
-                    // the pinned MEC Code (267008B) in an independently
-                    // opted-in 66-page DMA buffer before issuing type89.
-                    // PSP owns all prior firmware. No engine start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMecCodeFw,
-                           kRNNavi33GcMecCodeBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p713FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p713_gc_mec::kCommandId,
-                        p713Gate.words,
-                        rn_navi33::p713_gc_mec::kArgumentCount,
-                        resp, 4u);
-                    p713Submitted = p7SubmitWasIssued;
-                    p713ResponseValid = p7SubmitResponseValid;
-                    p713TransportError = p7SubmitTransportError;
-                    p713Quarantined = p7SubmitTransportQuarantined;
-                    p713WptrBefore = p7SubmitWptrBefore;
-                    p713WptrAfter = p7SubmitWptrAfter;
-                    p713RptrBefore = p7SubmitRptrBefore;
-                    p713RptrAfterKick = p7SubmitRptrAfterKick;
-                    p713RptrFinal = p7SubmitRptrFinal;
-                    p713FenceBefore = p7SubmitFenceBefore;
-                    p713FenceExpected = p7SubmitFenceExpected;
-                    p713FenceObserved = p7SubmitFenceObserved;
-                    p713FencePolls = p7SubmitPolls;
-                    if (p713ResponseValid) {
-                        p713Status = resp[0];
-                        p713FwAddrLo = resp[2];
-                        p713FwAddrHi = resp[3];
-                    }
-                    p713Accepted = p713FenceOk && p713ResponseValid &&
-                        p713Status == 0u &&
-                        p713FenceExpected ==
-                            rn_navi33::p713_gc_mec::kExpectedFence &&
-                        p713FenceObserved ==
-                            rn_navi33::p713_gc_mec::kExpectedFence;
-                } else if (p713Gate.mayLoad) {
-                    p713TransportError = 10u;
-                }
-#endif
-
-                static const char *const p713Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted",
-                    "stage_expansion_verified", "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_mec_firmware_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p713Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p713Gate.error),
-                    static_cast<uint32_t>(p713Input.requested),
-                    static_cast<uint32_t>(p713OptIn),
-                    static_cast<uint32_t>(p713Gate.mayLoad),
-                    static_cast<uint32_t>(p713Input.firmwarePresent),
-                    static_cast<uint32_t>(p713Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p713Input.firmwareSourceVerified),
-                    p713Input.observedGcRevision,
-                    p713Input.firmwareIpRevision, p713FwVersion,
-                    static_cast<uint32_t>(p713Input.firmwareBytes),
-                    static_cast<uint32_t>(p713Input.stageBytes),
-                    static_cast<uint32_t>(p713Input.stageMapped),
-                    static_cast<uint32_t>(p713Input.stagePteVerified),
-                    static_cast<uint32_t>(p713Input.stageGpuVa),
-                    static_cast<uint32_t>(p713Input.stageGpuVa >> 32),
-                    rn_navi33::p713_gc_mec::kCommandId,
-                    rn_navi33::p713_gc_mec::kFirmwareType,
-                    p713Input.previousFenceExpected,
-                    p713Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p713Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p713Submitted),
-                    p713WptrBefore, p713WptrAfter,
-                    p713RptrBefore, p713RptrAfterKick, p713RptrFinal,
-                    p713FenceBefore, p713FenceExpected,
-                    p713FenceObserved, p713FencePolls,
-                    static_cast<uint32_t>(p713FenceOk),
-                    static_cast<uint32_t>(p713ResponseValid),
-                    p713Status, p713FwAddrLo, p713FwAddrHi,
-                    p713TransportError, static_cast<uint32_t>(p713Quarantined),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-mec-runtime",
-                          p713Names, p713Values,
-                          sizeof(p713Values) / sizeof(p713Values[0]));
-        s.step[13] = {p713FenceOk, p713ResponseValid, p713Accepted, p713TransportError, p713Quarantined, p713WptrAfter, p713RptrFinal, p713FenceExpected, p713FenceObserved, p713FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const auto &p713Input = s.p713Input;
-        const bool p713Accepted = s.step[13].accepted;
-        const bool p713FenceOk = s.step[13].fenceOk;
-        const bool p713ResponseValid = s.step[13].responseValid;
-        const uint32_t p713TransportError = s.step[13].transportError;
-        const bool p713Quarantined = s.step[13].quarantined;
-        const uint32_t p713FenceExpected = s.step[13].fenceExpected;
-        const uint32_t p713FenceObserved = s.step[13].fenceObserved;
-        const uint32_t p713FwVersion = s.step[13].fwVersion;
-                uint32_t p714OptInRaw = 0u;
-                const bool p714OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p714_mec_p0",
-                        &p714OptInRaw, sizeof(p714OptInRaw)) &&
-                    p714OptInRaw == 1u);
-                auto &p714Input = s.p714Input; p714Input = {};
-                p714Input.requested = p7StepArg >= 16u;
-                p714Input.explicitOptIn = p714OptIn;
-                p714Input.identityVerified = p713Input.identityVerified;
-                p714Input.observedGcMajor = p713Input.observedGcMajor;
-                p714Input.observedGcMinor = p713Input.observedGcMinor;
-                p714Input.observedGcRevision = p713Input.observedGcRevision;
-                p714Input.pspRingReady = p713Input.pspRingReady;
-                p714Input.tmrAccepted = p74Accepted;
-                p714Input.sdmaBothAccepted = p713Input.sdmaBothAccepted;
-                p714Input.pfpAccepted = p77Accepted;
-                p714Input.p0Accepted = p78Accepted;
-                p714Input.p1Accepted = p79Accepted;
-                p714Input.meAccepted = p710Accepted;
-                p714Input.meP0Accepted = p711Accepted;
-                p714Input.meP1Accepted = p712Accepted;
-                p714Input.mecAccepted = p713Accepted;
-                p714Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p714Input.previousFenceExpected = p713FenceExpected;
-                p714Input.previousFenceObserved = p713FenceObserved;
-                p714Input.transportHealthy =
-                    p713FenceOk && p713ResponseValid &&
-                    p713TransportError == 0u &&
-                    !p713Quarantined && !p7SubmitTransportQuarantined;
-                p714Input.stageOwnerRetained = p713Input.stageOwnerRetained;
-                p714Input.stageMapped = p713Input.stageMapped;
-                p714Input.stagePteVerified = p713Input.stagePteVerified;
-                p714Input.stageBytes = p713Input.stageBytes;
-                p714Input.stageGpuVa = p713Input.stageGpuVa;
-                p714Input.gartStart = p713Input.gartStart;
-                p714Input.gartEnd = p713Input.gartEnd;
-                // Same hash-pinned, version 2590 MEC source already
-                // independently reviewed by P7.13 and Linux GFX2.0,
-                // but data is a separate PSP firmware type 94.
-                p714Input.firmwarePresent = p713Input.firmwarePresent;
-                p714Input.firmwareMetadataVerified =
-                    p713Input.firmwareMetadataVerified;
-                p714Input.firmwareSourceVerified =
-                    p713Input.firmwareSourceVerified;
-                p714Input.firmwareIpMajor = p713Input.firmwareIpMajor;
-                p714Input.firmwareIpMinor = p713Input.firmwareIpMinor;
-                p714Input.firmwareIpRevision = p713Input.firmwareIpRevision;
-                uint32_t p714FwVersion = p713FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
-    defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
-                p714Input.firmwareBytes = kRNNavi33GcMecDataBytes;
-#endif
-                const auto p714Gate =
-                    rn_navi33::p714_gc_mec_p0::inspect(p714Input);
-
-                bool p714FenceOk = false;
-                bool p714Submitted = false;
-                bool p714ResponseValid = false;
-                bool p714Accepted = false;
-                uint32_t p714Status = 0xffffffffu;
-                uint32_t p714FwAddrLo = 0u, p714FwAddrHi = 0u;
-                uint32_t p714TransportError = 0u;
-                bool p714Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p714WptrBefore = 0u, p714WptrAfter = 0u;
-                uint32_t p714RptrBefore = 0u, p714RptrAfterKick = 0u;
-                uint32_t p714RptrFinal = 0u;
-                uint32_t p714FenceBefore = 0u, p714FenceExpected = 0u;
-                uint32_t p714FenceObserved = 0u, p714FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_MEC_FW
-                if (p714Gate.mayLoad &&
-                    pspFence == rn_navi33::p714_gc_mec_p0::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMecDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMecDataBytes)) {
-                    // PSP accepted MEC Code(type89) at fence12.
-                    // Reuse the retained 66-page DMA stage and copy
-                    // only the pinned MEC GFX2.0 Data segment
-                    // (139264B) for P0_STACK(type94). No engines.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMecDataFw,
-                           kRNNavi33GcMecDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p714FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p714_gc_mec_p0::kCommandId,
-                        p714Gate.words,
-                        rn_navi33::p714_gc_mec_p0::kArgumentCount,
-                        resp, 4u);
-                    p714Submitted = p7SubmitWasIssued;
-                    p714ResponseValid = p7SubmitResponseValid;
-                    p714TransportError = p7SubmitTransportError;
-                    p714Quarantined = p7SubmitTransportQuarantined;
-                    p714WptrBefore = p7SubmitWptrBefore;
-                    p714WptrAfter = p7SubmitWptrAfter;
-                    p714RptrBefore = p7SubmitRptrBefore;
-                    p714RptrAfterKick = p7SubmitRptrAfterKick;
-                    p714RptrFinal = p7SubmitRptrFinal;
-                    p714FenceBefore = p7SubmitFenceBefore;
-                    p714FenceExpected = p7SubmitFenceExpected;
-                    p714FenceObserved = p7SubmitFenceObserved;
-                    p714FencePolls = p7SubmitPolls;
-                    if (p714ResponseValid) {
-                        p714Status = resp[0];
-                        p714FwAddrLo = resp[2];
-                        p714FwAddrHi = resp[3];
-                    }
-                    p714Accepted = p714FenceOk && p714ResponseValid &&
-                        p714Status == 0u &&
-                        p714FenceExpected ==
-                            rn_navi33::p714_gc_mec_p0::kExpectedFence &&
-                        p714FenceObserved ==
-                            rn_navi33::p714_gc_mec_p0::kExpectedFence;
-                } else if (p714Gate.mayLoad) {
-                    p714TransportError = 10u;
-                }
-#endif
-
-                static const char *const p714Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "stage_expansion_verified", "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_mec_p0_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p714Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p714Gate.error),
-                    static_cast<uint32_t>(p714Input.requested),
-                    static_cast<uint32_t>(p714OptIn),
-                    static_cast<uint32_t>(p714Gate.mayLoad),
-                    static_cast<uint32_t>(p714Input.firmwarePresent),
-                    static_cast<uint32_t>(p714Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p714Input.firmwareSourceVerified),
-                    p714Input.observedGcRevision,
-                    p714Input.firmwareIpRevision, p714FwVersion,
-                    static_cast<uint32_t>(p714Input.firmwareBytes),
-                    static_cast<uint32_t>(p714Input.stageBytes),
-                    static_cast<uint32_t>(p714Input.stageMapped),
-                    static_cast<uint32_t>(p714Input.stagePteVerified),
-                    static_cast<uint32_t>(p714Input.stageGpuVa),
-                    static_cast<uint32_t>(p714Input.stageGpuVa >> 32),
-                    rn_navi33::p714_gc_mec_p0::kCommandId,
-                    rn_navi33::p714_gc_mec_p0::kFirmwareType,
-                    p714Input.previousFenceExpected,
-                    p714Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p714Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p714Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p714Submitted),
-                    p714WptrBefore, p714WptrAfter,
-                    p714RptrBefore, p714RptrAfterKick, p714RptrFinal,
-                    p714FenceBefore, p714FenceExpected,
-                    p714FenceObserved, p714FencePolls,
-                    static_cast<uint32_t>(p714FenceOk),
-                    static_cast<uint32_t>(p714ResponseValid),
-                    p714Status, p714FwAddrLo, p714FwAddrHi,
-                    p714TransportError, static_cast<uint32_t>(p714Quarantined),
-                    static_cast<uint32_t>(p714Accepted),
-                    static_cast<uint32_t>(p714Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-mec-p0-runtime",
-                          p714Names, p714Values,
-                          sizeof(p714Values) / sizeof(p714Values[0]));
-        s.step[14] = {p714FenceOk, p714ResponseValid, p714Accepted, p714TransportError, p714Quarantined, p714WptrAfter, p714RptrFinal, p714FenceExpected, p714FenceObserved, p714FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p714Input = s.p714Input;
-        const bool p714Accepted = s.step[14].accepted;
-        const bool p714FenceOk = s.step[14].fenceOk;
-        const bool p714ResponseValid = s.step[14].responseValid;
-        const uint32_t p714TransportError = s.step[14].transportError;
-        const bool p714Quarantined = s.step[14].quarantined;
-        const uint32_t p714FenceExpected = s.step[14].fenceExpected;
-        const uint32_t p714FenceObserved = s.step[14].fenceObserved;
-        const uint32_t p714FwVersion = s.step[14].fwVersion;
-                uint32_t p715OptInRaw = 0u;
-                const bool p715OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p715_mec_p1",
-                        &p715OptInRaw, sizeof(p715OptInRaw)) &&
-                    p715OptInRaw == 1u);
-                auto &p715Input = s.p715Input; p715Input = {};
-                p715Input.requested = p7StepArg >= 17u;
-                p715Input.explicitOptIn = p715OptIn;
-                p715Input.identityVerified = p714Input.identityVerified;
-                p715Input.observedGcMajor = p714Input.observedGcMajor;
-                p715Input.observedGcMinor = p714Input.observedGcMinor;
-                p715Input.observedGcRevision = p714Input.observedGcRevision;
-                p715Input.pspRingReady = p714Input.pspRingReady;
-                p715Input.tmrAccepted = p74Accepted;
-                p715Input.sdmaBothAccepted = p714Input.sdmaBothAccepted;
-                p715Input.pfpAccepted = p77Accepted;
-                p715Input.p0Accepted = p78Accepted;
-                p715Input.p1Accepted = p79Accepted;
-                p715Input.meAccepted = p710Accepted;
-                p715Input.meP0Accepted = p711Accepted;
-                p715Input.meP1Accepted = p712Accepted;
-                p715Input.mecAccepted = p713Accepted;
-                p715Input.mecP0Accepted = p714Accepted;
-                p715Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p715Input.previousFenceExpected = p714FenceExpected;
-                p715Input.previousFenceObserved = p714FenceObserved;
-                p715Input.transportHealthy =
-                    p714FenceOk && p714ResponseValid &&
-                    p714TransportError == 0u &&
-                    !p714Quarantined && !p7SubmitTransportQuarantined;
-                p715Input.stageOwnerRetained = p714Input.stageOwnerRetained;
-                p715Input.stageMapped = p714Input.stageMapped;
-                p715Input.stagePteVerified = p714Input.stagePteVerified;
-                p715Input.stageBytes = p714Input.stageBytes;
-                p715Input.stageGpuVa = p714Input.stageGpuVa;
-                p715Input.gartStart = p714Input.gartStart;
-                p715Input.gartEnd = p714Input.gartEnd;
-                // Same independently reviewed and pinned version 2590
-                // MEC Data source as P7.14; P1 requires a distinct PSP
-                // firmware type 95 and cannot inherit P0 acceptance.
-                p715Input.firmwarePresent = p714Input.firmwarePresent;
-                p715Input.firmwareMetadataVerified =
-                    p714Input.firmwareMetadataVerified;
-                p715Input.firmwareSourceVerified =
-                    p714Input.firmwareSourceVerified;
-                p715Input.firmwareIpMajor = p714Input.firmwareIpMajor;
-                p715Input.firmwareIpMinor = p714Input.firmwareIpMinor;
-                p715Input.firmwareIpRevision = p714Input.firmwareIpRevision;
-                uint32_t p715FwVersion = p714FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
-    defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
-                p715Input.firmwareBytes = kRNNavi33GcMecDataBytes;
-#endif
-                const auto p715Gate =
-                    rn_navi33::p715_gc_mec_p1::inspect(p715Input);
-
-                bool p715FenceOk = false;
-                bool p715Submitted = false;
-                bool p715ResponseValid = false;
-                bool p715Accepted = false;
-                uint32_t p715Status = 0xffffffffu;
-                uint32_t p715FwAddrLo = 0u, p715FwAddrHi = 0u;
-                uint32_t p715TransportError = 0u;
-                bool p715Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p715WptrBefore = 0u, p715WptrAfter = 0u;
-                uint32_t p715RptrBefore = 0u, p715RptrAfterKick = 0u;
-                uint32_t p715RptrFinal = 0u;
-                uint32_t p715FenceBefore = 0u, p715FenceExpected = 0u;
-                uint32_t p715FenceObserved = 0u, p715FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_MEC_FW
-                if (p715Gate.mayLoad &&
-                    pspFence == rn_navi33::p715_gc_mec_p1::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMecDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMecDataBytes)) {
-                    // PSP accepted MEC P0 Stack(type94) at fence13.
-                    // Reuse the retained 66-page DMA stage and copy
-                    // only the same verified MEC GFX2.0 Data segment
-                    // (139264B) for P1_STACK(type95). No engines.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMecDataFw,
-                           kRNNavi33GcMecDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p715FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p715_gc_mec_p1::kCommandId,
-                        p715Gate.words,
-                        rn_navi33::p715_gc_mec_p1::kArgumentCount,
-                        resp, 4u);
-                    p715Submitted = p7SubmitWasIssued;
-                    p715ResponseValid = p7SubmitResponseValid;
-                    p715TransportError = p7SubmitTransportError;
-                    p715Quarantined = p7SubmitTransportQuarantined;
-                    p715WptrBefore = p7SubmitWptrBefore;
-                    p715WptrAfter = p7SubmitWptrAfter;
-                    p715RptrBefore = p7SubmitRptrBefore;
-                    p715RptrAfterKick = p7SubmitRptrAfterKick;
-                    p715RptrFinal = p7SubmitRptrFinal;
-                    p715FenceBefore = p7SubmitFenceBefore;
-                    p715FenceExpected = p7SubmitFenceExpected;
-                    p715FenceObserved = p7SubmitFenceObserved;
-                    p715FencePolls = p7SubmitPolls;
-                    if (p715ResponseValid) {
-                        p715Status = resp[0];
-                        p715FwAddrLo = resp[2];
-                        p715FwAddrHi = resp[3];
-                    }
-                    p715Accepted = p715FenceOk && p715ResponseValid &&
-                        p715Status == 0u &&
-                        p715FenceExpected ==
-                            rn_navi33::p715_gc_mec_p1::kExpectedFence &&
-                        p715FenceObserved ==
-                            rn_navi33::p715_gc_mec_p1::kExpectedFence;
-                } else if (p715Gate.mayLoad) {
-                    p715TransportError = 10u;
-                }
-#endif
-
-                static const char *const p715Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "mec_p0_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_mec_p1_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p715Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p715Gate.error),
-                    static_cast<uint32_t>(p715Input.requested),
-                    static_cast<uint32_t>(p715OptIn),
-                    static_cast<uint32_t>(p715Gate.mayLoad),
-                    static_cast<uint32_t>(p715Input.firmwarePresent),
-                    static_cast<uint32_t>(p715Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p715Input.firmwareSourceVerified),
-                    p715Input.observedGcRevision,
-                    p715Input.firmwareIpRevision, p715FwVersion,
-                    static_cast<uint32_t>(p715Input.firmwareBytes),
-                    static_cast<uint32_t>(p715Input.stageBytes),
-                    static_cast<uint32_t>(p715Input.stageMapped),
-                    static_cast<uint32_t>(p715Input.stagePteVerified),
-                    static_cast<uint32_t>(p715Input.stageGpuVa),
-                    static_cast<uint32_t>(p715Input.stageGpuVa >> 32),
-                    rn_navi33::p715_gc_mec_p1::kCommandId,
-                    rn_navi33::p715_gc_mec_p1::kFirmwareType,
-                    p715Input.previousFenceExpected,
-                    p715Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p714Accepted),
-                    static_cast<uint32_t>(p715Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p715Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p715Submitted),
-                    p715WptrBefore, p715WptrAfter,
-                    p715RptrBefore, p715RptrAfterKick, p715RptrFinal,
-                    p715FenceBefore, p715FenceExpected,
-                    p715FenceObserved, p715FencePolls,
-                    static_cast<uint32_t>(p715FenceOk),
-                    static_cast<uint32_t>(p715ResponseValid),
-                    p715Status, p715FwAddrLo, p715FwAddrHi,
-                    p715TransportError, static_cast<uint32_t>(p715Quarantined),
-                    static_cast<uint32_t>(p715Accepted),
-                    static_cast<uint32_t>(p715Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-mec-p1-runtime",
-                          p715Names, p715Values,
-                          sizeof(p715Values) / sizeof(p715Values[0]));
-        s.step[15] = {p715FenceOk, p715ResponseValid, p715Accepted, p715TransportError, p715Quarantined, p715WptrAfter, p715RptrFinal, p715FenceExpected, p715FenceObserved, p715FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p715Input = s.p715Input;
-        const bool p715Accepted = s.step[15].accepted;
-        const bool p715FenceOk = s.step[15].fenceOk;
-        const bool p715ResponseValid = s.step[15].responseValid;
-        const uint32_t p715TransportError = s.step[15].transportError;
-        const bool p715Quarantined = s.step[15].quarantined;
-        const uint32_t p715FenceExpected = s.step[15].fenceExpected;
-        const uint32_t p715FenceObserved = s.step[15].fenceObserved;
-        const uint32_t p715FwVersion = s.step[15].fwVersion;
-                uint32_t p716OptInRaw = 0u;
-                const bool p716OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p716_mec_p2",
-                        &p716OptInRaw, sizeof(p716OptInRaw)) &&
-                    p716OptInRaw == 1u);
-                auto &p716Input = s.p716Input; p716Input = {};
-                p716Input.requested = p7StepArg >= 18u;
-                p716Input.explicitOptIn = p716OptIn;
-                p716Input.identityVerified = p715Input.identityVerified;
-                p716Input.observedGcMajor = p715Input.observedGcMajor;
-                p716Input.observedGcMinor = p715Input.observedGcMinor;
-                p716Input.observedGcRevision = p715Input.observedGcRevision;
-                p716Input.pspRingReady = p715Input.pspRingReady;
-                p716Input.tmrAccepted = p74Accepted;
-                p716Input.sdmaBothAccepted = p715Input.sdmaBothAccepted;
-                p716Input.pfpAccepted = p77Accepted;
-                p716Input.p0Accepted = p78Accepted;
-                p716Input.p1Accepted = p79Accepted;
-                p716Input.meAccepted = p710Accepted;
-                p716Input.meP0Accepted = p711Accepted;
-                p716Input.meP1Accepted = p712Accepted;
-                p716Input.mecAccepted = p713Accepted;
-                p716Input.mecP1Accepted = p715Accepted;
-                p716Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p716Input.previousFenceExpected = p715FenceExpected;
-                p716Input.previousFenceObserved = p715FenceObserved;
-                p716Input.transportHealthy =
-                    p715FenceOk && p715ResponseValid &&
-                    p715TransportError == 0u &&
-                    !p715Quarantined && !p7SubmitTransportQuarantined;
-                p716Input.stageOwnerRetained = p715Input.stageOwnerRetained;
-                p716Input.stageMapped = p715Input.stageMapped;
-                p716Input.stagePteVerified = p715Input.stagePteVerified;
-                p716Input.stageBytes = p715Input.stageBytes;
-                p716Input.stageGpuVa = p715Input.stageGpuVa;
-                p716Input.gartStart = p715Input.gartStart;
-                p716Input.gartEnd = p715Input.gartEnd;
-                // Same independently reviewed and pinned version 2590
-                // MEC Data source as P7.14; P1 requires a distinct PSP
-                // firmware type 96 and cannot inherit P0 acceptance.
-                p716Input.firmwarePresent = p715Input.firmwarePresent;
-                p716Input.firmwareMetadataVerified =
-                    p715Input.firmwareMetadataVerified;
-                p716Input.firmwareSourceVerified =
-                    p715Input.firmwareSourceVerified;
-                p716Input.firmwareIpMajor = p715Input.firmwareIpMajor;
-                p716Input.firmwareIpMinor = p715Input.firmwareIpMinor;
-                p716Input.firmwareIpRevision = p715Input.firmwareIpRevision;
-                uint32_t p716FwVersion = p715FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
-    defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
-                p716Input.firmwareBytes = kRNNavi33GcMecDataBytes;
-#endif
-                const auto p716Gate =
-                    rn_navi33::p716_gc_mec_p2::inspect(p716Input);
-
-                bool p716FenceOk = false;
-                bool p716Submitted = false;
-                bool p716ResponseValid = false;
-                bool p716Accepted = false;
-                uint32_t p716Status = 0xffffffffu;
-                uint32_t p716FwAddrLo = 0u, p716FwAddrHi = 0u;
-                uint32_t p716TransportError = 0u;
-                bool p716Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p716WptrBefore = 0u, p716WptrAfter = 0u;
-                uint32_t p716RptrBefore = 0u, p716RptrAfterKick = 0u;
-                uint32_t p716RptrFinal = 0u;
-                uint32_t p716FenceBefore = 0u, p716FenceExpected = 0u;
-                uint32_t p716FenceObserved = 0u, p716FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_MEC_FW
-                if (p716Gate.mayLoad &&
-                    pspFence == rn_navi33::p716_gc_mec_p2::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMecDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMecDataBytes)) {
-                    // PSP accepted MEC P1 Stack(type95) at fence14.
-                    // Reuse the retained 66-page DMA stage and copy
-                    // only the same verified MEC GFX2.0 Data segment
-                    // (139264B) for P2_STACK(type96). No engines.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMecDataFw,
-                           kRNNavi33GcMecDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p716FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p716_gc_mec_p2::kCommandId,
-                        p716Gate.words,
-                        rn_navi33::p716_gc_mec_p2::kArgumentCount,
-                        resp, 4u);
-                    p716Submitted = p7SubmitWasIssued;
-                    p716ResponseValid = p7SubmitResponseValid;
-                    p716TransportError = p7SubmitTransportError;
-                    p716Quarantined = p7SubmitTransportQuarantined;
-                    p716WptrBefore = p7SubmitWptrBefore;
-                    p716WptrAfter = p7SubmitWptrAfter;
-                    p716RptrBefore = p7SubmitRptrBefore;
-                    p716RptrAfterKick = p7SubmitRptrAfterKick;
-                    p716RptrFinal = p7SubmitRptrFinal;
-                    p716FenceBefore = p7SubmitFenceBefore;
-                    p716FenceExpected = p7SubmitFenceExpected;
-                    p716FenceObserved = p7SubmitFenceObserved;
-                    p716FencePolls = p7SubmitPolls;
-                    if (p716ResponseValid) {
-                        p716Status = resp[0];
-                        p716FwAddrLo = resp[2];
-                        p716FwAddrHi = resp[3];
-                    }
-                    p716Accepted = p716FenceOk && p716ResponseValid &&
-                        p716Status == 0u &&
-                        p716FenceExpected ==
-                            rn_navi33::p716_gc_mec_p2::kExpectedFence &&
-                        p716FenceObserved ==
-                            rn_navi33::p716_gc_mec_p2::kExpectedFence;
-                } else if (p716Gate.mayLoad) {
-                    p716TransportError = 10u;
-                }
-#endif
-
-                static const char *const p716Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "mec_p1_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_mec_p2_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p716Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p716Gate.error),
-                    static_cast<uint32_t>(p716Input.requested),
-                    static_cast<uint32_t>(p716OptIn),
-                    static_cast<uint32_t>(p716Gate.mayLoad),
-                    static_cast<uint32_t>(p716Input.firmwarePresent),
-                    static_cast<uint32_t>(p716Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p716Input.firmwareSourceVerified),
-                    p716Input.observedGcRevision,
-                    p716Input.firmwareIpRevision, p716FwVersion,
-                    static_cast<uint32_t>(p716Input.firmwareBytes),
-                    static_cast<uint32_t>(p716Input.stageBytes),
-                    static_cast<uint32_t>(p716Input.stageMapped),
-                    static_cast<uint32_t>(p716Input.stagePteVerified),
-                    static_cast<uint32_t>(p716Input.stageGpuVa),
-                    static_cast<uint32_t>(p716Input.stageGpuVa >> 32),
-                    rn_navi33::p716_gc_mec_p2::kCommandId,
-                    rn_navi33::p716_gc_mec_p2::kFirmwareType,
-                    p716Input.previousFenceExpected,
-                    p716Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p715Accepted),
-                    static_cast<uint32_t>(p716Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p716Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p716Submitted),
-                    p716WptrBefore, p716WptrAfter,
-                    p716RptrBefore, p716RptrAfterKick, p716RptrFinal,
-                    p716FenceBefore, p716FenceExpected,
-                    p716FenceObserved, p716FencePolls,
-                    static_cast<uint32_t>(p716FenceOk),
-                    static_cast<uint32_t>(p716ResponseValid),
-                    p716Status, p716FwAddrLo, p716FwAddrHi,
-                    p716TransportError, static_cast<uint32_t>(p716Quarantined),
-                    static_cast<uint32_t>(p716Accepted),
-                    static_cast<uint32_t>(p716Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-mec-p2-runtime",
-                          p716Names, p716Values,
-                          sizeof(p716Values) / sizeof(p716Values[0]));
-        s.step[16] = {p716FenceOk, p716ResponseValid, p716Accepted, p716TransportError, p716Quarantined, p716WptrAfter, p716RptrFinal, p716FenceExpected, p716FenceObserved, p716FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p716Input = s.p716Input;
-        const bool p716Accepted = s.step[16].accepted;
-        const bool p716FenceOk = s.step[16].fenceOk;
-        const bool p716ResponseValid = s.step[16].responseValid;
-        const uint32_t p716TransportError = s.step[16].transportError;
-        const bool p716Quarantined = s.step[16].quarantined;
-        const uint32_t p716FenceExpected = s.step[16].fenceExpected;
-        const uint32_t p716FenceObserved = s.step[16].fenceObserved;
-        const uint32_t p716FwVersion = s.step[16].fwVersion;
-                uint32_t p717OptInRaw = 0u;
-                const bool p717OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p717_mec_p3",
-                        &p717OptInRaw, sizeof(p717OptInRaw)) &&
-                    p717OptInRaw == 1u);
-                auto &p717Input = s.p717Input; p717Input = {};
-                p717Input.requested = p7StepArg >= 19u;
-                p717Input.explicitOptIn = p717OptIn;
-                p717Input.identityVerified = p716Input.identityVerified;
-                p717Input.observedGcMajor = p716Input.observedGcMajor;
-                p717Input.observedGcMinor = p716Input.observedGcMinor;
-                p717Input.observedGcRevision = p716Input.observedGcRevision;
-                p717Input.pspRingReady = p716Input.pspRingReady;
-                p717Input.tmrAccepted = p74Accepted;
-                p717Input.sdmaBothAccepted = p716Input.sdmaBothAccepted;
-                p717Input.pfpAccepted = p77Accepted;
-                p717Input.p0Accepted = p78Accepted;
-                p717Input.p1Accepted = p79Accepted;
-                p717Input.meAccepted = p710Accepted;
-                p717Input.meP0Accepted = p711Accepted;
-                p717Input.meP1Accepted = p712Accepted;
-                p717Input.mecAccepted = p713Accepted;
-                p717Input.mecP2Accepted = p716Accepted;
-                p717Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p717Input.previousFenceExpected = p716FenceExpected;
-                p717Input.previousFenceObserved = p716FenceObserved;
-                p717Input.transportHealthy =
-                    p716FenceOk && p716ResponseValid &&
-                    p716TransportError == 0u &&
-                    !p716Quarantined && !p7SubmitTransportQuarantined;
-                p717Input.stageOwnerRetained = p716Input.stageOwnerRetained;
-                p717Input.stageMapped = p716Input.stageMapped;
-                p717Input.stagePteVerified = p716Input.stagePteVerified;
-                p717Input.stageBytes = p716Input.stageBytes;
-                p717Input.stageGpuVa = p716Input.stageGpuVa;
-                p717Input.gartStart = p716Input.gartStart;
-                p717Input.gartEnd = p716Input.gartEnd;
-                // Same independently reviewed and pinned version 2590
-                // MEC Data source as P7.14; P1 requires a distinct PSP
-                // firmware type 97 and cannot inherit P0 acceptance.
-                p717Input.firmwarePresent = p716Input.firmwarePresent;
-                p717Input.firmwareMetadataVerified =
-                    p716Input.firmwareMetadataVerified;
-                p717Input.firmwareSourceVerified =
-                    p716Input.firmwareSourceVerified;
-                p717Input.firmwareIpMajor = p716Input.firmwareIpMajor;
-                p717Input.firmwareIpMinor = p716Input.firmwareIpMinor;
-                p717Input.firmwareIpRevision = p716Input.firmwareIpRevision;
-                uint32_t p717FwVersion = p716FwVersion;
-#if defined(RN_HAVE_NAVI33_GC_MEC_FW) && \
-    defined(RN_NAVI33_GC_MEC_FW_METADATA_V1)
-                p717Input.firmwareBytes = kRNNavi33GcMecDataBytes;
-#endif
-                const auto p717Gate =
-                    rn_navi33::p717_gc_mec_p3::inspect(p717Input);
-
-                bool p717FenceOk = false;
-                bool p717Submitted = false;
-                bool p717ResponseValid = false;
-                bool p717Accepted = false;
-                uint32_t p717Status = 0xffffffffu;
-                uint32_t p717FwAddrLo = 0u, p717FwAddrHi = 0u;
-                uint32_t p717TransportError = 0u;
-                bool p717Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p717WptrBefore = 0u, p717WptrAfter = 0u;
-                uint32_t p717RptrBefore = 0u, p717RptrAfterKick = 0u;
-                uint32_t p717RptrFinal = 0u;
-                uint32_t p717FenceBefore = 0u, p717FenceExpected = 0u;
-                uint32_t p717FenceObserved = 0u, p717FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_MEC_FW
-                if (p717Gate.mayLoad &&
-                    pspFence == rn_navi33::p717_gc_mec_p3::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcMecDataFw) ==
-                        static_cast<size_t>(kRNNavi33GcMecDataBytes)) {
-                    // PSP accepted MEC P2 Stack(type96) at fence15.
-                    // Reuse the retained 66-page DMA stage and copy
-                    // only the same verified MEC GFX2.0 Data segment
-                    // (139264B) for P3_STACK(type97). No engines.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcMecDataFw,
-                           kRNNavi33GcMecDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p717FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p717_gc_mec_p3::kCommandId,
-                        p717Gate.words,
-                        rn_navi33::p717_gc_mec_p3::kArgumentCount,
-                        resp, 4u);
-                    p717Submitted = p7SubmitWasIssued;
-                    p717ResponseValid = p7SubmitResponseValid;
-                    p717TransportError = p7SubmitTransportError;
-                    p717Quarantined = p7SubmitTransportQuarantined;
-                    p717WptrBefore = p7SubmitWptrBefore;
-                    p717WptrAfter = p7SubmitWptrAfter;
-                    p717RptrBefore = p7SubmitRptrBefore;
-                    p717RptrAfterKick = p7SubmitRptrAfterKick;
-                    p717RptrFinal = p7SubmitRptrFinal;
-                    p717FenceBefore = p7SubmitFenceBefore;
-                    p717FenceExpected = p7SubmitFenceExpected;
-                    p717FenceObserved = p7SubmitFenceObserved;
-                    p717FencePolls = p7SubmitPolls;
-                    if (p717ResponseValid) {
-                        p717Status = resp[0];
-                        p717FwAddrLo = resp[2];
-                        p717FwAddrHi = resp[3];
-                    }
-                    p717Accepted = p717FenceOk && p717ResponseValid &&
-                        p717Status == 0u &&
-                        p717FenceExpected ==
-                            rn_navi33::p717_gc_mec_p3::kExpectedFence &&
-                        p717FenceObserved ==
-                            rn_navi33::p717_gc_mec_p3::kExpectedFence;
-                } else if (p717Gate.mayLoad) {
-                    p717TransportError = 10u;
-                }
-#endif
-
-                static const char *const p717Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "mec_p2_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_mec_p3_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p717Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p717Gate.error),
-                    static_cast<uint32_t>(p717Input.requested),
-                    static_cast<uint32_t>(p717OptIn),
-                    static_cast<uint32_t>(p717Gate.mayLoad),
-                    static_cast<uint32_t>(p717Input.firmwarePresent),
-                    static_cast<uint32_t>(p717Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p717Input.firmwareSourceVerified),
-                    p717Input.observedGcRevision,
-                    p717Input.firmwareIpRevision, p717FwVersion,
-                    static_cast<uint32_t>(p717Input.firmwareBytes),
-                    static_cast<uint32_t>(p717Input.stageBytes),
-                    static_cast<uint32_t>(p717Input.stageMapped),
-                    static_cast<uint32_t>(p717Input.stagePteVerified),
-                    static_cast<uint32_t>(p717Input.stageGpuVa),
-                    static_cast<uint32_t>(p717Input.stageGpuVa >> 32),
-                    rn_navi33::p717_gc_mec_p3::kCommandId,
-                    rn_navi33::p717_gc_mec_p3::kFirmwareType,
-                    p717Input.previousFenceExpected,
-                    p717Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p716Accepted),
-                    static_cast<uint32_t>(p717Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p717Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p717Submitted),
-                    p717WptrBefore, p717WptrAfter,
-                    p717RptrBefore, p717RptrAfterKick, p717RptrFinal,
-                    p717FenceBefore, p717FenceExpected,
-                    p717FenceObserved, p717FencePolls,
-                    static_cast<uint32_t>(p717FenceOk),
-                    static_cast<uint32_t>(p717ResponseValid),
-                    p717Status, p717FwAddrLo, p717FwAddrHi,
-                    p717TransportError, static_cast<uint32_t>(p717Quarantined),
-                    static_cast<uint32_t>(p717Accepted),
-                    static_cast<uint32_t>(p717Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-mec-p3-runtime",
-                          p717Names, p717Values,
-                          sizeof(p717Values) / sizeof(p717Values[0]));
-
-        s.step[17] = {p717FenceOk, p717ResponseValid, p717Accepted, p717TransportError, p717Quarantined, p717WptrAfter, p717RptrFinal, p717FenceExpected, p717FenceObserved, p717FwVersion};
-    }();
+    navi33LoadP7<p713_gc_mec::Input>(s, mecCode, "rednavi_navi33_p713_gc_mec",
+        "navi33-p7-gc-mec-runtime", "gc_mec_firmware_loaded");
+    navi33LoadP7<p714_gc_mec_p0::Input>(s, mecData, "rednavi_navi33_p714_mec_p0",
+        "navi33-p7-gc-mec-p0-runtime", "gc_mec_p0_loaded");
+    navi33LoadP7<p715_gc_mec_p1::Input>(s, mecData, "rednavi_navi33_p715_mec_p1",
+        "navi33-p7-gc-mec-p1-runtime", "gc_mec_p1_loaded");
+    navi33LoadP7<p716_gc_mec_p2::Input>(s, mecData, "rednavi_navi33_p716_mec_p2",
+        "navi33-p7-gc-mec-p2-runtime", "gc_mec_p2_loaded");
+    navi33LoadP7<p717_gc_mec_p3::Input>(s, mecData, "rednavi_navi33_p717_mec_p3",
+        "navi33-p7-gc-mec-p3-runtime", "gc_mec_p3_loaded");
 }
 
 void RedNaviProbe::navi33StartNativeRlc(Navi33StartCtx &ctx, RNNativeInitGuard &nativeInit) {
@@ -21067,7 +18561,7 @@ void RedNaviProbe::navi33StartNativeRlc(Navi33StartCtx &ctx, RNNativeInitGuard &
     const auto &check = ctx.check;
     const bool p73PmfwAccepted = ctx.p73PmfwAccepted;
     const bool p74Accepted = ctx.p74Accepted;
-    const auto &p717Input = ctx.p717Input;
+    const auto &fwStage = ctx.fwStage;
     const uint32_t p717FenceExpected = ctx.step[17].fenceExpected;
     const uint32_t p717FenceObserved = ctx.step[17].fenceObserved;
     const auto &p713StagePlan = ctx.p713StagePlan;
@@ -21117,7 +18611,7 @@ void RedNaviProbe::navi33StartNativeRlc(Navi33StartCtx &ctx, RNNativeInitGuard &
                         pspFence == 16u && !p7SubmitTransportQuarantined;
                     if (prefixAccepted)
                         nativeRlc.lastPspFence = p717FenceObserved;
-                    const bool stageOwned = p717Input.stageOwnerRetained &&
+                    const bool stageOwned = fwStage.stageOwnerRetained &&
                         p713StagePlan.mayExpand && p73StagePrepared &&
                         p73StageMapped && p73StagePteVerified &&
                         navi33PmfwPrepared && navi33PmfwMapped &&
@@ -21216,7 +18710,7 @@ void RedNaviProbe::navi33StartNativeRlc(Navi33StartCtx &ctx, RNNativeInitGuard &
                         {"navi33-native-fw-rlc-g", kRNNavi33GcRlcGFw, kRNNavi33GcRlcGBytes, 8u, sizeof(kRNNavi33GcRlcGFw)}
                     };
                     imageCount = sizeof(images) / sizeof(images[0]);
-                    metadataVerified = p717Input.identityVerified &&
+                    metadataVerified = fwStage.identityVerified &&
                         check.observed.gc.major == 11u &&
                         check.observed.gc.minor == 0u &&
                         check.observed.gc.revision == 2u &&
@@ -22446,1662 +19940,70 @@ void RedNaviProbe::navi33StartNativeCompute(Navi33StartCtx &s, RNNativeInitGuard
 }
 
 void RedNaviProbe::navi33StartP7TailFw(Navi33StartCtx &s) {
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p717Input = s.p717Input;
-        const bool p717Accepted = s.step[17].accepted;
-        const bool p717FenceOk = s.step[17].fenceOk;
-        const bool p717ResponseValid = s.step[17].responseValid;
-        const uint32_t p717TransportError = s.step[17].transportError;
-        const bool p717Quarantined = s.step[17].quarantined;
-        const uint32_t p717FenceExpected = s.step[17].fenceExpected;
-        const uint32_t p717FenceObserved = s.step[17].fenceObserved;
-                uint32_t p718OptInRaw = 0u;
-                const bool p718OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p718_rlc_g",
-                        &p718OptInRaw, sizeof(p718OptInRaw)) &&
-                    p718OptInRaw == 1u);
-                auto &p718Input = s.p718Input; p718Input = {};
-                p718Input.requested = p7StepArg >= 20u;
-                p718Input.explicitOptIn = p718OptIn;
-                p718Input.identityVerified = p717Input.identityVerified;
-                p718Input.observedGcMajor = p717Input.observedGcMajor;
-                p718Input.observedGcMinor = p717Input.observedGcMinor;
-                p718Input.observedGcRevision = p717Input.observedGcRevision;
-                p718Input.pspRingReady = p717Input.pspRingReady;
-                p718Input.tmrAccepted = p74Accepted;
-                p718Input.sdmaBothAccepted = p717Input.sdmaBothAccepted;
-                p718Input.pfpAccepted = p77Accepted;
-                p718Input.p0Accepted = p78Accepted;
-                p718Input.p1Accepted = p79Accepted;
-                p718Input.meAccepted = p710Accepted;
-                p718Input.meP0Accepted = p711Accepted;
-                p718Input.meP1Accepted = p712Accepted;
-                p718Input.mecAccepted = p713Accepted;
-                p718Input.mecP3Accepted = p717Accepted;
-                p718Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p718Input.previousFenceExpected = p717FenceExpected;
-                p718Input.previousFenceObserved = p717FenceObserved;
-                p718Input.transportHealthy =
-                    p717FenceOk && p717ResponseValid &&
-                    p717TransportError == 0u &&
-                    !p717Quarantined && !p7SubmitTransportQuarantined;
-                p718Input.stageOwnerRetained = p717Input.stageOwnerRetained;
-                p718Input.stageMapped = p717Input.stageMapped;
-                p718Input.stagePteVerified = p717Input.stagePteVerified;
-                p718Input.stageBytes = p717Input.stageBytes;
-                p718Input.stageGpuVa = p717Input.stageGpuVa;
-                p718Input.gartStart = p717Input.gartStart;
-                p718Input.gartEnd = p717Input.gartEnd;
-                // RLC-G must come from its own pinned source, never
-                // inherit trusted MEC metadata or size by accident.
-                uint32_t p718FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_GC_RLC_FW) && \
-    defined(RN_NAVI33_GC_RLC_FW_METADATA_V1) && \
+    using namespace rn_navi33;
+    using namespace rn_navi33::p7_fw;
+    // These are independent payloads, never the complete firmware containers.
+    Image rlcG{};
+#if defined(RN_HAVE_NAVI33_GC_RLC_FW) && defined(RN_NAVI33_GC_RLC_FW_METADATA_V1) && \
     defined(RN_NAVI33_GC_RLC_FW_SOURCE_VERIFIED)
-                p718Input.firmwarePresent = kRNNavi33GcRlcGBytes > 0u;
-                p718Input.firmwareMetadataVerified =
-                    kRNNavi33GcRlcSourceBytes == 178848u &&
-                    kRNNavi33GcRlcHeaderMajor == 2u;
-                p718Input.firmwareSourceVerified =
-                    RN_NAVI33_GC_RLC_FW_SOURCE_VERIFIED == 1;
-                p718Input.firmwareIpMajor = kRNNavi33GcRlcIpMajor;
-                p718Input.firmwareIpMinor = kRNNavi33GcRlcIpMinor;
-                p718Input.firmwareIpRevision = kRNNavi33GcRlcIpRevision;
-                p718Input.firmwareBytes = kRNNavi33GcRlcGBytes;
-                p718FwVersion = kRNNavi33GcRlcVersion;
+    const Source rlc{true,
+        kRNNavi33GcRlcSourceBytes == 178848u && kRNNavi33GcRlcHeaderMajor == 2u,
+        RN_NAVI33_GC_RLC_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33GcRlcIpMajor, kRNNavi33GcRlcIpMinor, kRNNavi33GcRlcIpRevision,
+        kRNNavi33GcRlcVersion};
+    rlcG = payload(rlc, kRNNavi33GcRlcGFw, kRNNavi33GcRlcGBytes);
 #endif
-                const auto p718Gate =
-                    rn_navi33::p718_rlc_g::inspect(p718Input);
+    navi33LoadP7<p718_rlc_g::Input>(s, rlcG, "rednavi_navi33_p718_rlc_g",
+        "navi33-p7-gc-rlc-g-runtime", "gc_rlc_g_loaded");
 
-                bool p718FenceOk = false;
-                bool p718Submitted = false;
-                bool p718ResponseValid = false;
-                bool p718Accepted = false;
-                uint32_t p718Status = 0xffffffffu;
-                uint32_t p718FwAddrLo = 0u, p718FwAddrHi = 0u;
-                uint32_t p718TransportError = 0u;
-                bool p718Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p718WptrBefore = 0u, p718WptrAfter = 0u;
-                uint32_t p718RptrBefore = 0u, p718RptrAfterKick = 0u;
-                uint32_t p718RptrFinal = 0u;
-                uint32_t p718FenceBefore = 0u, p718FenceExpected = 0u;
-                uint32_t p718FenceObserved = 0u, p718FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_RLC_FW
-                if (p718Gate.mayLoad &&
-                    pspFence == rn_navi33::p718_rlc_g::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcRlcGFw) ==
-                        static_cast<size_t>(kRNNavi33GcRlcGBytes)) {
-                    // The vetted RLC-G executable payload is staged
-                    // from a locally generated header. No RLC startup.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcRlcGFw,
-                           kRNNavi33GcRlcGBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p718FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p718_rlc_g::kCommandId,
-                        p718Gate.words,
-                        rn_navi33::p718_rlc_g::kArgumentCount,
-                        resp, 4u);
-                    p718Submitted = p7SubmitWasIssued;
-                    p718ResponseValid = p7SubmitResponseValid;
-                    p718TransportError = p7SubmitTransportError;
-                    p718Quarantined = p7SubmitTransportQuarantined;
-                    p718WptrBefore = p7SubmitWptrBefore;
-                    p718WptrAfter = p7SubmitWptrAfter;
-                    p718RptrBefore = p7SubmitRptrBefore;
-                    p718RptrAfterKick = p7SubmitRptrAfterKick;
-                    p718RptrFinal = p7SubmitRptrFinal;
-                    p718FenceBefore = p7SubmitFenceBefore;
-                    p718FenceExpected = p7SubmitFenceExpected;
-                    p718FenceObserved = p7SubmitFenceObserved;
-                    p718FencePolls = p7SubmitPolls;
-                    if (p718ResponseValid) {
-                        p718Status = resp[0];
-                        p718FwAddrLo = resp[2];
-                        p718FwAddrHi = resp[3];
-                    }
-                    p718Accepted = p718FenceOk && p718ResponseValid &&
-                        p718Status == 0u &&
-                        p718FenceExpected ==
-                            rn_navi33::p718_rlc_g::kExpectedFence &&
-                        p718FenceObserved ==
-                            rn_navi33::p718_rlc_g::kExpectedFence;
-                } else if (p718Gate.mayLoad) {
-                    p718TransportError = 10u;
-                }
-#endif
-
-                static const char *const p718Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "mec_p3_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_rlc_g_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p718Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p718Gate.error),
-                    static_cast<uint32_t>(p718Input.requested),
-                    static_cast<uint32_t>(p718OptIn),
-                    static_cast<uint32_t>(p718Gate.mayLoad),
-                    static_cast<uint32_t>(p718Input.firmwarePresent),
-                    static_cast<uint32_t>(p718Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p718Input.firmwareSourceVerified),
-                    p718Input.observedGcRevision,
-                    p718Input.firmwareIpRevision, p718FwVersion,
-                    static_cast<uint32_t>(p718Input.firmwareBytes),
-                    static_cast<uint32_t>(p718Input.stageBytes),
-                    static_cast<uint32_t>(p718Input.stageMapped),
-                    static_cast<uint32_t>(p718Input.stagePteVerified),
-                    static_cast<uint32_t>(p718Input.stageGpuVa),
-                    static_cast<uint32_t>(p718Input.stageGpuVa >> 32),
-                    rn_navi33::p718_rlc_g::kCommandId,
-                    rn_navi33::p718_rlc_g::kFirmwareType,
-                    p718Input.previousFenceExpected,
-                    p718Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p717Accepted),
-                    static_cast<uint32_t>(p718Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p718Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p718Submitted),
-                    p718WptrBefore, p718WptrAfter,
-                    p718RptrBefore, p718RptrAfterKick, p718RptrFinal,
-                    p718FenceBefore, p718FenceExpected,
-                    p718FenceObserved, p718FencePolls,
-                    static_cast<uint32_t>(p718FenceOk),
-                    static_cast<uint32_t>(p718ResponseValid),
-                    p718Status, p718FwAddrLo, p718FwAddrHi,
-                    p718TransportError, static_cast<uint32_t>(p718Quarantined),
-                    static_cast<uint32_t>(p718Accepted),
-                    static_cast<uint32_t>(p718Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-rlc-g-runtime",
-                          p718Names, p718Values,
-                          sizeof(p718Values) / sizeof(p718Values[0]));
-        s.step[18] = {p718FenceOk, p718ResponseValid, p718Accepted, p718TransportError, p718Quarantined, p718WptrAfter, p718RptrFinal, p718FenceExpected, p718FenceObserved, p718FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p718Input = s.p718Input;
-        const bool p718Accepted = s.step[18].accepted;
-        const bool p718FenceOk = s.step[18].fenceOk;
-        const bool p718ResponseValid = s.step[18].responseValid;
-        const uint32_t p718TransportError = s.step[18].transportError;
-        const bool p718Quarantined = s.step[18].quarantined;
-        const uint32_t p718FenceExpected = s.step[18].fenceExpected;
-        const uint32_t p718FenceObserved = s.step[18].fenceObserved;
-                uint32_t p719OptInRaw = 0u;
-                const bool p719OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p719_imu_i",
-                        &p719OptInRaw, sizeof(p719OptInRaw)) &&
-                    p719OptInRaw == 1u);
-                auto &p719Input = s.p719Input; p719Input = {};
-                p719Input.requested = p7StepArg >= 21u;
-                p719Input.explicitOptIn = p719OptIn;
-                p719Input.identityVerified = p718Input.identityVerified;
-                p719Input.observedGcMajor = p718Input.observedGcMajor;
-                p719Input.observedGcMinor = p718Input.observedGcMinor;
-                p719Input.observedGcRevision = p718Input.observedGcRevision;
-                p719Input.pspRingReady = p718Input.pspRingReady;
-                p719Input.tmrAccepted = p74Accepted;
-                p719Input.sdmaBothAccepted = p718Input.sdmaBothAccepted;
-                p719Input.pfpAccepted = p77Accepted;
-                p719Input.p0Accepted = p78Accepted;
-                p719Input.p1Accepted = p79Accepted;
-                p719Input.meAccepted = p710Accepted;
-                p719Input.meP0Accepted = p711Accepted;
-                p719Input.meP1Accepted = p712Accepted;
-                p719Input.mecAccepted = p713Accepted;
-                p719Input.rlcGAccepted = p718Accepted;
-                p719Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p719Input.previousFenceExpected = p718FenceExpected;
-                p719Input.previousFenceObserved = p718FenceObserved;
-                p719Input.transportHealthy =
-                    p718FenceOk && p718ResponseValid &&
-                    p718TransportError == 0u &&
-                    !p718Quarantined && !p7SubmitTransportQuarantined;
-                p719Input.stageOwnerRetained = p718Input.stageOwnerRetained;
-                p719Input.stageMapped = p718Input.stageMapped;
-                p719Input.stagePteVerified = p718Input.stagePteVerified;
-                p719Input.stageBytes = p718Input.stageBytes;
-                p719Input.stageGpuVa = p718Input.stageGpuVa;
-                p719Input.gartStart = p718Input.gartStart;
-                p719Input.gartEnd = p718Input.gartEnd;
-                // IMU I/D source independently pinned; do not borrow
-                // metadata or acceptance from the preceding firmware.
-                uint32_t p719FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_GC_IMU_FW) && \
-    defined(RN_NAVI33_GC_IMU_FW_METADATA_V1) && \
+    Image imuI{}, imuD{};
+#if defined(RN_HAVE_NAVI33_GC_IMU_FW) && defined(RN_NAVI33_GC_IMU_FW_METADATA_V1) && \
     defined(RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED)
-                p719Input.firmwarePresent = kRNNavi33GcImuIBytes > 0u;
-                p719Input.firmwareMetadataVerified =
-                    kRNNavi33GcImuSourceBytes == 132352u &&
-                    kRNNavi33GcImuIBytes == 66048u &&
-                    kRNNavi33GcImuDBytes == 66048u;
-                p719Input.firmwareSourceVerified =
-                    RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED == 1;
-                p719Input.firmwareIpMajor = kRNNavi33GcImuIpMajor;
-                p719Input.firmwareIpMinor = kRNNavi33GcImuIpMinor;
-                p719Input.firmwareIpRevision = kRNNavi33GcImuIpRevision;
-                p719Input.firmwareBytes = kRNNavi33GcImuIBytes;
-                p719FwVersion = kRNNavi33GcImuVersion;
+    const bool imuLayout = kRNNavi33GcImuSourceBytes == 132352u &&
+        kRNNavi33GcImuIBytes == 66048u && kRNNavi33GcImuDBytes == 66048u;
+    const Source imu{true, imuLayout, RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33GcImuIpMajor, kRNNavi33GcImuIpMinor, kRNNavi33GcImuIpRevision,
+        kRNNavi33GcImuVersion};
+    imuI = payload(imu, kRNNavi33GcImuIFw, kRNNavi33GcImuIBytes);
+    imuD = payload(imu, kRNNavi33GcImuDFw, kRNNavi33GcImuDBytes);
 #endif
-                const auto p719Gate =
-                    rn_navi33::p719_imu_i::inspect(p719Input);
+    navi33LoadP7<p719_imu_i::Input>(s, imuI, "rednavi_navi33_p719_imu_i",
+        "navi33-p7-gc-imu-i-runtime", "gc_imu_i_loaded");
+    navi33LoadP7<p720_imu_d::Input>(s, imuD, "rednavi_navi33_p720_imu_d",
+        "navi33-p7-gc-imu-d-runtime", "gc_imu_d_loaded");
 
-                bool p719FenceOk = false;
-                bool p719Submitted = false;
-                bool p719ResponseValid = false;
-                bool p719Accepted = false;
-                uint32_t p719Status = 0xffffffffu;
-                uint32_t p719FwAddrLo = 0u, p719FwAddrHi = 0u;
-                uint32_t p719TransportError = 0u;
-                bool p719Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p719WptrBefore = 0u, p719WptrAfter = 0u;
-                uint32_t p719RptrBefore = 0u, p719RptrAfterKick = 0u;
-                uint32_t p719RptrFinal = 0u;
-                uint32_t p719FenceBefore = 0u, p719FenceExpected = 0u;
-                uint32_t p719FenceObserved = 0u, p719FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_IMU_FW
-                if (p719Gate.mayLoad &&
-                    pspFence == rn_navi33::p719_imu_i::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcImuIFw) ==
-                        static_cast<size_t>(kRNNavi33GcImuIBytes)) {
-                    // Staged from independently pinned IMU I payload;
-                    // this does NOT start IMU or RLC.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcImuIFw,
-                           kRNNavi33GcImuIBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p719FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p719_imu_i::kCommandId,
-                        p719Gate.words,
-                        rn_navi33::p719_imu_i::kArgumentCount,
-                        resp, 4u);
-                    p719Submitted = p7SubmitWasIssued;
-                    p719ResponseValid = p7SubmitResponseValid;
-                    p719TransportError = p7SubmitTransportError;
-                    p719Quarantined = p7SubmitTransportQuarantined;
-                    p719WptrBefore = p7SubmitWptrBefore;
-                    p719WptrAfter = p7SubmitWptrAfter;
-                    p719RptrBefore = p7SubmitRptrBefore;
-                    p719RptrAfterKick = p7SubmitRptrAfterKick;
-                    p719RptrFinal = p7SubmitRptrFinal;
-                    p719FenceBefore = p7SubmitFenceBefore;
-                    p719FenceExpected = p7SubmitFenceExpected;
-                    p719FenceObserved = p7SubmitFenceObserved;
-                    p719FencePolls = p7SubmitPolls;
-                    if (p719ResponseValid) {
-                        p719Status = resp[0];
-                        p719FwAddrLo = resp[2];
-                        p719FwAddrHi = resp[3];
-                    }
-                    p719Accepted = p719FenceOk && p719ResponseValid &&
-                        p719Status == 0u &&
-                        p719FenceExpected ==
-                            rn_navi33::p719_imu_i::kExpectedFence &&
-                        p719FenceObserved ==
-                            rn_navi33::p719_imu_i::kExpectedFence;
-                } else if (p719Gate.mayLoad) {
-                    p719TransportError = 10u;
-                }
-#endif
-
-                static const char *const p719Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "rlc_g_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_imu_i_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p719Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p719Gate.error),
-                    static_cast<uint32_t>(p719Input.requested),
-                    static_cast<uint32_t>(p719OptIn),
-                    static_cast<uint32_t>(p719Gate.mayLoad),
-                    static_cast<uint32_t>(p719Input.firmwarePresent),
-                    static_cast<uint32_t>(p719Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p719Input.firmwareSourceVerified),
-                    p719Input.observedGcRevision,
-                    p719Input.firmwareIpRevision, p719FwVersion,
-                    static_cast<uint32_t>(p719Input.firmwareBytes),
-                    static_cast<uint32_t>(p719Input.stageBytes),
-                    static_cast<uint32_t>(p719Input.stageMapped),
-                    static_cast<uint32_t>(p719Input.stagePteVerified),
-                    static_cast<uint32_t>(p719Input.stageGpuVa),
-                    static_cast<uint32_t>(p719Input.stageGpuVa >> 32),
-                    rn_navi33::p719_imu_i::kCommandId,
-                    rn_navi33::p719_imu_i::kFirmwareType,
-                    p719Input.previousFenceExpected,
-                    p719Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p718Accepted),
-                    static_cast<uint32_t>(p719Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p719Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p719Submitted),
-                    p719WptrBefore, p719WptrAfter,
-                    p719RptrBefore, p719RptrAfterKick, p719RptrFinal,
-                    p719FenceBefore, p719FenceExpected,
-                    p719FenceObserved, p719FencePolls,
-                    static_cast<uint32_t>(p719FenceOk),
-                    static_cast<uint32_t>(p719ResponseValid),
-                    p719Status, p719FwAddrLo, p719FwAddrHi,
-                    p719TransportError, static_cast<uint32_t>(p719Quarantined),
-                    static_cast<uint32_t>(p719Accepted),
-                    static_cast<uint32_t>(p719Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-imu-i-runtime",
-                          p719Names, p719Values,
-                          sizeof(p719Values) / sizeof(p719Values[0]));
-        s.step[19] = {p719FenceOk, p719ResponseValid, p719Accepted, p719TransportError, p719Quarantined, p719WptrAfter, p719RptrFinal, p719FenceExpected, p719FenceObserved, p719FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p719Input = s.p719Input;
-        const bool p719Accepted = s.step[19].accepted;
-        const bool p719FenceOk = s.step[19].fenceOk;
-        const bool p719ResponseValid = s.step[19].responseValid;
-        const uint32_t p719TransportError = s.step[19].transportError;
-        const bool p719Quarantined = s.step[19].quarantined;
-        const uint32_t p719FenceExpected = s.step[19].fenceExpected;
-        const uint32_t p719FenceObserved = s.step[19].fenceObserved;
-                uint32_t p720OptInRaw = 0u;
-                const bool p720OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p720_imu_d",
-                        &p720OptInRaw, sizeof(p720OptInRaw)) &&
-                    p720OptInRaw == 1u);
-                auto &p720Input = s.p720Input; p720Input = {};
-                p720Input.requested = p7StepArg >= 22u;
-                p720Input.explicitOptIn = p720OptIn;
-                p720Input.identityVerified = p719Input.identityVerified;
-                p720Input.observedGcMajor = p719Input.observedGcMajor;
-                p720Input.observedGcMinor = p719Input.observedGcMinor;
-                p720Input.observedGcRevision = p719Input.observedGcRevision;
-                p720Input.pspRingReady = p719Input.pspRingReady;
-                p720Input.tmrAccepted = p74Accepted;
-                p720Input.sdmaBothAccepted = p719Input.sdmaBothAccepted;
-                p720Input.pfpAccepted = p77Accepted;
-                p720Input.p0Accepted = p78Accepted;
-                p720Input.p1Accepted = p79Accepted;
-                p720Input.meAccepted = p710Accepted;
-                p720Input.meP0Accepted = p711Accepted;
-                p720Input.meP1Accepted = p712Accepted;
-                p720Input.mecAccepted = p713Accepted;
-                p720Input.imuIAccepted = p719Accepted;
-                p720Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p720Input.previousFenceExpected = p719FenceExpected;
-                p720Input.previousFenceObserved = p719FenceObserved;
-                p720Input.transportHealthy =
-                    p719FenceOk && p719ResponseValid &&
-                    p719TransportError == 0u &&
-                    !p719Quarantined && !p7SubmitTransportQuarantined;
-                p720Input.stageOwnerRetained = p719Input.stageOwnerRetained;
-                p720Input.stageMapped = p719Input.stageMapped;
-                p720Input.stagePteVerified = p719Input.stagePteVerified;
-                p720Input.stageBytes = p719Input.stageBytes;
-                p720Input.stageGpuVa = p719Input.stageGpuVa;
-                p720Input.gartStart = p719Input.gartStart;
-                p720Input.gartEnd = p719Input.gartEnd;
-                // IMU I/D source independently pinned; do not borrow
-                // metadata or acceptance from the preceding firmware.
-                uint32_t p720FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_GC_IMU_FW) && \
-    defined(RN_NAVI33_GC_IMU_FW_METADATA_V1) && \
-    defined(RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED)
-                p720Input.firmwarePresent = kRNNavi33GcImuDBytes > 0u;
-                p720Input.firmwareMetadataVerified =
-                    kRNNavi33GcImuSourceBytes == 132352u &&
-                    kRNNavi33GcImuIBytes == 66048u &&
-                    kRNNavi33GcImuDBytes == 66048u;
-                p720Input.firmwareSourceVerified =
-                    RN_NAVI33_GC_IMU_FW_SOURCE_VERIFIED == 1;
-                p720Input.firmwareIpMajor = kRNNavi33GcImuIpMajor;
-                p720Input.firmwareIpMinor = kRNNavi33GcImuIpMinor;
-                p720Input.firmwareIpRevision = kRNNavi33GcImuIpRevision;
-                p720Input.firmwareBytes = kRNNavi33GcImuDBytes;
-                p720FwVersion = kRNNavi33GcImuVersion;
-#endif
-                const auto p720Gate =
-                    rn_navi33::p720_imu_d::inspect(p720Input);
-
-                bool p720FenceOk = false;
-                bool p720Submitted = false;
-                bool p720ResponseValid = false;
-                bool p720Accepted = false;
-                uint32_t p720Status = 0xffffffffu;
-                uint32_t p720FwAddrLo = 0u, p720FwAddrHi = 0u;
-                uint32_t p720TransportError = 0u;
-                bool p720Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p720WptrBefore = 0u, p720WptrAfter = 0u;
-                uint32_t p720RptrBefore = 0u, p720RptrAfterKick = 0u;
-                uint32_t p720RptrFinal = 0u;
-                uint32_t p720FenceBefore = 0u, p720FenceExpected = 0u;
-                uint32_t p720FenceObserved = 0u, p720FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_GC_IMU_FW
-                if (p720Gate.mayLoad &&
-                    pspFence == rn_navi33::p720_imu_d::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33GcImuDFw) ==
-                        static_cast<size_t>(kRNNavi33GcImuDBytes)) {
-                    // Staged from independently pinned IMU D payload;
-                    // this does NOT start IMU or RLC.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33GcImuDFw,
-                           kRNNavi33GcImuDBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p720FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p720_imu_d::kCommandId,
-                        p720Gate.words,
-                        rn_navi33::p720_imu_d::kArgumentCount,
-                        resp, 4u);
-                    p720Submitted = p7SubmitWasIssued;
-                    p720ResponseValid = p7SubmitResponseValid;
-                    p720TransportError = p7SubmitTransportError;
-                    p720Quarantined = p7SubmitTransportQuarantined;
-                    p720WptrBefore = p7SubmitWptrBefore;
-                    p720WptrAfter = p7SubmitWptrAfter;
-                    p720RptrBefore = p7SubmitRptrBefore;
-                    p720RptrAfterKick = p7SubmitRptrAfterKick;
-                    p720RptrFinal = p7SubmitRptrFinal;
-                    p720FenceBefore = p7SubmitFenceBefore;
-                    p720FenceExpected = p7SubmitFenceExpected;
-                    p720FenceObserved = p7SubmitFenceObserved;
-                    p720FencePolls = p7SubmitPolls;
-                    if (p720ResponseValid) {
-                        p720Status = resp[0];
-                        p720FwAddrLo = resp[2];
-                        p720FwAddrHi = resp[3];
-                    }
-                    p720Accepted = p720FenceOk && p720ResponseValid &&
-                        p720Status == 0u &&
-                        p720FenceExpected ==
-                            rn_navi33::p720_imu_d::kExpectedFence &&
-                        p720FenceObserved ==
-                            rn_navi33::p720_imu_d::kExpectedFence;
-                } else if (p720Gate.mayLoad) {
-                    p720TransportError = 10u;
-                }
-#endif
-
-                static const char *const p720Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "imu_i_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "gc_imu_d_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p720Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p720Gate.error),
-                    static_cast<uint32_t>(p720Input.requested),
-                    static_cast<uint32_t>(p720OptIn),
-                    static_cast<uint32_t>(p720Gate.mayLoad),
-                    static_cast<uint32_t>(p720Input.firmwarePresent),
-                    static_cast<uint32_t>(p720Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p720Input.firmwareSourceVerified),
-                    p720Input.observedGcRevision,
-                    p720Input.firmwareIpRevision, p720FwVersion,
-                    static_cast<uint32_t>(p720Input.firmwareBytes),
-                    static_cast<uint32_t>(p720Input.stageBytes),
-                    static_cast<uint32_t>(p720Input.stageMapped),
-                    static_cast<uint32_t>(p720Input.stagePteVerified),
-                    static_cast<uint32_t>(p720Input.stageGpuVa),
-                    static_cast<uint32_t>(p720Input.stageGpuVa >> 32),
-                    rn_navi33::p720_imu_d::kCommandId,
-                    rn_navi33::p720_imu_d::kFirmwareType,
-                    p720Input.previousFenceExpected,
-                    p720Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p719Accepted),
-                    static_cast<uint32_t>(p720Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p720Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p720Submitted),
-                    p720WptrBefore, p720WptrAfter,
-                    p720RptrBefore, p720RptrAfterKick, p720RptrFinal,
-                    p720FenceBefore, p720FenceExpected,
-                    p720FenceObserved, p720FencePolls,
-                    static_cast<uint32_t>(p720FenceOk),
-                    static_cast<uint32_t>(p720ResponseValid),
-                    p720Status, p720FwAddrLo, p720FwAddrHi,
-                    p720TransportError, static_cast<uint32_t>(p720Quarantined),
-                    static_cast<uint32_t>(p720Accepted),
-                    static_cast<uint32_t>(p720Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-gc-imu-d-runtime",
-                          p720Names, p720Values,
-                          sizeof(p720Values) / sizeof(p720Values[0]));
-        s.step[20] = {p720FenceOk, p720ResponseValid, p720Accepted, p720TransportError, p720Quarantined, p720WptrAfter, p720RptrFinal, p720FenceExpected, p720FenceObserved, p720FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p720Input = s.p720Input;
-        const bool p720Accepted = s.step[20].accepted;
-        const bool p720FenceOk = s.step[20].fenceOk;
-        const bool p720ResponseValid = s.step[20].responseValid;
-        const uint32_t p720TransportError = s.step[20].transportError;
-        const bool p720Quarantined = s.step[20].quarantined;
-        const uint32_t p720FenceExpected = s.step[20].fenceExpected;
-        const uint32_t p720FenceObserved = s.step[20].fenceObserved;
-                uint32_t p721OptInRaw = 0u;
-                const bool p721OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p721_mes_sched_code",
-                        &p721OptInRaw, sizeof(p721OptInRaw)) &&
-                    p721OptInRaw == 1u);
-                auto &p721Input = s.p721Input; p721Input = {};
-                p721Input.requested = p7StepArg >= 23u;
-                p721Input.explicitOptIn = p721OptIn;
-                p721Input.identityVerified = p720Input.identityVerified;
-                p721Input.observedGcMajor = p720Input.observedGcMajor;
-                p721Input.observedGcMinor = p720Input.observedGcMinor;
-                p721Input.observedGcRevision = p720Input.observedGcRevision;
-                p721Input.pspRingReady = p720Input.pspRingReady;
-                p721Input.tmrAccepted = p74Accepted;
-                p721Input.sdmaBothAccepted = p720Input.sdmaBothAccepted;
-                p721Input.pfpAccepted = p77Accepted;
-                p721Input.p0Accepted = p78Accepted;
-                p721Input.p1Accepted = p79Accepted;
-                p721Input.meAccepted = p710Accepted;
-                p721Input.meP0Accepted = p711Accepted;
-                p721Input.meP1Accepted = p712Accepted;
-                p721Input.mecAccepted = p713Accepted;
-                p721Input.priorStageAccepted = p720Accepted;
-                p721Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p721Input.previousFenceExpected = p720FenceExpected;
-                p721Input.previousFenceObserved = p720FenceObserved;
-                p721Input.transportHealthy =
-                    p720FenceOk && p720ResponseValid &&
-                    p720TransportError == 0u &&
-                    !p720Quarantined && !p7SubmitTransportQuarantined;
-                p721Input.stageOwnerRetained = p720Input.stageOwnerRetained;
-                p721Input.stageMapped = p720Input.stageMapped;
-                p721Input.stagePteVerified = p720Input.stagePteVerified;
-                p721Input.stageBytes = p720Input.stageBytes;
-                p721Input.stageGpuVa = p720Input.stageGpuVa;
-                p721Input.gartStart = p720Input.gartStart;
-                p721Input.gartEnd = p720Input.gartEnd;
-                // Independently pinned Linux MES_Sched source; this
-                // uses the MES-specific code or data bytes, never the
-                // entire vendor firmware container or previous stage.
-                uint32_t p721FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_MES_FW) && \
-    defined(RN_NAVI33_MES_FW_METADATA_V1) && \
+    Image schedCode{}, schedData{}, kiqCode{}, kiqData{};
+#if defined(RN_HAVE_NAVI33_MES_FW) && defined(RN_NAVI33_MES_FW_METADATA_V1) && \
     defined(RN_NAVI33_MES_FW_SOURCE_VERIFIED)
-                p721Input.firmwarePresent =
-                    kRNNavi33MesSchedCodeBytes > 0u;
-                p721Input.firmwareMetadataVerified =
-                    kRNNavi33MesSchedSourceBytes == 256288u &&
-                    kRNNavi33MesSchedCodeBytes == 124960u &&
-                    kRNNavi33MesSchedDataBytes == 131072u;
-                p721Input.firmwareSourceVerified =
-                    RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1;
-                p721Input.firmwareIpMajor = kRNNavi33MesIpMajor;
-                p721Input.firmwareIpMinor = kRNNavi33MesIpMinor;
-                p721Input.firmwareIpRevision = kRNNavi33MesIpRevision;
-                p721Input.firmwareBytes = kRNNavi33MesSchedCodeBytes;
-                p721FwVersion = kRNNavi33MesSchedVersion;
+    const bool schedLayout = kRNNavi33MesSchedSourceBytes == 256288u &&
+        kRNNavi33MesSchedCodeBytes == 124960u && kRNNavi33MesSchedDataBytes == 131072u;
+    const bool kiqLayout = kRNNavi33MesKiqSourceBytes == 218400u &&
+        kRNNavi33MesKiqCodeBytes == 87072u && kRNNavi33MesKiqDataBytes == 131072u;
+    const Source sched{true, schedLayout, RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33MesIpMajor, kRNNavi33MesIpMinor, kRNNavi33MesIpRevision,
+        kRNNavi33MesSchedVersion};
+    const Source kiq{true, kiqLayout, RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1,
+        kRNNavi33MesIpMajor, kRNNavi33MesIpMinor, kRNNavi33MesIpRevision,
+        kRNNavi33MesKiqVersion};
+    schedCode = payload(sched, kRNNavi33MesSchedCodeFw, kRNNavi33MesSchedCodeBytes);
+    schedData = payload(sched, kRNNavi33MesSchedDataFw, kRNNavi33MesSchedDataBytes);
+    kiqCode = payload(kiq, kRNNavi33MesKiqCodeFw, kRNNavi33MesKiqCodeBytes);
+    kiqData = payload(kiq, kRNNavi33MesKiqDataFw, kRNNavi33MesKiqDataBytes);
 #endif
-                const auto p721Gate =
-                    rn_navi33::p721_mes_sched_code::inspect(p721Input);
-
-                bool p721FenceOk = false;
-                bool p721Submitted = false;
-                bool p721ResponseValid = false;
-                bool p721Accepted = false;
-                uint32_t p721Status = 0xffffffffu;
-                uint32_t p721FwAddrLo = 0u, p721FwAddrHi = 0u;
-                uint32_t p721TransportError = 0u;
-                bool p721Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p721WptrBefore = 0u, p721WptrAfter = 0u;
-                uint32_t p721RptrBefore = 0u, p721RptrAfterKick = 0u;
-                uint32_t p721RptrFinal = 0u;
-                uint32_t p721FenceBefore = 0u, p721FenceExpected = 0u;
-                uint32_t p721FenceObserved = 0u, p721FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_MES_FW
-                if (p721Gate.mayLoad &&
-                    pspFence == rn_navi33::p721_mes_sched_code::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33MesSchedCodeFw) ==
-                        static_cast<size_t>(kRNNavi33MesSchedCodeBytes)) {
-                    // MES mes_sched_code image only; no RLC/GC/MES start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33MesSchedCodeFw,
-                           kRNNavi33MesSchedCodeBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p721FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p721_mes_sched_code::kCommandId,
-                        p721Gate.words,
-                        rn_navi33::p721_mes_sched_code::kArgumentCount,
-                        resp, 4u);
-                    p721Submitted = p7SubmitWasIssued;
-                    p721ResponseValid = p7SubmitResponseValid;
-                    p721TransportError = p7SubmitTransportError;
-                    p721Quarantined = p7SubmitTransportQuarantined;
-                    p721WptrBefore = p7SubmitWptrBefore;
-                    p721WptrAfter = p7SubmitWptrAfter;
-                    p721RptrBefore = p7SubmitRptrBefore;
-                    p721RptrAfterKick = p7SubmitRptrAfterKick;
-                    p721RptrFinal = p7SubmitRptrFinal;
-                    p721FenceBefore = p7SubmitFenceBefore;
-                    p721FenceExpected = p7SubmitFenceExpected;
-                    p721FenceObserved = p7SubmitFenceObserved;
-                    p721FencePolls = p7SubmitPolls;
-                    if (p721ResponseValid) {
-                        p721Status = resp[0];
-                        p721FwAddrLo = resp[2];
-                        p721FwAddrHi = resp[3];
-                    }
-                    p721Accepted = p721FenceOk && p721ResponseValid &&
-                        p721Status == 0u &&
-                        p721FenceExpected ==
-                            rn_navi33::p721_mes_sched_code::kExpectedFence &&
-                        p721FenceObserved ==
-                            rn_navi33::p721_mes_sched_code::kExpectedFence;
-                } else if (p721Gate.mayLoad) {
-                    p721TransportError = 10u;
-                }
-#endif
-
-                static const char *const p721Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "prior_stage_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "mes_sched_code_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p721Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p721Gate.error),
-                    static_cast<uint32_t>(p721Input.requested),
-                    static_cast<uint32_t>(p721OptIn),
-                    static_cast<uint32_t>(p721Gate.mayLoad),
-                    static_cast<uint32_t>(p721Input.firmwarePresent),
-                    static_cast<uint32_t>(p721Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p721Input.firmwareSourceVerified),
-                    p721Input.observedGcRevision,
-                    p721Input.firmwareIpRevision, p721FwVersion,
-                    static_cast<uint32_t>(p721Input.firmwareBytes),
-                    static_cast<uint32_t>(p721Input.stageBytes),
-                    static_cast<uint32_t>(p721Input.stageMapped),
-                    static_cast<uint32_t>(p721Input.stagePteVerified),
-                    static_cast<uint32_t>(p721Input.stageGpuVa),
-                    static_cast<uint32_t>(p721Input.stageGpuVa >> 32),
-                    rn_navi33::p721_mes_sched_code::kCommandId,
-                    rn_navi33::p721_mes_sched_code::kFirmwareType,
-                    p721Input.previousFenceExpected,
-                    p721Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p720Accepted),
-                    static_cast<uint32_t>(p721Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p721Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p721Submitted),
-                    p721WptrBefore, p721WptrAfter,
-                    p721RptrBefore, p721RptrAfterKick, p721RptrFinal,
-                    p721FenceBefore, p721FenceExpected,
-                    p721FenceObserved, p721FencePolls,
-                    static_cast<uint32_t>(p721FenceOk),
-                    static_cast<uint32_t>(p721ResponseValid),
-                    p721Status, p721FwAddrLo, p721FwAddrHi,
-                    p721TransportError, static_cast<uint32_t>(p721Quarantined),
-                    static_cast<uint32_t>(p721Accepted),
-                    static_cast<uint32_t>(p721Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-mes-sched-code-runtime",
-                          p721Names, p721Values,
-                          sizeof(p721Values) / sizeof(p721Values[0]));
-
-        s.step[21] = {p721FenceOk, p721ResponseValid, p721Accepted, p721TransportError, p721Quarantined, p721WptrAfter, p721RptrFinal, p721FenceExpected, p721FenceObserved, p721FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p721Input = s.p721Input;
-        const bool p721Accepted = s.step[21].accepted;
-        const bool p721FenceOk = s.step[21].fenceOk;
-        const bool p721ResponseValid = s.step[21].responseValid;
-        const uint32_t p721TransportError = s.step[21].transportError;
-        const bool p721Quarantined = s.step[21].quarantined;
-        const uint32_t p721FenceExpected = s.step[21].fenceExpected;
-        const uint32_t p721FenceObserved = s.step[21].fenceObserved;
-                uint32_t p722OptInRaw = 0u;
-                const bool p722OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p722_mes_sched_data",
-                        &p722OptInRaw, sizeof(p722OptInRaw)) &&
-                    p722OptInRaw == 1u);
-                auto &p722Input = s.p722Input; p722Input = {};
-                p722Input.requested = p7StepArg >= 24u;
-                p722Input.explicitOptIn = p722OptIn;
-                p722Input.identityVerified = p721Input.identityVerified;
-                p722Input.observedGcMajor = p721Input.observedGcMajor;
-                p722Input.observedGcMinor = p721Input.observedGcMinor;
-                p722Input.observedGcRevision = p721Input.observedGcRevision;
-                p722Input.pspRingReady = p721Input.pspRingReady;
-                p722Input.tmrAccepted = p74Accepted;
-                p722Input.sdmaBothAccepted = p721Input.sdmaBothAccepted;
-                p722Input.pfpAccepted = p77Accepted;
-                p722Input.p0Accepted = p78Accepted;
-                p722Input.p1Accepted = p79Accepted;
-                p722Input.meAccepted = p710Accepted;
-                p722Input.meP0Accepted = p711Accepted;
-                p722Input.meP1Accepted = p712Accepted;
-                p722Input.mecAccepted = p713Accepted;
-                p722Input.priorStageAccepted = p721Accepted;
-                p722Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p722Input.previousFenceExpected = p721FenceExpected;
-                p722Input.previousFenceObserved = p721FenceObserved;
-                p722Input.transportHealthy =
-                    p721FenceOk && p721ResponseValid &&
-                    p721TransportError == 0u &&
-                    !p721Quarantined && !p7SubmitTransportQuarantined;
-                p722Input.stageOwnerRetained = p721Input.stageOwnerRetained;
-                p722Input.stageMapped = p721Input.stageMapped;
-                p722Input.stagePteVerified = p721Input.stagePteVerified;
-                p722Input.stageBytes = p721Input.stageBytes;
-                p722Input.stageGpuVa = p721Input.stageGpuVa;
-                p722Input.gartStart = p721Input.gartStart;
-                p722Input.gartEnd = p721Input.gartEnd;
-                // Independently pinned Linux MES_Sched source; this
-                // uses the MES-specific code or data bytes, never the
-                // entire vendor firmware container or previous stage.
-                uint32_t p722FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_MES_FW) && \
-    defined(RN_NAVI33_MES_FW_METADATA_V1) && \
-    defined(RN_NAVI33_MES_FW_SOURCE_VERIFIED)
-                p722Input.firmwarePresent =
-                    kRNNavi33MesSchedDataBytes > 0u;
-                p722Input.firmwareMetadataVerified =
-                    kRNNavi33MesSchedSourceBytes == 256288u &&
-                    kRNNavi33MesSchedCodeBytes == 124960u &&
-                    kRNNavi33MesSchedDataBytes == 131072u;
-                p722Input.firmwareSourceVerified =
-                    RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1;
-                p722Input.firmwareIpMajor = kRNNavi33MesIpMajor;
-                p722Input.firmwareIpMinor = kRNNavi33MesIpMinor;
-                p722Input.firmwareIpRevision = kRNNavi33MesIpRevision;
-                p722Input.firmwareBytes = kRNNavi33MesSchedDataBytes;
-                p722FwVersion = kRNNavi33MesSchedVersion;
-#endif
-                const auto p722Gate =
-                    rn_navi33::p722_mes_sched_data::inspect(p722Input);
-
-                bool p722FenceOk = false;
-                bool p722Submitted = false;
-                bool p722ResponseValid = false;
-                bool p722Accepted = false;
-                uint32_t p722Status = 0xffffffffu;
-                uint32_t p722FwAddrLo = 0u, p722FwAddrHi = 0u;
-                uint32_t p722TransportError = 0u;
-                bool p722Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p722WptrBefore = 0u, p722WptrAfter = 0u;
-                uint32_t p722RptrBefore = 0u, p722RptrAfterKick = 0u;
-                uint32_t p722RptrFinal = 0u;
-                uint32_t p722FenceBefore = 0u, p722FenceExpected = 0u;
-                uint32_t p722FenceObserved = 0u, p722FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_MES_FW
-                if (p722Gate.mayLoad &&
-                    pspFence == rn_navi33::p722_mes_sched_data::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33MesSchedDataFw) ==
-                        static_cast<size_t>(kRNNavi33MesSchedDataBytes)) {
-                    // MES mes_sched_data image only; no RLC/GC/MES start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33MesSchedDataFw,
-                           kRNNavi33MesSchedDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p722FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p722_mes_sched_data::kCommandId,
-                        p722Gate.words,
-                        rn_navi33::p722_mes_sched_data::kArgumentCount,
-                        resp, 4u);
-                    p722Submitted = p7SubmitWasIssued;
-                    p722ResponseValid = p7SubmitResponseValid;
-                    p722TransportError = p7SubmitTransportError;
-                    p722Quarantined = p7SubmitTransportQuarantined;
-                    p722WptrBefore = p7SubmitWptrBefore;
-                    p722WptrAfter = p7SubmitWptrAfter;
-                    p722RptrBefore = p7SubmitRptrBefore;
-                    p722RptrAfterKick = p7SubmitRptrAfterKick;
-                    p722RptrFinal = p7SubmitRptrFinal;
-                    p722FenceBefore = p7SubmitFenceBefore;
-                    p722FenceExpected = p7SubmitFenceExpected;
-                    p722FenceObserved = p7SubmitFenceObserved;
-                    p722FencePolls = p7SubmitPolls;
-                    if (p722ResponseValid) {
-                        p722Status = resp[0];
-                        p722FwAddrLo = resp[2];
-                        p722FwAddrHi = resp[3];
-                    }
-                    p722Accepted = p722FenceOk && p722ResponseValid &&
-                        p722Status == 0u &&
-                        p722FenceExpected ==
-                            rn_navi33::p722_mes_sched_data::kExpectedFence &&
-                        p722FenceObserved ==
-                            rn_navi33::p722_mes_sched_data::kExpectedFence;
-                } else if (p722Gate.mayLoad) {
-                    p722TransportError = 10u;
-                }
-#endif
-
-                static const char *const p722Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "prior_stage_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "mes_sched_data_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p722Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p722Gate.error),
-                    static_cast<uint32_t>(p722Input.requested),
-                    static_cast<uint32_t>(p722OptIn),
-                    static_cast<uint32_t>(p722Gate.mayLoad),
-                    static_cast<uint32_t>(p722Input.firmwarePresent),
-                    static_cast<uint32_t>(p722Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p722Input.firmwareSourceVerified),
-                    p722Input.observedGcRevision,
-                    p722Input.firmwareIpRevision, p722FwVersion,
-                    static_cast<uint32_t>(p722Input.firmwareBytes),
-                    static_cast<uint32_t>(p722Input.stageBytes),
-                    static_cast<uint32_t>(p722Input.stageMapped),
-                    static_cast<uint32_t>(p722Input.stagePteVerified),
-                    static_cast<uint32_t>(p722Input.stageGpuVa),
-                    static_cast<uint32_t>(p722Input.stageGpuVa >> 32),
-                    rn_navi33::p722_mes_sched_data::kCommandId,
-                    rn_navi33::p722_mes_sched_data::kFirmwareType,
-                    p722Input.previousFenceExpected,
-                    p722Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p721Accepted),
-                    static_cast<uint32_t>(p722Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p722Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p722Submitted),
-                    p722WptrBefore, p722WptrAfter,
-                    p722RptrBefore, p722RptrAfterKick, p722RptrFinal,
-                    p722FenceBefore, p722FenceExpected,
-                    p722FenceObserved, p722FencePolls,
-                    static_cast<uint32_t>(p722FenceOk),
-                    static_cast<uint32_t>(p722ResponseValid),
-                    p722Status, p722FwAddrLo, p722FwAddrHi,
-                    p722TransportError, static_cast<uint32_t>(p722Quarantined),
-                    static_cast<uint32_t>(p722Accepted),
-                    static_cast<uint32_t>(p722Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-mes-sched-data-runtime",
-                          p722Names, p722Values,
-                          sizeof(p722Values) / sizeof(p722Values[0]));
-
-        s.step[22] = {p722FenceOk, p722ResponseValid, p722Accepted, p722TransportError, p722Quarantined, p722WptrAfter, p722RptrFinal, p722FenceExpected, p722FenceObserved, p722FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p722Input = s.p722Input;
-        const bool p722Accepted = s.step[22].accepted;
-        const bool p722FenceOk = s.step[22].fenceOk;
-        const bool p722ResponseValid = s.step[22].responseValid;
-        const uint32_t p722TransportError = s.step[22].transportError;
-        const bool p722Quarantined = s.step[22].quarantined;
-        const uint32_t p722FenceExpected = s.step[22].fenceExpected;
-        const uint32_t p722FenceObserved = s.step[22].fenceObserved;
-                uint32_t p723OptInRaw = 0u;
-                const bool p723OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p723_mes_kiq_code",
-                        &p723OptInRaw, sizeof(p723OptInRaw)) &&
-                    p723OptInRaw == 1u);
-                auto &p723Input = s.p723Input; p723Input = {};
-                p723Input.requested = p7StepArg >= 25u;
-                p723Input.explicitOptIn = p723OptIn;
-                p723Input.identityVerified = p722Input.identityVerified;
-                p723Input.observedGcMajor = p722Input.observedGcMajor;
-                p723Input.observedGcMinor = p722Input.observedGcMinor;
-                p723Input.observedGcRevision = p722Input.observedGcRevision;
-                p723Input.pspRingReady = p722Input.pspRingReady;
-                p723Input.tmrAccepted = p74Accepted;
-                p723Input.sdmaBothAccepted = p722Input.sdmaBothAccepted;
-                p723Input.pfpAccepted = p77Accepted;
-                p723Input.p0Accepted = p78Accepted;
-                p723Input.p1Accepted = p79Accepted;
-                p723Input.meAccepted = p710Accepted;
-                p723Input.meP0Accepted = p711Accepted;
-                p723Input.meP1Accepted = p712Accepted;
-                p723Input.mecAccepted = p713Accepted;
-                p723Input.priorStageAccepted = p722Accepted;
-                p723Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p723Input.previousFenceExpected = p722FenceExpected;
-                p723Input.previousFenceObserved = p722FenceObserved;
-                p723Input.transportHealthy =
-                    p722FenceOk && p722ResponseValid &&
-                    p722TransportError == 0u &&
-                    !p722Quarantined && !p7SubmitTransportQuarantined;
-                p723Input.stageOwnerRetained = p722Input.stageOwnerRetained;
-                p723Input.stageMapped = p722Input.stageMapped;
-                p723Input.stagePteVerified = p722Input.stagePteVerified;
-                p723Input.stageBytes = p722Input.stageBytes;
-                p723Input.stageGpuVa = p722Input.stageGpuVa;
-                p723Input.gartStart = p722Input.gartStart;
-                p723Input.gartEnd = p722Input.gartEnd;
-                // Independently pinned Linux MES_Kiq source; this
-                // uses the MES-specific code or data bytes, never the
-                // entire vendor firmware container or previous stage.
-                uint32_t p723FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_MES_FW) && \
-    defined(RN_NAVI33_MES_FW_METADATA_V1) && \
-    defined(RN_NAVI33_MES_FW_SOURCE_VERIFIED)
-                p723Input.firmwarePresent =
-                    kRNNavi33MesKiqCodeBytes > 0u;
-                p723Input.firmwareMetadataVerified =
-                    kRNNavi33MesKiqSourceBytes == 218400u &&
-                    kRNNavi33MesKiqCodeBytes == 87072u &&
-                    kRNNavi33MesKiqDataBytes == 131072u;
-                p723Input.firmwareSourceVerified =
-                    RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1;
-                p723Input.firmwareIpMajor = kRNNavi33MesIpMajor;
-                p723Input.firmwareIpMinor = kRNNavi33MesIpMinor;
-                p723Input.firmwareIpRevision = kRNNavi33MesIpRevision;
-                p723Input.firmwareBytes = kRNNavi33MesKiqCodeBytes;
-                p723FwVersion = kRNNavi33MesKiqVersion;
-#endif
-                const auto p723Gate =
-                    rn_navi33::p723_mes_kiq_code::inspect(p723Input);
-
-                bool p723FenceOk = false;
-                bool p723Submitted = false;
-                bool p723ResponseValid = false;
-                bool p723Accepted = false;
-                uint32_t p723Status = 0xffffffffu;
-                uint32_t p723FwAddrLo = 0u, p723FwAddrHi = 0u;
-                uint32_t p723TransportError = 0u;
-                bool p723Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p723WptrBefore = 0u, p723WptrAfter = 0u;
-                uint32_t p723RptrBefore = 0u, p723RptrAfterKick = 0u;
-                uint32_t p723RptrFinal = 0u;
-                uint32_t p723FenceBefore = 0u, p723FenceExpected = 0u;
-                uint32_t p723FenceObserved = 0u, p723FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_MES_FW
-                if (p723Gate.mayLoad &&
-                    pspFence == rn_navi33::p723_mes_kiq_code::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33MesKiqCodeFw) ==
-                        static_cast<size_t>(kRNNavi33MesKiqCodeBytes)) {
-                    // MES mes_kiq_code image only; no RLC/GC/MES start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33MesKiqCodeFw,
-                           kRNNavi33MesKiqCodeBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p723FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p723_mes_kiq_code::kCommandId,
-                        p723Gate.words,
-                        rn_navi33::p723_mes_kiq_code::kArgumentCount,
-                        resp, 4u);
-                    p723Submitted = p7SubmitWasIssued;
-                    p723ResponseValid = p7SubmitResponseValid;
-                    p723TransportError = p7SubmitTransportError;
-                    p723Quarantined = p7SubmitTransportQuarantined;
-                    p723WptrBefore = p7SubmitWptrBefore;
-                    p723WptrAfter = p7SubmitWptrAfter;
-                    p723RptrBefore = p7SubmitRptrBefore;
-                    p723RptrAfterKick = p7SubmitRptrAfterKick;
-                    p723RptrFinal = p7SubmitRptrFinal;
-                    p723FenceBefore = p7SubmitFenceBefore;
-                    p723FenceExpected = p7SubmitFenceExpected;
-                    p723FenceObserved = p7SubmitFenceObserved;
-                    p723FencePolls = p7SubmitPolls;
-                    if (p723ResponseValid) {
-                        p723Status = resp[0];
-                        p723FwAddrLo = resp[2];
-                        p723FwAddrHi = resp[3];
-                    }
-                    p723Accepted = p723FenceOk && p723ResponseValid &&
-                        p723Status == 0u &&
-                        p723FenceExpected ==
-                            rn_navi33::p723_mes_kiq_code::kExpectedFence &&
-                        p723FenceObserved ==
-                            rn_navi33::p723_mes_kiq_code::kExpectedFence;
-                } else if (p723Gate.mayLoad) {
-                    p723TransportError = 10u;
-                }
-#endif
-
-                static const char *const p723Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "prior_stage_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "mes_kiq_code_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p723Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p723Gate.error),
-                    static_cast<uint32_t>(p723Input.requested),
-                    static_cast<uint32_t>(p723OptIn),
-                    static_cast<uint32_t>(p723Gate.mayLoad),
-                    static_cast<uint32_t>(p723Input.firmwarePresent),
-                    static_cast<uint32_t>(p723Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p723Input.firmwareSourceVerified),
-                    p723Input.observedGcRevision,
-                    p723Input.firmwareIpRevision, p723FwVersion,
-                    static_cast<uint32_t>(p723Input.firmwareBytes),
-                    static_cast<uint32_t>(p723Input.stageBytes),
-                    static_cast<uint32_t>(p723Input.stageMapped),
-                    static_cast<uint32_t>(p723Input.stagePteVerified),
-                    static_cast<uint32_t>(p723Input.stageGpuVa),
-                    static_cast<uint32_t>(p723Input.stageGpuVa >> 32),
-                    rn_navi33::p723_mes_kiq_code::kCommandId,
-                    rn_navi33::p723_mes_kiq_code::kFirmwareType,
-                    p723Input.previousFenceExpected,
-                    p723Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p722Accepted),
-                    static_cast<uint32_t>(p723Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p723Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p723Submitted),
-                    p723WptrBefore, p723WptrAfter,
-                    p723RptrBefore, p723RptrAfterKick, p723RptrFinal,
-                    p723FenceBefore, p723FenceExpected,
-                    p723FenceObserved, p723FencePolls,
-                    static_cast<uint32_t>(p723FenceOk),
-                    static_cast<uint32_t>(p723ResponseValid),
-                    p723Status, p723FwAddrLo, p723FwAddrHi,
-                    p723TransportError, static_cast<uint32_t>(p723Quarantined),
-                    static_cast<uint32_t>(p723Accepted),
-                    static_cast<uint32_t>(p723Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-mes-kiq-code-runtime",
-                          p723Names, p723Values,
-                          sizeof(p723Values) / sizeof(p723Values[0]));
-
-        s.step[23] = {p723FenceOk, p723ResponseValid, p723Accepted, p723TransportError, p723Quarantined, p723WptrAfter, p723RptrFinal, p723FenceExpected, p723FenceObserved, p723FwVersion};
-    }();
-
-    [this, &s]() __attribute__((noinline)) {
-        const bool nativeInitRequested = s.nativeInitRequested;
-        const uint32_t nativeSmuArg = s.nativeSmuArg;
-        const uint32_t p7StepArg = s.p7StepArg;
-        const uint64_t p71RingGpuVa = s.p71RingGpuVa;
-        const uint64_t p71CmdGpuVa = s.p71CmdGpuVa;
-        const uint64_t p71FenceGpuVa = s.p71FenceGpuVa;
-        const bool p73StagePrepared = s.p73StagePrepared;
-        const bool p73StageMapped = s.p73StageMapped;
-        const bool p73StagePteVerified = s.p73StagePteVerified;
-        const bool p713StageOptIn = s.p713StageOptIn;
-        const auto &p713StagePlan = s.p713StagePlan;
-        const bool p74Accepted = s.p74Accepted;
-        const bool p77Accepted = s.step[7].accepted;
-        const bool p78Accepted = s.step[8].accepted;
-        const bool p79Accepted = s.step[9].accepted;
-        const bool p710Accepted = s.step[10].accepted;
-        const bool p711Accepted = s.step[11].accepted;
-        const bool p712Accepted = s.step[12].accepted;
-        const bool p713Accepted = s.step[13].accepted;
-        const auto &p723Input = s.p723Input;
-        const bool p723Accepted = s.step[23].accepted;
-        const bool p723FenceOk = s.step[23].fenceOk;
-        const bool p723ResponseValid = s.step[23].responseValid;
-        const uint32_t p723TransportError = s.step[23].transportError;
-        const bool p723Quarantined = s.step[23].quarantined;
-        const uint32_t p723FenceExpected = s.step[23].fenceExpected;
-        const uint32_t p723FenceObserved = s.step[23].fenceObserved;
-                uint32_t p724OptInRaw = 0u;
-                const bool p724OptIn =
-                    (nativeInitRequested && nativeSmuArg >= 3u) ||
-                    (PE_parse_boot_argn(
-                        "rednavi_navi33_p724_mes_kiq_data",
-                        &p724OptInRaw, sizeof(p724OptInRaw)) &&
-                    p724OptInRaw == 1u);
-                auto &p724Input = s.p724Input; p724Input = {};
-                p724Input.requested = p7StepArg >= 26u;
-                p724Input.explicitOptIn = p724OptIn;
-                p724Input.identityVerified = p723Input.identityVerified;
-                p724Input.observedGcMajor = p723Input.observedGcMajor;
-                p724Input.observedGcMinor = p723Input.observedGcMinor;
-                p724Input.observedGcRevision = p723Input.observedGcRevision;
-                p724Input.pspRingReady = p723Input.pspRingReady;
-                p724Input.tmrAccepted = p74Accepted;
-                p724Input.sdmaBothAccepted = p723Input.sdmaBothAccepted;
-                p724Input.pfpAccepted = p77Accepted;
-                p724Input.p0Accepted = p78Accepted;
-                p724Input.p1Accepted = p79Accepted;
-                p724Input.meAccepted = p710Accepted;
-                p724Input.meP0Accepted = p711Accepted;
-                p724Input.meP1Accepted = p712Accepted;
-                p724Input.mecAccepted = p713Accepted;
-                p724Input.priorStageAccepted = p723Accepted;
-                p724Input.stageExpansionVerified =
-                    p713StagePlan.mayExpand && p73StagePrepared &&
-                    p73StageMapped && p73StagePteVerified &&
-                    navi33PmfwStageBytes == p713StagePlan.targetStageBytes;
-                p724Input.previousFenceExpected = p723FenceExpected;
-                p724Input.previousFenceObserved = p723FenceObserved;
-                p724Input.transportHealthy =
-                    p723FenceOk && p723ResponseValid &&
-                    p723TransportError == 0u &&
-                    !p723Quarantined && !p7SubmitTransportQuarantined;
-                p724Input.stageOwnerRetained = p723Input.stageOwnerRetained;
-                p724Input.stageMapped = p723Input.stageMapped;
-                p724Input.stagePteVerified = p723Input.stagePteVerified;
-                p724Input.stageBytes = p723Input.stageBytes;
-                p724Input.stageGpuVa = p723Input.stageGpuVa;
-                p724Input.gartStart = p723Input.gartStart;
-                p724Input.gartEnd = p723Input.gartEnd;
-                // Independently pinned Linux MES_Kiq source; this
-                // uses the MES-specific code or data bytes, never the
-                // entire vendor firmware container or previous stage.
-                uint32_t p724FwVersion = 0u;
-#if defined(RN_HAVE_NAVI33_MES_FW) && \
-    defined(RN_NAVI33_MES_FW_METADATA_V1) && \
-    defined(RN_NAVI33_MES_FW_SOURCE_VERIFIED)
-                p724Input.firmwarePresent =
-                    kRNNavi33MesKiqDataBytes > 0u;
-                p724Input.firmwareMetadataVerified =
-                    kRNNavi33MesKiqSourceBytes == 218400u &&
-                    kRNNavi33MesKiqCodeBytes == 87072u &&
-                    kRNNavi33MesKiqDataBytes == 131072u;
-                p724Input.firmwareSourceVerified =
-                    RN_NAVI33_MES_FW_SOURCE_VERIFIED == 1;
-                p724Input.firmwareIpMajor = kRNNavi33MesIpMajor;
-                p724Input.firmwareIpMinor = kRNNavi33MesIpMinor;
-                p724Input.firmwareIpRevision = kRNNavi33MesIpRevision;
-                p724Input.firmwareBytes = kRNNavi33MesKiqDataBytes;
-                p724FwVersion = kRNNavi33MesKiqVersion;
-#endif
-                const auto p724Gate =
-                    rn_navi33::p724_mes_kiq_data::inspect(p724Input);
-
-                bool p724FenceOk = false;
-                bool p724Submitted = false;
-                bool p724ResponseValid = false;
-                bool p724Accepted = false;
-                uint32_t p724Status = 0xffffffffu;
-                uint32_t p724FwAddrLo = 0u, p724FwAddrHi = 0u;
-                uint32_t p724TransportError = 0u;
-                bool p724Quarantined = p7SubmitTransportQuarantined;
-                uint32_t p724WptrBefore = 0u, p724WptrAfter = 0u;
-                uint32_t p724RptrBefore = 0u, p724RptrAfterKick = 0u;
-                uint32_t p724RptrFinal = 0u;
-                uint32_t p724FenceBefore = 0u, p724FenceExpected = 0u;
-                uint32_t p724FenceObserved = 0u, p724FencePolls = 0u;
-
-#ifdef RN_HAVE_NAVI33_MES_FW
-                if (p724Gate.mayLoad &&
-                    pspFence == rn_navi33::p724_mes_kiq_data::kPriorFence &&
-                    !p7SubmitTransportQuarantined &&
-                    navi33PmfwBuf && navi33PmfwBuf->getBytesNoCopy() &&
-                    sizeof(kRNNavi33MesKiqDataFw) ==
-                        static_cast<size_t>(kRNNavi33MesKiqDataBytes)) {
-                    // MES mes_kiq_data image only; no RLC/GC/MES start.
-                    uint8_t *const stage = static_cast<uint8_t *>(
-                        navi33PmfwBuf->getBytesNoCopy());
-                    memset(stage, 0, navi33PmfwStageBytes);
-                    memcpy(stage, kRNNavi33MesKiqDataFw,
-                           kRNNavi33MesKiqDataBytes);
-                    __sync_synchronize();
-
-                    uint32_t resp[4] = {
-                        0xffffffffu, 0xffffffffu,
-                        0xffffffffu, 0xffffffffu
-                    };
-                    p724FenceOk = pspSubmitP7(
-                        p71RingGpuVa, p71CmdGpuVa, p71FenceGpuVa,
-                        rn_navi33::p724_mes_kiq_data::kCommandId,
-                        p724Gate.words,
-                        rn_navi33::p724_mes_kiq_data::kArgumentCount,
-                        resp, 4u);
-                    p724Submitted = p7SubmitWasIssued;
-                    p724ResponseValid = p7SubmitResponseValid;
-                    p724TransportError = p7SubmitTransportError;
-                    p724Quarantined = p7SubmitTransportQuarantined;
-                    p724WptrBefore = p7SubmitWptrBefore;
-                    p724WptrAfter = p7SubmitWptrAfter;
-                    p724RptrBefore = p7SubmitRptrBefore;
-                    p724RptrAfterKick = p7SubmitRptrAfterKick;
-                    p724RptrFinal = p7SubmitRptrFinal;
-                    p724FenceBefore = p7SubmitFenceBefore;
-                    p724FenceExpected = p7SubmitFenceExpected;
-                    p724FenceObserved = p7SubmitFenceObserved;
-                    p724FencePolls = p7SubmitPolls;
-                    if (p724ResponseValid) {
-                        p724Status = resp[0];
-                        p724FwAddrLo = resp[2];
-                        p724FwAddrHi = resp[3];
-                    }
-                    p724Accepted = p724FenceOk && p724ResponseValid &&
-                        p724Status == 0u &&
-                        p724FenceExpected ==
-                            rn_navi33::p724_mes_kiq_data::kExpectedFence &&
-                        p724FenceObserved ==
-                            rn_navi33::p724_mes_kiq_data::kExpectedFence;
-                } else if (p724Gate.mayLoad) {
-                    p724TransportError = 10u;
-                }
-#endif
-
-                static const char *const p724Names[] = {
-                    "step", "gate_error", "requested", "explicit_opt_in",
-                    "may_load", "firmware_present", "metadata_verified",
-                    "source_verified", "observed_gc_revision",
-                    "firmware_gc_revision", "firmware_version",
-                    "firmware_bytes", "stage_capacity", "stage_mapped",
-                    "stage_pte_verified", "stage_va_lo", "stage_va_hi",
-                    "command_id", "fw_type", "prior_fence_expected",
-                    "prior_fence_observed", "pfp_accepted",
-                    "p0_accepted", "p1_accepted", "me_accepted",
-                    "me_p0_accepted", "me_p1_accepted", "mec_accepted",
-                    "prior_stage_accepted", "stage_expansion_verified",
-                    "stage_expand_opt_in",
-                    "stage_plan_error", "sdma_both_accepted", "submitted",
-                    "submit_wptr_before", "submit_wptr_after",
-                    "submit_rptr_before", "submit_rptr_after_kick",
-                    "submit_rptr_final", "fence_before", "fence_expected",
-                    "fence_observed", "fence_polls", "fence_ok",
-                    "response_valid", "status", "fw_addr_lo", "fw_addr_hi",
-                    "transport_error", "transport_quarantined",
-                    "accepted", "mes_kiq_data_loaded",
-                    "gc_engine_started"
-                };
-                const uint32_t p724Values[] = {
-                    p7StepArg, static_cast<uint32_t>(p724Gate.error),
-                    static_cast<uint32_t>(p724Input.requested),
-                    static_cast<uint32_t>(p724OptIn),
-                    static_cast<uint32_t>(p724Gate.mayLoad),
-                    static_cast<uint32_t>(p724Input.firmwarePresent),
-                    static_cast<uint32_t>(p724Input.firmwareMetadataVerified),
-                    static_cast<uint32_t>(p724Input.firmwareSourceVerified),
-                    p724Input.observedGcRevision,
-                    p724Input.firmwareIpRevision, p724FwVersion,
-                    static_cast<uint32_t>(p724Input.firmwareBytes),
-                    static_cast<uint32_t>(p724Input.stageBytes),
-                    static_cast<uint32_t>(p724Input.stageMapped),
-                    static_cast<uint32_t>(p724Input.stagePteVerified),
-                    static_cast<uint32_t>(p724Input.stageGpuVa),
-                    static_cast<uint32_t>(p724Input.stageGpuVa >> 32),
-                    rn_navi33::p724_mes_kiq_data::kCommandId,
-                    rn_navi33::p724_mes_kiq_data::kFirmwareType,
-                    p724Input.previousFenceExpected,
-                    p724Input.previousFenceObserved,
-                    static_cast<uint32_t>(p77Accepted),
-                    static_cast<uint32_t>(p78Accepted),
-                    static_cast<uint32_t>(p79Accepted),
-                    static_cast<uint32_t>(p710Accepted),
-                    static_cast<uint32_t>(p711Accepted),
-                    static_cast<uint32_t>(p712Accepted),
-                    static_cast<uint32_t>(p713Accepted),
-                    static_cast<uint32_t>(p723Accepted),
-                    static_cast<uint32_t>(p724Input.stageExpansionVerified),
-                    static_cast<uint32_t>(p713StageOptIn),
-                    static_cast<uint32_t>(p713StagePlan.error),
-                    static_cast<uint32_t>(p724Input.sdmaBothAccepted),
-                    static_cast<uint32_t>(p724Submitted),
-                    p724WptrBefore, p724WptrAfter,
-                    p724RptrBefore, p724RptrAfterKick, p724RptrFinal,
-                    p724FenceBefore, p724FenceExpected,
-                    p724FenceObserved, p724FencePolls,
-                    static_cast<uint32_t>(p724FenceOk),
-                    static_cast<uint32_t>(p724ResponseValid),
-                    p724Status, p724FwAddrLo, p724FwAddrHi,
-                    p724TransportError, static_cast<uint32_t>(p724Quarantined),
-                    static_cast<uint32_t>(p724Accepted),
-                    static_cast<uint32_t>(p724Accepted),
-                    0u
-                };
-                rnPublish(this, "navi33-p7-mes-kiq-data-runtime",
-                          p724Names, p724Values,
-                          sizeof(p724Values) / sizeof(p724Values[0]));
-        s.step[24] = {p724FenceOk, p724ResponseValid, p724Accepted, p724TransportError, p724Quarantined, p724WptrAfter, p724RptrFinal, p724FenceExpected, p724FenceObserved, p724FwVersion};
-    }();
+    navi33LoadP7<p721_mes_sched_code::Input>(s, schedCode, "rednavi_navi33_p721_mes_sched_code",
+        "navi33-p7-mes-sched-code-runtime", "mes_sched_code_loaded");
+    navi33LoadP7<p722_mes_sched_data::Input>(s, schedData, "rednavi_navi33_p722_mes_sched_data",
+        "navi33-p7-mes-sched-data-runtime", "mes_sched_data_loaded");
+    navi33LoadP7<p723_mes_kiq_code::Input>(s, kiqCode, "rednavi_navi33_p723_mes_kiq_code",
+        "navi33-p7-mes-kiq-code-runtime", "mes_kiq_code_loaded");
+    navi33LoadP7<p724_mes_kiq_data::Input>(s, kiqData, "rednavi_navi33_p724_mes_kiq_data",
+        "navi33-p7-mes-kiq-data-runtime", "mes_kiq_data_loaded");
 }
 
 void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
     [this, &s]() __attribute__((noinline)) {
         const uint32_t p7StepArg = s.p7StepArg;
-        const auto &p724Input = s.p724Input;
+        const auto &fwStage = s.fwStage;
         const bool p73PmfwAccepted = s.p73PmfwAccepted;
         const bool p74Accepted = s.p74Accepted;
         const bool p75Accepted = s.step[5].accepted;
@@ -24147,11 +20049,11 @@ void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
                 auto &p725Input = s.p725Input; p725Input = {};
                 p725Input.requested = p7StepArg >= 27u;
                 p725Input.explicitOptIn = p725OptIn;
-                p725Input.asicVerified = p724Input.identityVerified;
-                p725Input.gcMajor = p724Input.observedGcMajor;
-                p725Input.gcMinor = p724Input.observedGcMinor;
-                p725Input.gcRevision = p724Input.observedGcRevision;
-                p725Input.pspRingReady = p724Input.pspRingReady;
+                p725Input.asicVerified = fwStage.identityVerified;
+                p725Input.gcMajor = fwStage.observedGcMajor;
+                p725Input.gcMinor = fwStage.observedGcMinor;
+                p725Input.gcRevision = fwStage.observedGcRevision;
+                p725Input.pspRingReady = fwStage.pspRingReady;
                 p725Input.tmrAccepted = p74Accepted;
                 p725Input.pmfwAccepted = p73PmfwAccepted;
                 p725Input.sdmaBothAccepted = p75Accepted && p76Accepted;
@@ -24282,7 +20184,7 @@ void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
     [this, &s]() __attribute__((noinline)) {
         const uint32_t p7StepArg = s.p7StepArg;
         const auto &check = s.check;
-        const auto &p724Input = s.p724Input;
+        const auto &fwStage = s.fwStage;
         const uint32_t p73HardwareMp1Revision = s.p73HardwareMp1Revision;
         const bool p73PmfwAccepted = s.p73PmfwAccepted;
         const bool p724Accepted = s.step[24].accepted;
@@ -24327,10 +20229,10 @@ void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
                 p726Input.explicitOptIn = p726OptIn;
                 p726Input.pf0ExplicitOptIn = p726Pf0OptIn;
                 p726Input.step = p7StepArg;
-                p726Input.exactNavi33 = p724Input.identityVerified &&
-                    p724Input.observedGcMajor == 11u &&
-                    p724Input.observedGcMinor == 0u &&
-                    p724Input.observedGcRevision == 2u;
+                p726Input.exactNavi33 = fwStage.identityVerified &&
+                    fwStage.observedGcMajor == 11u &&
+                    fwStage.observedGcMinor == 0u &&
+                    fwStage.observedGcRevision == 2u;
                 p726Input.mp1Revision = p73HardwareMp1Revision;
                 // Live 0.0.42 RX7600 IP Discovery reports NBIO 4.3.1,
                 // not 7.11. Linux nbio_v4_3_funcs maps PF0 RSMU
@@ -24443,7 +20345,7 @@ void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
         const auto &check = s.check;
         const uint32_t p725Mp1Base = s.p725Mp1Base;
         const bool p725Mp1Found = s.p725Mp1Found;
-        const auto &p724Input = s.p724Input;
+        const auto &fwStage = s.fwStage;
         const bool p73PmfwAccepted = s.p73PmfwAccepted;
         const uint32_t p724FenceExpected = s.step[24].fenceExpected;
         const uint32_t p724FenceObserved = s.step[24].fenceObserved;
@@ -24477,7 +20379,7 @@ void RedNaviProbe::navi33StartP7DiagTail(Navi33StartCtx &s) {
                 p727Input.mp1Minor = check.observed.smu.minor;
                 p727Input.mp1Revision = check.observed.smu.revision;
                 p727Input.mailboxLeaseHeld = p727MailboxLeaseHeld;
-                p727Input.pspReady = p724Input.pspRingReady;
+                p727Input.pspReady = fwStage.pspRingReady;
                 p727Input.pmfwAccepted = p73PmfwAccepted;
                 p727Input.priorFenceExpected = p724FenceExpected;
                 p727Input.priorFenceObserved = p724FenceObserved;
@@ -25549,6 +21451,7 @@ void RedNaviProbe::stop(IOService *provider) {
         if (bos[i].bus) IOFree(bos[i].bus, sizeof(uint64_t) * (bos[i].size / 4096));
     }
     boCount = 0;
+    freeBoSlots = {};
     if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
     if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }
@@ -25557,6 +21460,7 @@ void RedNaviProbe::stop(IOService *provider) {
     if (shareLock) { IOLockFree(shareLock); shareLock = nullptr; }
     if (syncShare) { IOFree(syncShare, sizeof(RNSyncShare) * kMaxSyncShare); syncShare = nullptr; }
     if (boShare) { IOFree(boShare, sizeof(RNBoShare) * kMaxBoShare); boShare = nullptr; }
+    boExports = {};
     if (doorbellKeep) { rn_set_doorbell(nullptr, 0); doorbellKeep->release(); doorbellKeep = nullptr; }
     // The native path's doorbell BAR. The queue memory behind it is not
     // given back (the GPU may still hold a translation for it), but the

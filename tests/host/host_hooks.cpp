@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 // Host implementations of the compat hooks, so the pure parts of the layer run as a normal program.
-#include <rn/hooks.h>
+// glibc's stdlib must precede the __init macro in compat/linux/types.h.
+#include <stdlib.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <rn/hooks.h>
 
 extern "C" {
 void rn_log(int level, const char *fmt, ...) {

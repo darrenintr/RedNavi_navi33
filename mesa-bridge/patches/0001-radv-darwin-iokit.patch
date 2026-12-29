@@ -55,7 +55,7 @@ diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_app
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,3284 @@
+@@ -0,0 +1,3306 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +// Copyright (c) 2026 Helemen7 and RedNavi contributors
 +
@@ -125,6 +125,9 @@ new file mode 100644
 +   uint64_t point;
 +};
 +
++/* The current kernel assigns syncobj handles 1 through kMaxSync (512). */
++#define RN_SYNC_SUBMITTED_CAP 512u
++
 +struct amdgpu_bo {
 +   uint32_t handle;
 +   uint32_t placement;                                        /* what the kext gave: 0 host memory, RN_BO_VRAM device-local, RN_BO_VRAM_VISIBLE CPU-visible VRAM */
@@ -168,7 +171,8 @@ new file mode 100644
 +   uint32_t next_ctx;
 +   struct rn_va_track *maps;                                  /* dynamically grown map tracker (RN_BRIDGE_DUMP) */
 +   uint32_t nmaps, maps_cap;
-+   struct rn_sync_submitted *submitted_syncs;                 /* last submitted timeline signal point per syncobj handle */
++   uint64_t submitted_points[RN_SYNC_SUBMITTED_CAP];          /* last submitted timeline point for each kernel handle, under lock */
++   struct rn_sync_submitted *submitted_syncs;                 /* fallback for handles above RN_SYNC_SUBMITTED_CAP, under lock */
 +   uint32_t nsubmitted_syncs, submitted_syncs_cap;
 +   uint32_t last_submitted_seq[4];                            /* last submitted seq per ring: 0=compute, 1=gfx, 2=vcn, 3=sdma */
 +   uint32_t untracked_seq[4];                                 /* last seq per ring from submits without AMDGPU_CHUNK_ID_BO_HANDLES */
@@ -393,12 +397,6 @@ new file mode 100644
 +   return bridge_debug;
 +}
 +
-+static inline const char *bridge_dump_path(void)
-+{
-+   ensure_bridge_env();
-+   return bridge_dump_dir;
-+}
-+
 +static inline void rn_cpu_pause(void)
 +{
 +#if defined(__x86_64__) || defined(__i386__)
@@ -603,20 +601,11 @@ new file mode 100644
 +   pthread_mutex_unlock(&dev->lock);
 +}
 +
-+static void sync_shadow_tl_commit_seq_if(struct ac_drm_device *dev, uint32_t handle, uint64_t point, uint32_t seq, uint64_t expected)
++static void sync_shadow_tl_commit_seq_locked(struct ac_drm_device *dev, struct rn_tl_shadow *e,
++                                            uint32_t handle, uint64_t point, uint32_t seq, uint64_t expected)
 +{
-+   if (!dev || handle >= RN_SYNC_SHADOW_CAP || !point || !seq ||
-+       (expected & RN_SHADOW_EXPORTED) || !(expected & RN_SHADOW_TL_CLEAN))
++   if (atomic_load_explicit(&dev->sync_shadow[handle], memory_order_acquire) != expected)
 +      return;
-+   struct rn_tl_shadow *tbl = tl_shadow_ensure(dev);
-+   if (!tbl)
-+      return;
-+   pthread_mutex_lock(&dev->lock);
-+   if (atomic_load_explicit(&dev->sync_shadow[handle], memory_order_acquire) != expected) {
-+      pthread_mutex_unlock(&dev->lock);
-+      return;
-+   }
-+   struct rn_tl_shadow *e = &tbl[handle];
 +   const uint64_t v = atomic_load_explicit(&e->ver, memory_order_relaxed);
 +   atomic_store_explicit(&e->ver, v + 1ull, memory_order_relaxed);
 +   atomic_thread_fence(memory_order_release);
@@ -645,7 +634,6 @@ new file mode 100644
 +      (void)atomic_compare_exchange_strong_explicit(&dev->sync_shadow[handle], &expected, next,
 +                                                    memory_order_acq_rel, memory_order_relaxed);
 +   }
-+   pthread_mutex_unlock(&dev->lock);
 +}
 +
 +static inline void sync_shadow_mark_exported(struct ac_drm_device *dev, uint32_t handle)
@@ -1084,16 +1072,20 @@ new file mode 100644
 +   return r;
 +}
 +
-+static void track_sync_submitted(struct ac_drm_device *dev, uint32_t handle, uint64_t point)
++static void track_sync_submitted_locked(struct ac_drm_device *dev, uint32_t handle, uint64_t point)
 +{
-+   if (!dev || !handle)
++   if (!handle || !point)
 +      return;
-+   pthread_mutex_lock(&dev->lock);
++   if (handle <= RN_SYNC_SUBMITTED_CAP) {
++      uint64_t *submitted = &dev->submitted_points[handle - 1];
++      if (point > *submitted)
++         *submitted = point;
++      return;
++   }
 +   for (uint32_t i = 0; i < dev->nsubmitted_syncs; i++) {
 +      if (dev->submitted_syncs[i].handle == handle) {
 +         if (point > dev->submitted_syncs[i].point)
 +            dev->submitted_syncs[i].point = point;
-+         pthread_mutex_unlock(&dev->lock);
 +         return;
 +      }
 +   }
@@ -1110,6 +1102,14 @@ new file mode 100644
 +      dev->submitted_syncs[dev->nsubmitted_syncs].point = point;
 +      dev->nsubmitted_syncs++;
 +   }
++}
++
++static void track_sync_submitted(struct ac_drm_device *dev, uint32_t handle, uint64_t point)
++{
++   if (!dev || !handle || !point)
++      return;
++   pthread_mutex_lock(&dev->lock);
++   track_sync_submitted_locked(dev, handle, point);
 +   pthread_mutex_unlock(&dev->lock);
 +}
 +
@@ -1118,29 +1118,30 @@ new file mode 100644
 +   if (!dev || !handle)
 +      return;
 +   pthread_mutex_lock(&dev->lock);
-+   for (uint32_t i = 0; i < dev->nsubmitted_syncs; i++) {
-+      if (dev->submitted_syncs[i].handle == handle) {
-+         dev->submitted_syncs[i] = dev->submitted_syncs[--dev->nsubmitted_syncs];
-+         break;
++   if (handle <= RN_SYNC_SUBMITTED_CAP) {
++      dev->submitted_points[handle - 1] = 0;
++   } else {
++      for (uint32_t i = 0; i < dev->nsubmitted_syncs; i++) {
++         if (dev->submitted_syncs[i].handle == handle) {
++            dev->submitted_syncs[i] = dev->submitted_syncs[--dev->nsubmitted_syncs];
++            break;
++         }
 +      }
 +   }
 +   pthread_mutex_unlock(&dev->lock);
 +}
 +
-+static uint64_t lookup_sync_submitted(struct ac_drm_device *dev, uint32_t handle)
++static uint64_t lookup_sync_submitted_locked(const struct ac_drm_device *dev, uint32_t handle)
 +{
-+   uint64_t pt = 0;
-+   if (!dev || !handle)
++   if (!handle)
 +      return 0;
-+   pthread_mutex_lock(&dev->lock);
++   if (handle <= RN_SYNC_SUBMITTED_CAP)
++      return dev->submitted_points[handle - 1];
 +   for (uint32_t i = 0; i < dev->nsubmitted_syncs; i++) {
-+      if (dev->submitted_syncs[i].handle == handle) {
-+         pt = dev->submitted_syncs[i].point;
-+         break;
-+      }
++      if (dev->submitted_syncs[i].handle == handle)
++         return dev->submitted_syncs[i].point;
 +   }
-+   pthread_mutex_unlock(&dev->lock);
-+   return pt;
++   return 0;
 +}
 +
 +static int sp_destroy(struct util_sync_provider *p, uint32_t handle)
@@ -1255,10 +1256,8 @@ new file mode 100644
 +      int r = sp_array(dev, RN_UC_SYNCOBJ_SIGNAL, handles + done, NULL, n);
 +      if (r)
 +         return r;
-+      for (uint32_t i = 0; i < n; i++) {
-+         track_sync_submitted(dev, handles[done + i], 0);
++      for (uint32_t i = 0; i < n; i++)
 +         sync_shadow_set_signaled_if(dev, handles[done + i], expected[i]);
-+      }
 +   }
 +   return 0;
 +}
@@ -1340,15 +1339,16 @@ new file mode 100644
 +      int r = call(dev, RN_UC_SYNCOBJ_QUERY, &in, sizeof(in), &out, sizeof(out));
 +      if (r)
 +         return r;
-+      for (uint32_t i = 0; i < n; i++) {
-+         uint64_t pt = out.points[i];
-+         if (want_submitted) {
-+            uint64_t sub_pt = lookup_sync_submitted(dev, handles[done + i]);
-+            if (sub_pt > pt)
-+               pt = sub_pt;
++      if (want_submitted) {
++         pthread_mutex_lock(&dev->lock);
++         for (uint32_t i = 0; i < n; i++) {
++            uint64_t sub_pt = lookup_sync_submitted_locked(dev, in.handles[i]);
++            if (sub_pt > out.points[i])
++               out.points[i] = sub_pt;
 +         }
-+         points[done + i] = pt;
++         pthread_mutex_unlock(&dev->lock);
 +      }
++      memcpy(points + done, out.points, n * sizeof(out.points[0]));
 +   }
 +   return 0;
 +}
@@ -3019,13 +3019,18 @@ new file mode 100644
 +   dev->last_submitted_seq[ring] = seq;
 +   if (bo_list && bo_list->bo_info_size >= sizeof(struct drm_amdgpu_bo_list_entry) &&
 +       (bo_list->bo_number == 0u || bo_list->bo_info_ptr != 0ull)) {
++      struct amdgpu_bo *const *bos = dev->bos;
++      const uint32_t bo_limit = dev->nbos;
 +      const uint8_t *entries = (const uint8_t *)(uintptr_t)bo_list->bo_info_ptr;
-+      for (uint32_t k = 0; k < bo_list->bo_number; k++) {
++      const uint32_t stride = bo_list->bo_info_size;
++      const uint32_t count = bos ? bo_list->bo_number : 0;
++      for (uint32_t k = 0; k < count; k++) {
 +         const struct drm_amdgpu_bo_list_entry *e =
-+            (const struct drm_amdgpu_bo_list_entry *)(entries + (size_t)k * bo_list->bo_info_size);
++            (const struct drm_amdgpu_bo_list_entry *)(entries + (size_t)k * stride);
 +         const uint32_t h = e->bo_handle;
-+         if (dev->bos && h > 0u && h < dev->nbos && dev->bos[h])
-+            atomic_store_explicit(&dev->bos[h]->last_seq[ring], seq, memory_order_release);
++         struct amdgpu_bo *bo = h > 0u && h < bo_limit ? bos[h] : NULL;
++         if (bo)
++            atomic_store_explicit(&bo->last_seq[ring], seq, memory_order_release);
 +      }
 +   } else {
 +      dev->untracked_seq[ring] = seq;
@@ -3033,10 +3038,62 @@ new file mode 100644
 +   pthread_mutex_unlock(&dev->lock);
 +}
 +
++static void begin_submit_out_shadows(struct ac_drm_device *dev, const rn_uc_sync_ref *out,
++                                     unsigned count, uint64_t *expected)
++{
++   for (unsigned i = 0; i < count; i++) {
++      const uint32_t handle = out[i].handle;
++      bool timeline = out[i].point != 0;
++      if (timeline) {
++         for (unsigned j = 0; j < count; j++) {
++            if (j != i && out[j].handle == handle) {
++               timeline = false;
++               break;
++            }
++         }
++      }
++      expected[i] = timeline ? sync_shadow_tl_begin(dev, handle) : sync_shadow_invalidate(dev, handle);
++   }
++}
++
++static void commit_submit_out_shadows(struct ac_drm_device *dev, const rn_uc_sync_ref *out,
++                                      unsigned count, uint32_t seq, const uint64_t *expected)
++{
++   // Binary signals use the generation CAS alone. Allocate the table and take
++   // its device lock only when the batch contains an eligible timeline signal.
++   struct rn_tl_shadow *tbl = NULL;
++   for (unsigned i = 0; i < count; i++) {
++      const uint32_t handle = out[i].handle;
++      if (!out[i].point) {
++         sync_shadow_bind_seq_if(dev, handle, seq, expected[i]);
++      } else if (handle < RN_SYNC_SHADOW_CAP && seq &&
++                 (expected[i] & (RN_SHADOW_EXPORTED | RN_SHADOW_TL_CLEAN)) == RN_SHADOW_TL_CLEAN) {
++         if (!tbl) {
++            tbl = tl_shadow_ensure(dev);
++            if (!tbl)
++               continue;
++            pthread_mutex_lock(&dev->lock);
++         }
++         // An intervening reset, export, or reuse can invalidate this entry.
++         sync_shadow_tl_commit_seq_locked(dev, &tbl[handle], handle, out[i].point, seq, expected[i]);
++      }
++   }
++   if (tbl)
++      pthread_mutex_unlock(&dev->lock);
++}
++
 +static void record_submit_out_syncs(struct ac_drm_device *dev, const rn_uc_sync_ref *out, unsigned n_out_all)
 +{
-+   for (unsigned j = 0; j < n_out_all; j++)
-+      track_sync_submitted(dev, out[j].handle, out[j].point);
++   unsigned j = 0;
++   while (j < n_out_all && !out[j].point)
++      j++;
++   if (j == n_out_all)
++      return;
++
++   pthread_mutex_lock(&dev->lock);
++   for (; j < n_out_all; j++)
++      track_sync_submitted_locked(dev, out[j].handle, out[j].point);
++   pthread_mutex_unlock(&dev->lock);
 +}
 +
 +/* DRM_AMDGPU_CS: the chunks of one submit. GFX chains are batched in atomic RN_UC_SUBMIT_MAX_IB-sized groups; compute/VCN IBs run sequentially.
@@ -3144,14 +3201,17 @@ new file mode 100644
 +      } \
 +   } while (0)
 +
-+   const bool trace = sync_trace_enabled();
++   ensure_bridge_env();
++   const bool trace = trace_sync, debug = bridge_debug;
++   const char *dump_dir = bridge_dump_dir;
 +   uint32_t last_seq = 0;
-+   const char *dump_dir = bridge_dump_path();
 +   if (dump_dir) {
 +      dump_maps(dev, dump_dir, "");
 +      for (unsigned i = 0; i < n_ibs; i++)
 +         fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
 +   }
++   const uint32_t first_ip = ibs[0]->ip_type;
++   bool same_ip = true;
 +   for (unsigned i = 0; i < n_ibs; i++) {
 +      const uint32_t t = ibs[i]->ip_type;
 +      const bool ok_ip = t == AMDGPU_HW_IP_COMPUTE || t == AMDGPU_HW_IP_GFX ||
@@ -3159,6 +3219,7 @@ new file mode 100644
 +                         t == AMDGPU_HW_IP_DMA;
 +      if (!ok_ip || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
 +         return -EINVAL;
++      same_ip &= t == first_ip;
 +   }
 +
 +   const uint64_t batch = trace ? atomic_fetch_add_explicit(&trace_submit_id, 1, memory_order_relaxed) + 1 : 0;
@@ -3168,17 +3229,10 @@ new file mode 100644
 +    * under the context of the other client: the ring carries a CONTEXT_CONTROL per job, and its load flags are only set when the VMID changed
 +    * since the last job. The frame came out empty (252 frames of the concurrent run, the two that had such a job between them, both empty).
 +    * The graphics queue takes the whole chain in one submit; the compute queue also chains up to RN_UC_SUBMIT_MAX_IB when RN_CAP_COMPUTE_CHAIN is set. */
-+   bool gfxChain = ibs[0]->ip_type == AMDGPU_HW_IP_GFX;
-+   for (unsigned i = 1; i < n_ibs && gfxChain; i++)
-+      if (ibs[i]->ip_type != AMDGPU_HW_IP_GFX)
-+         gfxChain = false;
-+   bool computeChain = !gfxChain && (dev->caps & RN_CAP_COMPUTE_CHAIN) && ibs[0]->ip_type == AMDGPU_HW_IP_COMPUTE;
-+   for (unsigned i = 1; i < n_ibs && computeChain; i++)
-+      if (ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE)
-+         computeChain = false;
++   const bool gfxChain = same_ip && first_ip == AMDGPU_HW_IP_GFX;
++   const bool computeChain = same_ip && first_ip == AMDGPU_HW_IP_COMPUTE && (dev->caps & RN_CAP_COMPUTE_CHAIN);
++   uint64_t out_expected[RN_UC_SUBMIT_SYNC_MAX];
 +   if (gfxChain || computeChain) {
-+      if (n_in > RN_UC_SUBMIT_SYNC_MAX || n_out > RN_UC_SUBMIT_SYNC_MAX)
-+         return -EINVAL;
 +      const uint32_t chainFlags = gfxChain ? RN_SUBMIT_GFX : 0u;
 +      for (unsigned base = 0; base < n_ibs; base += RN_UC_SUBMIT_MAX_IB) {
 +         const unsigned chunk_n = (n_ibs - base < RN_UC_SUBMIT_MAX_IB) ? (n_ibs - base) : RN_UC_SUBMIT_MAX_IB;
@@ -3198,21 +3252,13 @@ new file mode 100644
 +            sub.in_count = n_in;
 +            memcpy(sub.in, in, n_in * sizeof(in[0]));
 +         }
-+         uint64_t out_expected[RN_UC_SUBMIT_SYNC_MAX] = {0};
 +         if (is_last) {
 +            sub.out_count = n_out;
 +            memcpy(sub.out, out, n_out * sizeof(out[0]));
-+            for (unsigned j = 0; j < n_out; j++) {
-+               bool dup = false;
-+               for (unsigned k = 0; k < n_out; k++)
-+                  if (k != j && out[k].handle == out[j].handle) { dup = true; break; }
-+               out_expected[j] = (!dup && out[j].point != 0)
-+                  ? sync_shadow_tl_begin(dev, out[j].handle)
-+                  : sync_shadow_invalidate(dev, out[j].handle);
-+            }
++            begin_submit_out_shadows(dev, out, n_out, out_expected);
 +         }
 +         struct rn_uc_submit_result res;
-+         if (bridge_debug_enabled())
++         if (debug)
 +            fprintf(stderr, "rn-bridge: submit a %s chain of %u IBs (%u..%u of %u), %u waits, %u signals\n",
 +                    gfxChain ? "gfx" : "compute", chunk_n, base, base + chunk_n - 1, n_ibs, sub.in_count, sub.out_count);
 +         if (trace) {
@@ -3242,14 +3288,8 @@ new file mode 100644
 +         }
 +         last_seq = res.seq;
 +         record_submit_ring_seq(dev, chainFlags, res.seq, bo_list);
-+         if (is_last) {
-+            for (unsigned j = 0; j < n_out; j++) {
-+               if (out[j].point == 0)
-+                  sync_shadow_bind_seq_if(dev, out[j].handle, last_seq, out_expected[j]);
-+               else
-+                  sync_shadow_tl_commit_seq_if(dev, out[j].handle, out[j].point, last_seq, out_expected[j]);
-+            }
-+         }
++         if (is_last)
++            commit_submit_out_shadows(dev, out, n_out, last_seq, out_expected);
 +      }
 +      RN_BRIDGE_EXTRA_OUT(last_seq);
 +      record_submit_out_syncs(dev, out, n_out_all);
@@ -3268,28 +3308,16 @@ new file mode 100644
 +                : ibs[i]->ip_type == AMDGPU_HW_IP_DMA ? RN_SUBMIT_SDMA
 +                : 0u;
 +      if (i == 0) {
-+         if (n_in > RN_UC_SUBMIT_SYNC_MAX)
-+            return -EINVAL;
 +         sub.in_count = n_in;
 +         memcpy(sub.in, in, n_in * sizeof(in[0]));
 +      }
-+      uint64_t out_expected[RN_UC_SUBMIT_SYNC_MAX] = {0};
 +      if (i == n_ibs - 1) {
-+         if (n_out > RN_UC_SUBMIT_SYNC_MAX)
-+            return -EINVAL;
 +         sub.out_count = n_out;
 +         memcpy(sub.out, out, n_out * sizeof(out[0]));
-+         for (unsigned j = 0; j < n_out; j++) {
-+            bool dup = false;
-+            for (unsigned k = 0; k < n_out; k++)
-+               if (k != j && out[k].handle == out[j].handle) { dup = true; break; }
-+            out_expected[j] = (!dup && out[j].point != 0)
-+               ? sync_shadow_tl_begin(dev, out[j].handle)
-+               : sync_shadow_invalidate(dev, out[j].handle);
-+         }
++         begin_submit_out_shadows(dev, out, n_out, out_expected);
 +      }
 +      struct rn_uc_submit_result res;
-+      if (bridge_debug_enabled())
++      if (debug)
 +         fprintf(stderr, "rn-bridge: submit ib_va 0x%llx, %u dwords, %u waits, %u signals (ib %u of %u)\n", (unsigned long long)sub.ib_va, sub.ib_dwords, sub.in_count, sub.out_count, i + 1, n_ibs);
 +      if (trace) {
 +         const char *ring_name = sub.flags == RN_SUBMIT_GFX ? "gfx"
@@ -3318,14 +3346,8 @@ new file mode 100644
 +      }
 +      last_seq = res.seq;
 +      record_submit_ring_seq(dev, sub.flags, res.seq, bo_list);
-+      if (i == n_ibs - 1) {
-+         for (unsigned j = 0; j < n_out; j++) {
-+            if (out[j].point == 0)
-+               sync_shadow_bind_seq_if(dev, out[j].handle, last_seq, out_expected[j]);
-+            else
-+               sync_shadow_tl_commit_seq_if(dev, out[j].handle, out[j].point, last_seq, out_expected[j]);
-+         }
-+      }
++      if (i == n_ibs - 1)
++         commit_submit_out_shadows(dev, out, n_out, last_seq, out_expected);
 +   }
 +   if (dump_dir && bridge_dump_after) {
 +      /* What the GPU wrote while the command stream ran: the ring of the attributes above all. The fence of the queue cannot be waited for (the kext has no interrupt for it),

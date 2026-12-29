@@ -442,3 +442,43 @@ present mode and queue depth. Count unique presented frames, drops, and p99
 frame intervals. Measure input-to-photon latency externally. Use equal-duration
 soaks and record corruption, hangs, resets and crashes per GPU-hour. A clean
 short run alone cannot establish a stability advantage.
+
+## Kernel and Mesa submission overhead
+
+The 2026-12-29 host checks cover CPU work shared by the RX 7600 desktop
+and other clients of the IOKit bridge. No wire structures changed.
+
+- The kernel remembers up to four recent mapping indices for each of the
+  four indirect buffer positions. Every use checks the live mapping,
+  including after releasing the client lock. The range must still fit in
+  one backed mapping. A miss scans the existing table. In the host test
+  with 65,536 mappings, 100 repeated four-buffer chains took 400 mapping
+  reads after warmup. Rotating four such chains took at most 1,600.
+- Each client handle table and the global buffer table have independent
+  search cursors. A search stops at the first free slot without reserving
+  it. Wiring or clearing memory outside a lock still requires a fresh
+  lookup. Only final release makes backing reusable. A one-based reverse
+  link lets an unexported buffer skip the 1,024-entry share table on
+  destruction. Imports verify both directions before adding a reference.
+- Timeline waits consult pending points in place under the client and
+  applicable sharing locks. Every sync wait checks sharing again when
+  it regains the client lock. A concurrent export can turn a local wait
+  into a shared one. Sequence and BO waits skip the sharing lock.
+- Mesa records the highest submitted timeline point in a 4 KiB table for
+  handles 1 through 512 and keeps the sparse fallback for larger handles.
+  Each submit batch with timeline outputs takes one tracking lock. Binary
+  outputs alone need none. A LAST_SUBMITTED query merges each successful
+  kernel reply under one lock. The kernel call stays outside that lock.
+
+On an i5-13490F, an isolated CPU benchmark of `record_submit_out_syncs`
+rotated eight outputs over 512 prepopulated handles for 250,000 batches
+per process. Four processes per build ran in ABBA then BAAB order with
+Apple Clang 21 at `-O2`. The median time per batch fell from 577 to 21 ns
+for timeline outputs and from 603 to 3.5 ns for binary outputs. The loop
+included filling the eight output records and excluded all IOKit calls.
+
+Run `make test` for the lookup, wait and timeline tests. On macOS this
+also runs `make -C mesa-bridge check-host` with a simulated IOKit endpoint.
+The wait harness exercises lock transitions and injected wakeups. Actual
+kernel scheduling, GPU completion times and desktop frame pacing require
+separate measurements on a prepared bench.

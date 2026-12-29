@@ -6,38 +6,16 @@
 // shows what CoreImage asked for. usage: ci_test <RedNaviMTLDriver.bundle|system>   (RN_METAL_COMPUTE=1 or the files of docs/TEST_MACHINES.md, RN_VK_DIR=..., DYLD_LIBRARY_PATH=...)
 #import <Cocoa/Cocoa.h>
 #import <CoreImage/CoreImage.h>
-#import <Metal/Metal.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
-#include <IOKit/IOKitLib.h>
-#include <execinfo.h>
-#include <signal.h>
-#include <unistd.h>
+#import "rn_mtl_probe_device.h"
+#include "rn_probe_crash.h"
 
-static void on_crash(int sig, siginfo_t *si, void *uc) {
-    char b[128]; int n = snprintf(b, sizeof(b), "\nSIGNAL %d at address %p\n", sig, si->si_addr); write(2, b, n);
-    void *bt[30]; int nb = backtrace(bt, 30); backtrace_symbols_fd(bt, nb, 2); _exit(139);
-}
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
-        static char alt[65536]; stack_t ss = {alt, sizeof(alt), 0}; sigaltstack(&ss, NULL);
-        struct sigaction sa = {0}; sa.sa_sigaction = on_crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
+        rn_probe_install_crash_handler();
         id<MTLDevice> dev = nil;
-        if (argc < 2 || !strcmp(argv[1], "system")) dev = MTLCreateSystemDefaultDevice();
-        else {
-            NSBundle *b = [NSBundle bundleWithPath:@(argv[1])];
-            if (![b load]) { puts("bundle load failed"); return 3; }
-            Class k = objc_getClass("RedNaviMTLDevice");
-            io_service_t svc = 0; io_iterator_t it; io_object_t o;
-            if (k && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS)
-                while (!svc && (o = IOIteratorNext(it))) { if (IOObjectConformsTo(o, "IOAccelerator")) svc = o; else IOObjectRelease(o); }
-            if (!k || !svc) { puts("no RedNaviMTLDevice or accelerator"); return 3; }
-            id d = ((id (*)(id, SEL))objc_msgSend)((id)k, sel_registerName("alloc"));
-            dev = ((id (*)(id, SEL, unsigned))objc_msgSend)(d, sel_registerName("initWithAcceleratorPort:"), svc);
-        }
-        if (!dev) { puts("no device"); return 4; }
+        int rc = rn_probe_device_arg(argc, argv, &dev);
+        if (rc) return rc;
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
         CIContext *ctx = [CIContext contextWithMTLDevice:dev options:@{kCIContextWorkingColorSpace: (__bridge id)CGColorSpaceCreateWithName(kCGColorSpaceSRGB)}];
         CIImage *src = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:0.5 blue:0 alpha:1]] imageByCroppingToRect:CGRectMake(0, 0, 64, 64)];

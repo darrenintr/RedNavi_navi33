@@ -3,10 +3,8 @@
 # Copyright (c) 2026 Helemen7 and RedNavi contributors
 """Generate tests/catalogue/catalogue.json, the machine-readable conformance catalogue.
 
-The host cases are extracted from the `test:` recipe of the root Makefile so the
-catalogue cannot drift from what `make test` actually runs.  Curated cases for the
-metal-host, software-vulkan, hardware-offscreen and hardware-integration lanes are
-written out explicitly below, with the invocations matching the scripts that own them.
+The host cases come from the root Makefile host and display test recipes.
+The other lanes use curated cases with the same invocations as their scripts.
 
 Classification of kind (positive/negative/boundary/randomized/concurrency) for host
 binaries is a documented heuristic: the generator scans the test source for the
@@ -89,28 +87,29 @@ ORACLES = {
 # Name-pattern classification of the host binaries.  First match wins for the area;
 # kinds accumulate from every matching rule plus the source scan below.
 AREA_RULES = [
-    (r"^rn_vm_region_cache|^rn_host_import_share", "memory"),
-    (r"^rn_sync_order|^rn_gfx_prio|^wsi_mailbox_test$", "sync"),
-    (r"^scanout_rows|^rn_surface_rows", "display"),
+    (r"^rn_vm_region_cache|^rn_host_import_share|^rn_host_budget", "memory"),
+    (r"^rn_sync_order|^rn_gfx_prio|^rn_client_wait|^rn_submission_lookup|^wsi_mailbox_test$", "sync"),
+    (r"^scanout_rows|^rn_surface_rows|^rn_target_transport|^rn_display_replay|^rn_frame_stats", "display"),
+    (r"^navi33_(render_target|bound_targets|target_binding|present_pacing)", "display"),
+    (r"^rn_accel2_metal_gate|^rn_verify_navi33_deploy", "admission"),
     (r"^rn_surface_writers", "resource-lifetime"),
-    (r"^rn_video_shared_surface", "video"),
+    (r"^rn_video_shared_surface|^rn_video_client", "video"),
     (r"^rn_uapi_contract_test$|^refresh_patch$|^rn_build_inputs|^rn_ffmpeg_manifest", "abi"),
     (r"^navi33_vm|^rn_va_ranges|^dma_pages|^navi33_gart|^navi33_vram|^navi33_visible_pool|^navi33_allocator|^rn_image_cache", "memory"),
-    (r"^navi33_smu|^navi33_gfxoff|^navi33_pm_suspend", "services"),
+    (r"^navi33_smu|^navi33_gov_activity|^navi33_gfxoff|^navi33_pm_suspend", "services"),
     (r"^navi33_irq", "services"),
     (r"^navi33_dcn|^navi33_modeset|^navi33_fb|^rn_fb_interrupts|^mode_regs|^edid|^navi33_vbios_display|^rn_dcn_lab", "display"),
     (r"^navi33_shared_surface|^rn_share", "resource-lifetime"),
     (r"^navi33_probe_admission|^navi33_xnu_access|^rn_identity_review|^rn_desktop_admission|^rn_pr_evidence|^rn_upstream_intake|^rn_test_admission|^rn_gpu_client_policy|^rn_admission", "admission"),
     (r"^rn_queue_hang_policy|^navi33_hang_recovery", "sync"),
-    (r"^rn_vk_video", "video"),
+    (r"^rn_vk_video|^rn_gva_bitstream", "video"),
     (r"^compat", "kernel-bringup"),
     (r"^asic|^navi33_m4_asic|^navi33_mmhub302|^navi33_facts|^navi33_dev_info|^navi33_address_spaces", "kernel-bringup"),
     (r"^navi33_p|^navi33_bootstrap|^navi33_runtime|^navi33_linux_boot_parity|^navi33_rlc|^navi33_mp1|^mes_", "kernel-bringup"),
     (r"^navi33_late_provider_open_audit|^navi33_fw_pri_dma_owner|^navi33_gc_queue_bringup", "kernel-bringup"),
 ]
 
-# Source-scan heuristics for kinds.  Documented in tests/catalogue/README.md: these
-# describe coverage, they do not prove the negative path is correct.
+# Source patterns describe coverage. Each test's own assertions determine success.
 KIND_PATTERNS = [
     ("negative", re.compile(r"reject|malformed|invalid|refuse|denied|deny|EINVAL|must not|must fail|negative", re.I)),
     ("boundary", re.compile(r"boundary|overflow|underflow|align|clamp|edge|max_|_max|min_|_min|zero|empty", re.I)),
@@ -126,46 +125,32 @@ OVERRIDES = {
     "rn_vk_video_test": {"kinds": ["positive", "negative", "boundary"], "oracle": "cpu-reference"},
 }
 
-PYTHON_UNittest_RE = re.compile(r"python3 -m unittest\s+(\S+)")
-
 
 def extract_host_cases():
-    """Parse the root Makefile test: recipe for binary and python invocations."""
-    lines = open(os.path.join(ROOT, "Makefile")).read().splitlines()
-    in_test = False
-    recipe = []
-    for line in lines:
-        if line.startswith("test:"):
-            in_test = True
-            continue
-        if in_test:
-            # Make conditionals are not recipe lines, but they do not end a target.
-            if line.startswith(("#", "ifeq ", "ifneq ", "ifdef ", "ifndef ", "else", "endif")):
-                continue
-            if line and not line[0] in " \t@":
-                break
-            recipe.append(line)
-    text = "\n".join(recipe)
-    binaries = []
-    for m in re.finditer(r"\./build/([A-Za-z0-9_-]+)", text):
-        name = m.group(1)
-        if name not in binaries:
-            binaries.append(name)
-    # Every python invocation is kept as its exact recipe line; the case id comes from
-    # the unittest -p pattern or the script name.
+    """Read both portable host recipes without executing Make or requiring an SDK."""
+    binaries = {}
     entries = []
-    for m in re.finditer(r"python3[^\n]*", text):
-        line = m.group(0).strip().rstrip("\\").strip()
-        pm = re.search(r"-p\s+'?([A-Za-z0-9_]+\.py)'?", line)
-        sm = re.search(r"(?:tests/host|mesa-bridge)/([A-Za-z0-9_]+)\.py", line)
-        if pm:
-            stem = pm.group(1)[:-3]
-        elif sm:
-            stem = sm.group(1)
-        else:
-            stem = None
-        entries.append((stem, line))
-    return binaries, entries
+    active = False
+    with open(os.path.join(ROOT, "Makefile")) as makefile:
+        for line in makefile:
+            if not line.startswith("\t"):
+                if line.strip() and not line.startswith(("#", "ifeq ", "ifneq ", "ifdef ", "ifndef ", "else", "endif")):
+                    active = line.startswith(("test:", "test-display-host:"))
+                continue
+            if not active:
+                continue
+            command = line.strip()
+            binary = re.match(r"(?:\./build/|\$\(DISPLAY_OUT\)/|\$\(call host_cpp,)([\w-]+)", command)
+            if binary:
+                binaries[binary[1]] = None
+            elif command.startswith("python3 "):
+                name = re.search(r"(?:-p '?|(?:tests/host|mesa-bridge|tools)/)(\w+)\.py", command)
+                if not name:
+                    raise ValueError("unrecognized Python host test: " + command)
+                # The original catalogue used a positional ID for the lint command.
+                stem = "invocation44" if name[1] == "rn_repo_lint" else name[1]
+                entries.append((stem, command))
+    return list(binaries), entries
 
 
 def area_for(name):
@@ -189,10 +174,12 @@ def kinds_for(name, src):
     kinds = {"positive"}
     text = ""
     if src:
-        try:
-            text = open(src, errors="replace").read()
-        except OSError:
-            text = ""
+        with open(src, errors="replace") as source:
+            text = source.read()
+        # Some executables share their assertion suite in a local test header.
+        for header in re.findall(r'^#include "(\w+_test\.h)"', text, re.M):
+            with open(os.path.join(os.path.dirname(src), header), errors="replace") as shared:
+                text += "\n" + shared.read()
     for kind, pat in KIND_PATTERNS:
         if pat.search(text):
             kinds.add(kind)
@@ -228,7 +215,7 @@ def host_cases():
         })
     emitted = set()
     for i, (stem, line) in enumerate(entries):
-        cid = "host.py." + (stem or ("invocation%d" % i))
+        cid = "host.py." + stem
         if cid in emitted:
             cid = "host.py.invocation%d" % i
         emitted.add(cid)

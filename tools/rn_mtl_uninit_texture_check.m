@@ -9,36 +9,8 @@
 //   RN_METAL_COMPUTE=1 build/Release/rn_mtl_uninit_texture_check [--bundle system|<RedNaviMTLDriver.bundle>] [--rounds N]
 //
 // Exit status: 0 all zeros, 1 stale bytes were read, 2 the check could not run.
-#import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
-#import <Metal/Metal.h>
+#import "rn_mtl_probe_device.h"
 #import <mach-o/dyld.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
-
-static id<MTLDevice> deviceFromBundle(const char *path) {
-    if (!path || !strcmp(path, "system")) return MTLCreateSystemDefaultDevice();
-    NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
-    NSError *error = nil;
-    if (![bundle loadAndReturnError:&error]) {
-        fprintf(stderr, "cannot load %s: %s\n", path, error.localizedDescription.UTF8String ?: "unknown error");
-        return nil;
-    }
-    Class deviceClass = objc_getClass("RedNaviMTLDevice");
-    io_service_t service = IO_OBJECT_NULL;
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    if (deviceClass && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &iterator) == KERN_SUCCESS) {
-        io_object_t object;
-        while (!service && (object = IOIteratorNext(iterator))) {
-            if (IOObjectConformsTo(object, "IOAccelerator")) service = object;
-            else IOObjectRelease(object);
-        }
-        IOObjectRelease(iterator);
-    }
-    if (!deviceClass || !service) { fprintf(stderr, "no RedNaviMTLDevice class or accelerator service\n"); return nil; }
-    id allocated = ((id (*)(id, SEL))objc_msgSend)((id)deviceClass, sel_registerName("alloc"));
-    return ((id (*)(id, SEL, unsigned))objc_msgSend)(allocated, sel_registerName("initWithAcceleratorPort:"), service);
-}
 
 typedef struct {
     const char *name;
@@ -148,7 +120,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = (unsigned)strtoul(argv[++i], NULL, 10);
             else { fprintf(stderr, "usage: rn_mtl_uninit_texture_check [--bundle system|<bundle>] [--rounds N]\n"); return 2; }
         }
-        id<MTLDevice> device = deviceFromBundle(bundlePath);
+        id<MTLDevice> device = rn_probe_device_from_bundle(bundlePath);
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!device || !queue) { fprintf(stderr, "no Metal device or command queue (is this process admitted? RN_METAL_COMPUTE=1)\n"); return 2; }
         printf("device: %s\n", device.name.UTF8String);

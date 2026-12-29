@@ -26,7 +26,8 @@ FBKEXT := $(OUT)/RedNaviFB.kext
 ACCELKEXT := $(OUT)/RedNaviAccel.kext
 ACCEL2KEXT := $(OUT)/RedNaviAccel2.kext
 CXX := clang++
-HOST_CXX ?= $(CXX)
+HOST_OS := $(shell uname -s)
+HOST_CXX ?= $(if $(filter Linux,$(HOST_OS)),g++,$(CXX))
 ARCH := -arch x86_64
 CXXFLAGS := $(ARCH) $(OPT) -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -mkernel \
 	-nostdinc -isystem $(SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
@@ -380,7 +381,10 @@ $(OUT)/libvulkan.1.dylib: mesa-bridge/tools/rn_vk_loader_shim.c mesa-bridge/tool
 .PHONY: vk-loader-shim
 vk-loader-shim: $(OUT)/libvulkan.1.dylib
 
-$(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
+RN_VIDEO_HEADERS := RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_cm_video_format.h \
+	RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h
+
+$(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h $(RN_VIDEO_HEADERS) $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
 	@if [ -f "$(RN_AIR_DIR)/librn_air2spirv.dylib" ]; then \
 	  h=$$(/usr/bin/shasum -a 256 "$(RN_AIR_DIR)/librn_air2spirv.dylib" | cut -d' ' -f1); \
 	  if [ -n "$(RN_AIR_NATIVE_SOURCE_HASH)" ]; then \
@@ -431,7 +435,7 @@ VIDEOAPP := $(OUT)/RedNaviVideoHost.app
 VIDEOAPPEX := $(VIDEOAPP)/Contents/Extensions/RedNaviVideoDecoderExt.appex
 SIGN_ENT = for i in 1 2 3 4 5; do xattr -cr $(1); codesign -f -s "$(RN_SIGN_ID)" --timestamp=none --entitlements $(2) $(1) 2>/dev/null && break; sleep 1; done; codesign --verify $(1) || { echo "cannot sign $(1)"; exit 1; }; if [ -d "$(1)" ]; then touch "$(1)" || exit 1; fi
 
-$(VIDEOAPP): Makefile $(RN_FFMPEG_LIBS) RedNaviVideo/RedNaviVideoHostMain.m RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/RedNaviVideoDecoder.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h RedNaviVideo/HostApp-Info.plist RedNaviVideo/Extension-Info.plist RedNaviVideo/entitlements.plist $(wildcard $(RN_RADV_DYLIB))
+$(VIDEOAPP): Makefile $(RN_FFMPEG_LIBS) RedNaviVideo/RedNaviVideoHostMain.m RedNaviVideo/RedNaviVideoExtMain.m RedNaviVideo/RedNaviVideoDecoder.m RedNaviVideo/RedNaviVideoDecoder.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h $(RN_VIDEO_HEADERS) RedNaviVideo/HostApp-Info.plist RedNaviVideo/Extension-Info.plist RedNaviVideo/entitlements.plist $(wildcard $(RN_RADV_DYLIB))
 	@rm -rf $(VIDEOAPP)
 	@mkdir -p $(VIDEOAPP)/Contents/MacOS $(VIDEOAPPEX)/Contents/MacOS $(VIDEOAPPEX)/Contents/Resources/vk
 	clang -O3 -arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra \
@@ -480,18 +484,37 @@ build/rn_scanout_bench: tools/rn_scanout_bench.cpp RedNaviAccel2/scanout_rows.h 
 	@mkdir -p build
 	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
 
+build/rn_scanout_replay: tools/rn_scanout_replay.cpp RedNaviAccel2/scanout_rows.h RedNaviAccel2/scanout_delta.h RedNavi/rn_dcn_scanout.h RedNavi/rn_dcn_bound_targets.h RedNavi/rn_dcn_render_target.h RedNavi/rn_uapi.h tools/rn_frame_stats.h
+	@mkdir -p build
+	$(HOST_CXX) -std=c++17 -Os -fno-builtin -Wall -Wextra -Werror $< -o $@
+
+# Standalone recorder and opt-in RX 7600 test. No bundle rebuild or installation.
+RN_RECORD_SRC := tools/rn_record_writer.m RedNaviVideo/rn_vk_video_encode.c RedNaviMTL/rn_vk.c
+RN_RECORD_DEPS := tools/rn_record_writer.h RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.h \
+	RedNaviVideo/rn_venc_csc_spv.h $(wildcard RedNaviMTL/*.h RedNaviMTL/rn_vk*.inc)
+RN_RECORD_FLAGS := -O2 -Wall -arch x86_64 -mmacosx-version-min=13 -fobjc-arc \
+	-Itools -IRedNaviVideo -IRedNaviMTL -Ibuild/toolchain/vulkan-headers/include \
+	-framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ScreenCaptureKit
+
+$(OUT)/rn_record: tools/rn_record.m $(RN_RECORD_SRC) $(RN_RECORD_DEPS)
+	@mkdir -p $(OUT)
+	clang $(RN_RECORD_FLAGS) -framework CoreGraphics -framework IOKit $(filter %.m %.c,$^) -o $@
+
+$(OUT)/rn_record_test: tests/video/rn_record_test.m $(RN_RECORD_SRC) $(RN_RECORD_DEPS)
+	@mkdir -p $(OUT)
+	clang $(RN_RECORD_FLAGS) -Wno-deprecated-declarations $(filter %.m %.c,$^) -o $@
+
+.PHONY: test-vcn-record
+test-vcn-record: $(OUT)/rn_record_test
+	$(OUT)/rn_record_test
+
 # Live animation pacing probe: a real window in the logged-in session (tools/rn_anim_pacing.m).
-$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h
+$(OUT)/rn_anim_pacing: tools/rn_anim_pacing.m tools/rn_frame_stats.h tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Cocoa -framework CoreVideo -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore tools/rn_anim_pacing.m -o $@
 
-# Card check: a new private texture reads as zeros where nothing was written (the host half is test-metal-uninit-image-zero).
-$(OUT)/rn_mtl_uninit_texture_check: tools/rn_mtl_uninit_texture_check.m
-	@mkdir -p $(OUT)
-	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal tools/rn_mtl_uninit_texture_check.m -o $@
-
-# Card checks: what a program writes into a texture comes back through every upload path, and a minimum level of detail is kept.
-$(OUT)/rn_mtl_texture_roundtrip $(OUT)/rn_mtl_min_lod_check: $(OUT)/%: tools/%.m
+# Card checks for zeroed private textures, upload paths and minimum level of detail.
+$(OUT)/rn_mtl_uninit_texture_check $(OUT)/rn_mtl_texture_roundtrip $(OUT)/rn_mtl_min_lod_check: $(OUT)/%: tools/%.m tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12 -fobjc-arc -framework Foundation -framework IOKit -framework Metal $< -o $@
 
@@ -499,12 +522,12 @@ $(OUT)/rn_dcn_lab: tools/rn_dcn_lab.c
 	@mkdir -p $(OUT)
 	clang -O1 -Wall -arch x86_64 -mmacosx-version-min=12 -IRedNavi -framework IOKit -framework CoreFoundation tools/rn_dcn_lab.c -o $@
 
-$(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h tools/rn_mtl_perf.h
+$(OUT)/ca_renderer_test: tools/ca_renderer_test.m tools/ca_dynamic_scene.m tools/ca_dynamic_scene.h tools/rn_mtl_perf.h tools/rn_mtl_probe_device.h
 	@mkdir -p $(OUT)
 	clang -O2 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit -framework IOSurface $(filter %.m,$^) -o $@
 
 # Core Image filter graphs (stitched Metal libraries) on the plug-in's device against Core Image's software renderer.
-$(OUT)/rn_coreimage_test: tools/rn_coreimage_test.m
+$(OUT)/rn_coreimage_test: tools/rn_coreimage_test.m tools/rn_probe_crash.h
 	@mkdir -p $(OUT)
 	clang -O2 -Wall -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -framework Cocoa -framework Metal -framework CoreImage -framework IOKit $(filter %.m,$^) -o $@
 
@@ -789,13 +812,64 @@ clean:
 	rm -rf build
 
 # Host tests for the pure contracts (macOS or Linux, never in the kernel).
-# Use HOST_CXX=g++ where Clang is unavailable; native kext builds still use CXX.
-test:
-	@mkdir -p build
-ifeq ($(shell uname -s),Darwin)
+# Only host fixtures use these Linux declarations and ELF symbol names.
+# Both platforms compile the production shim and check the same exports.
+ifeq ($(HOST_OS),Linux)
+HOST_VK_HEADERS := -D_GNU_SOURCE -include linux/types.h
+HOST_ENCODE_HEADERS := -D_POSIX_C_SOURCE=200809L
+HOST_SHIM_FLAGS := -D_GNU_SOURCE -include tests/host/stubs/rn_loader_linux.h -fPIC -shared
+HOST_SHIM_NM := nm -D --defined-only
+HOST_SHIM_PREFIX :=
+else
+HOST_SHIM_FLAGS := -dynamiclib
+HOST_SHIM_NM := nm -gU
+HOST_SHIM_PREFIX := _
+endif
+
+.PHONY: test-display-host test-display-sanitize
+# Standalone host contracts require no device, firmware or Vulkan SDK.
+DISPLAY_OUT ?= build
+DISPLAY_SAN := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+ifeq ($(HOST_OS),Linux)
+DISPLAY_SAN += -no-pie
+endif
+test-display-host:
+	@mkdir -p $(DISPLAY_OUT)
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi $(if $(filter Darwin,$(HOST_OS)),,-Itests/host/stubs) tests/host/rn_target_transport_test.c $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/rn_target_transport_test
+	$(DISPLAY_OUT)/rn_target_transport_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/scanout_rows_test
+	$(DISPLAY_OUT)/scanout_rows_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_dcn_scanout_queue_test
+	$(DISPLAY_OUT)/navi33_dcn_scanout_queue_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_render_target_test
+	$(DISPLAY_OUT)/navi33_render_target_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp $(if $(filter Linux,$(HOST_OS)),-pthread) $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_bound_targets_test
+	$(DISPLAY_OUT)/navi33_bound_targets_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_target_binding_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_target_binding_test
+	$(DISPLAY_OUT)/navi33_target_binding_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_present_pacing_test
+	$(DISPLAY_OUT)/navi33_present_pacing_test
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp $(DISPLAY_FLAGS) -o $(DISPLAY_OUT)/navi33_dcn_display_features_test
+	$(DISPLAY_OUT)/navi33_dcn_display_features_test
+	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
+	python3 -m unittest discover -s tests/host -p rn_display_replay_test.py
+
+test-display-sanitize:
+	$(MAKE) test-display-host DISPLAY_OUT=build/display-sanitize DISPLAY_FLAGS="$(DISPLAY_SAN)"
+	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -fno-builtin $(DISPLAY_SAN) tools/rn_scanout_replay.cpp -o build/display-sanitize/replay
+	build/display-sanitize/replay 24 1 > /dev/null
+
+# Rebuild and run each single-source C++ contract in recipe order, even
+# after header-only changes. Argument 2 overrides the usual include flags.
+define host_cpp
+$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic $(or $(2),-IRedNavi) tests/host/$(1).cpp -o build/$(1)
+./build/$(1)
+endef
+
+test: test-display-host
+ifeq ($(HOST_OS),Darwin)
+	$(MAKE) -C mesa-bridge check-host
 	$(MAKE) test-panel
-	clang -Wall -Wextra -Werror -IRedNavi tests/host/rn_target_transport_test.c -o build/rn_target_transport_test
-	./build/rn_target_transport_test
 ifeq ($(RN_MTL_BACKEND),m2v)
 	$(MAKE) $(if $(wildcard $(RN_M2V_DIR)/tools/test-target-output.sh),test-m2v-p0,test-m2v)
 endif
@@ -806,23 +880,16 @@ endif
 	$(MAKE) build/rn_surface_writers_test
 	./build/rn_surface_writers_test
 endif
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
-	./build/scanout_rows_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNavi tests/host/rn_uapi_contract_test.c -o build/rn_uapi_contract_test
 	./build/rn_uapi_contract_test
 	python3 mesa-bridge/refresh_patch.py --check
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_probe_admission_test.cpp -o build/navi33_probe_admission_test
-	./build/navi33_probe_admission_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_client_teardown_test.cpp -o build/navi33_client_teardown_test
-	./build/navi33_client_teardown_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/rn_accel2_video_caps_test.cpp -o build/rn_accel2_video_caps_test
-	./build/rn_accel2_video_caps_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_address_spaces_test.cpp -o build/navi33_address_spaces_test
-	./build/navi33_address_spaces_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_m4_asic_test.cpp -o build/navi33_m4_asic_test
-	./build/navi33_m4_asic_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_mmhub302_regs_test.cpp -o build/navi33_mmhub302_regs_test
-	./build/navi33_mmhub302_regs_test
+	$(call host_cpp,navi33_probe_admission_test)
+	$(call host_cpp,navi33_client_teardown_test)
+	$(call host_cpp,rn_host_budget_test)
+	$(call host_cpp,rn_accel2_video_caps_test,-Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi)
+	$(call host_cpp,navi33_address_spaces_test)
+	$(call host_cpp,navi33_m4_asic_test)
+	$(call host_cpp,navi33_mmhub302_regs_test)
 	$(HOST_CXX) -std=c++17 -Wall -DRN_HOST_TEST -Icompat/include tests/host/compat_test.cpp tests/host/host_hooks.cpp \
 		compat/src/rn_slab.cpp compat/src/rn_firmware.cpp compat/src/rn_reg.cpp -o build/compat_test
 	./build/compat_test
@@ -830,34 +897,17 @@ endif
 	./build/edid_test
 	$(HOST_CXX) -std=c++17 -Wall tests/host/mode_regs_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/mode_regs_test
 	./build/mode_regs_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_facts_test.cpp -o build/navi33_facts_test
-	./build/navi33_facts_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
-	./build/navi33_fb_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/rn_accel2_bringup_test.cpp -o build/rn_accel2_bringup_test
-	./build/rn_accel2_bringup_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/rn_accel2_metal_gate_test.cpp -o build/rn_accel2_metal_gate_test
-	./build/rn_accel2_metal_gate_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_modeset_test.cpp -o build/navi33_modeset_test
-	./build/navi33_modeset_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vbios_display_test.cpp -o build/navi33_vbios_display_test
-	./build/navi33_vbios_display_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
-	./build/rn_fb_interrupts_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
-	./build/rn_fb_attr_policy_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_dcn_lab_test.cpp -o build/rn_dcn_lab_test
-	./build/rn_dcn_lab_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
-	./build/navi33_dcn_scanout_queue_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_render_target_test.cpp -o build/navi33_render_target_test
-	./build/navi33_render_target_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_bound_targets_test.cpp -o build/navi33_bound_targets_test
-	./build/navi33_bound_targets_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
-	./build/rn_sync_order_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test
-	./build/rn_gfx_prio_test
+	$(call host_cpp,navi33_facts_test)
+	$(call host_cpp,navi33_fb_test)
+	$(call host_cpp,rn_accel2_bringup_test,-IRedNaviAccel2)
+	$(call host_cpp,rn_accel2_metal_gate_test,-IRedNaviAccel2)
+	$(call host_cpp,navi33_modeset_test)
+	$(call host_cpp,navi33_vbios_display_test)
+	$(call host_cpp,rn_fb_interrupts_test)
+	$(call host_cpp,rn_fb_attr_policy_test,-IRedNaviFB)
+	$(call host_cpp,rn_dcn_lab_test)
+	$(call host_cpp,rn_sync_order_test)
+	$(call host_cpp,rn_gfx_prio_test)
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_shared_direct_test.c -o build/rn_shared_direct_test
 	./build/rn_shared_direct_test
 	cc -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_host_import_share_test.c -o build/rn_host_import_share_test
@@ -870,101 +920,54 @@ endif
 	./build/rn_video_shared_surface_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_video_client_test.c -o build/rn_video_client_test
 	./build/rn_video_client_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p1_test.cpp -o build/navi33_p1_test
-	./build/navi33_p1_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi -Imesa-bridge/include tests/host/navi33_p2_test.cpp -o build/navi33_p2_test
-	./build/navi33_p2_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_runtime_test.cpp -o build/navi33_runtime_test
-	./build/navi33_runtime_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_bootstrap_test.cpp -o build/navi33_bootstrap_test
-	./build/navi33_bootstrap_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p6_psp_test.cpp -o build/navi33_p6_psp_test
-	./build/navi33_p6_psp_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p6_psp_boot_plan_test.cpp -o build/navi33_p6_psp_boot_plan_test
-	./build/navi33_p6_psp_boot_plan_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p6_staging_test.cpp -o build/navi33_p6_staging_test
-	./build/navi33_p6_staging_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gart_owner_test.cpp -o build/navi33_gart_owner_test
-	./build/navi33_gart_owner_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fw_pri_dma_owner_test.cpp -o build/navi33_fw_pri_dma_owner_test
-	./build/navi33_fw_pri_dma_owner_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vram_reservation_test.cpp -o build/navi33_vram_reservation_test
-	./build/navi33_vram_reservation_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vram_ledger_test.cpp -o build/navi33_vram_ledger_test
-	./build/navi33_vram_ledger_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_allocator_carve_test.cpp -o build/navi33_allocator_carve_test
-	./build/navi33_allocator_carve_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_shared_surface_test.cpp -o build/navi33_shared_surface_test
-	./build/navi33_shared_surface_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_runtime_test.cpp -o build/navi33_p7_runtime_test
-	./build/navi33_p7_runtime_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_postpsp_test.cpp -o build/navi33_p7_postpsp_test
-	./build/navi33_p7_postpsp_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_tmr_plan_test.cpp -o build/navi33_p7_tmr_plan_test
-	./build/navi33_p7_tmr_plan_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_pool_layout_test.cpp -o build/navi33_vm_pool_layout_test
-	./build/navi33_vm_pool_layout_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p74_setup_tmr_test.cpp -o build/navi33_p74_setup_tmr_test
-	./build/navi33_p74_setup_tmr_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p75_sdma_test.cpp -o build/navi33_p75_sdma_test
-	./build/navi33_p75_sdma_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p76_sdma_th1_test.cpp -o build/navi33_p76_sdma_th1_test
-	./build/navi33_p76_sdma_th1_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p77_gc_pfp_test.cpp -o build/navi33_p77_gc_pfp_test
-	./build/navi33_p77_gc_pfp_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p78_gc_pfp_p0_test.cpp -o build/navi33_p78_gc_pfp_p0_test
-	./build/navi33_p78_gc_pfp_p0_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p79_gc_pfp_p1_test.cpp -o build/navi33_p79_gc_pfp_p1_test
-	./build/navi33_p79_gc_pfp_p1_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p710_gc_me_test.cpp -o build/navi33_p710_gc_me_test
-	./build/navi33_p710_gc_me_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p711_gc_me_p0_test.cpp -o build/navi33_p711_gc_me_p0_test
-	./build/navi33_p711_gc_me_p0_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p712_gc_me_p1_test.cpp -o build/navi33_p712_gc_me_p1_test
-	./build/navi33_p712_gc_me_p1_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p713_stage_expand_test.cpp -o build/navi33_p713_stage_expand_test
-	./build/navi33_p713_stage_expand_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p713_gc_mec_test.cpp -o build/navi33_p713_gc_mec_test
-	./build/navi33_p713_gc_mec_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p714_gc_mec_p0_test.cpp -o build/navi33_p714_gc_mec_p0_test
-	./build/navi33_p714_gc_mec_p0_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p715_gc_mec_p1_test.cpp -o build/navi33_p715_gc_mec_p1_test
-	./build/navi33_p715_gc_mec_p1_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p716_gc_mec_p2_test.cpp -o build/navi33_p716_gc_mec_p2_test
-	./build/navi33_p716_gc_mec_p2_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p717_gc_mec_p3_test.cpp -o build/navi33_p717_gc_mec_p3_test
-	./build/navi33_p717_gc_mec_p3_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p718_rlc_g_test.cpp -o build/navi33_p718_rlc_g_test
-	./build/navi33_p718_rlc_g_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p719_imu_i_test.cpp -o build/navi33_p719_imu_i_test
-	./build/navi33_p719_imu_i_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p720_imu_d_test.cpp -o build/navi33_p720_imu_d_test
-	./build/navi33_p720_imu_d_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p721_mes_sched_code_test.cpp -o build/navi33_p721_mes_sched_code_test
-	./build/navi33_p721_mes_sched_code_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p722_mes_sched_data_test.cpp -o build/navi33_p722_mes_sched_data_test
-	./build/navi33_p722_mes_sched_data_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p723_mes_kiq_code_test.cpp -o build/navi33_p723_mes_kiq_code_test
-	./build/navi33_p723_mes_kiq_code_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p724_mes_kiq_data_test.cpp -o build/navi33_p724_mes_kiq_data_test
-	./build/navi33_p724_mes_kiq_data_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p725_rlc_autoload_test.cpp -o build/navi33_p725_rlc_autoload_test
-	./build/navi33_p725_rlc_autoload_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_rlc_readonly_preflight_test.cpp -o build/navi33_rlc_readonly_preflight_test
-	./build/navi33_rlc_readonly_preflight_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_mailbox_admission_test.cpp -o build/navi33_smu_mailbox_admission_test
-	./build/navi33_smu_mailbox_admission_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_mailbox_roundtrip_test.cpp -o build/navi33_smu_mailbox_roundtrip_test
-	./build/navi33_smu_mailbox_roundtrip_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -pthread -IRedNavi tests/host/navi33_smu_lifetime_latch_test.cpp -o build/navi33_smu_lifetime_latch_test
-	./build/navi33_smu_lifetime_latch_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_provider_owner_audit_test.cpp -o build/navi33_smu_provider_owner_audit_test
-	./build/navi33_smu_provider_owner_audit_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_late_provider_open_audit_test.cpp -o build/navi33_late_provider_open_audit_test
-	./build/navi33_late_provider_open_audit_test
+	$(call host_cpp,navi33_p1_test)
+	$(call host_cpp,navi33_p2_test,-IRedNavi -Imesa-bridge/include)
+	$(call host_cpp,navi33_runtime_test)
+	$(call host_cpp,navi33_bootstrap_test)
+	$(call host_cpp,navi33_p6_psp_test)
+	$(call host_cpp,navi33_p6_psp_boot_plan_test)
+	$(call host_cpp,navi33_p6_staging_test)
+	$(call host_cpp,navi33_gart_owner_test)
+	$(call host_cpp,navi33_fw_pri_dma_owner_test)
+	$(call host_cpp,navi33_vram_reservation_test)
+	$(call host_cpp,navi33_vram_ledger_test)
+	$(call host_cpp,navi33_allocator_carve_test)
+	$(call host_cpp,navi33_shared_surface_test)
+	$(call host_cpp,navi33_p7_runtime_test)
+	$(call host_cpp,navi33_p7_postpsp_test)
+	$(call host_cpp,navi33_p7_tmr_plan_test)
+	$(call host_cpp,navi33_vm_pool_layout_test)
+	$(call host_cpp,navi33_p74_setup_tmr_test)
+	$(call host_cpp,navi33_p75_sdma_test)
+	$(call host_cpp,navi33_p76_sdma_th1_test)
+	$(call host_cpp,navi33_p77_gc_pfp_test)
+	$(call host_cpp,navi33_p78_gc_pfp_p0_test)
+	$(call host_cpp,navi33_p79_gc_pfp_p1_test)
+	$(call host_cpp,navi33_p710_gc_me_test)
+	$(call host_cpp,navi33_p711_gc_me_p0_test)
+	$(call host_cpp,navi33_p712_gc_me_p1_test)
+	$(call host_cpp,navi33_p713_stage_expand_test)
+	$(call host_cpp,navi33_p713_gc_mec_test)
+	$(call host_cpp,navi33_p714_gc_mec_p0_test)
+	$(call host_cpp,navi33_p715_gc_mec_p1_test)
+	$(call host_cpp,navi33_p716_gc_mec_p2_test)
+	$(call host_cpp,navi33_p717_gc_mec_p3_test)
+	$(call host_cpp,navi33_p718_rlc_g_test)
+	$(call host_cpp,navi33_p719_imu_i_test)
+	$(call host_cpp,navi33_p720_imu_d_test)
+	$(call host_cpp,navi33_p721_mes_sched_code_test)
+	$(call host_cpp,navi33_p722_mes_sched_data_test)
+	$(call host_cpp,navi33_p723_mes_kiq_code_test)
+	$(call host_cpp,navi33_p724_mes_kiq_data_test)
+	$(call host_cpp,navi33_p725_rlc_autoload_test)
+	$(call host_cpp,navi33_rlc_readonly_preflight_test)
+	$(call host_cpp,navi33_smu_mailbox_admission_test)
+	$(call host_cpp,navi33_smu_mailbox_roundtrip_test)
+	$(call host_cpp,navi33_smu_lifetime_latch_test,-pthread -IRedNavi)
+	$(call host_cpp,navi33_smu_provider_owner_audit_test)
+	$(call host_cpp,navi33_late_provider_open_audit_test)
 	python3 -m unittest discover -s tests/host -p navi33_late_provider_static_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_xnu_access_evidence_test.cpp -o build/navi33_xnu_access_evidence_test
-	./build/navi33_xnu_access_evidence_test
+	$(call host_cpp,navi33_xnu_access_evidence_test)
 	python3 -m unittest discover -s tests/host -p navi33_xnu_access_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_identity_review_test.py
 	python3 -m unittest discover -s tests/host -p rn_desktop_admission_audit_test.py
@@ -974,18 +977,14 @@ endif
 	python3 -m unittest discover -s tests/host -p rn_build_inputs_test.py
 	python3 -m unittest discover -s tests/host -p rn_ffmpeg_manifest_test.py
 	python3 -m unittest discover -s tests/host -p rn_kext_firmware_manifest_test.py
-	python3 -m unittest discover -s tests/host -p rn_verify_navi33_deploy_test.py
 	python3 -m unittest discover -s tests/host -p rn_m2v_build_test.py
 	python3 -m unittest discover -s tests/host -p rn_test_admission_test.py
 	python3 -m unittest discover -s tests/host -p navi33_mp1_source_inventory_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p735_passive_mp1_read_plan_test.cpp -o build/navi33_p735_passive_mp1_read_plan_test
-	./build/navi33_p735_passive_mp1_read_plan_test
+	$(call host_cpp,navi33_p735_passive_mp1_read_plan_test)
 	python3 -m unittest discover -s tests/host -p navi33_p735_passive_mmio_source_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -pthread -IRedNavi tests/host/navi33_p736_mp1_response_sampler_test.cpp -o build/navi33_p736_mp1_response_sampler_test
-	./build/navi33_p736_mp1_response_sampler_test
+	$(call host_cpp,navi33_p736_mp1_response_sampler_test,-pthread -IRedNavi)
 	python3 -m unittest discover -s tests/host -p navi33_p736_kernel_mmio_audit_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -pthread -IRedNavi tests/host/navi33_p737_passive_triplet_test.cpp -o build/navi33_p737_passive_triplet_test
-	./build/navi33_p737_passive_triplet_test
+	$(call host_cpp,navi33_p737_passive_triplet_test,-pthread -IRedNavi)
 	python3 -m unittest discover -s tests/host -p navi33_p737_kernel_mmio_static_test.py
 	python3 -m unittest discover -s tests/host -p navi33_p737_transaction_evidence_test.py
 	python3 -m unittest discover -s tests/host -p navi33_p738_ownership_audit_test.py
@@ -993,49 +992,31 @@ endif
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pthread -DRN_HOST_TEST -Icompat/include -IRedNavi tests/host/navi33_smu_host_mutex_test.cpp RedNavi/smu13.cpp tests/host/host_hooks.cpp -o build/navi33_smu_host_mutex_test
 	./build/navi33_smu_host_mutex_test
 	python3 -m unittest discover -s tests/host -p navi33_smu_writer_audit_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_dpm_test.cpp -o build/navi33_smu_dpm_test
-	./build/navi33_smu_dpm_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_telemetry_test.cpp -o build/navi33_smu_telemetry_test
-	./build/navi33_smu_telemetry_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_smu_governor_test.cpp -o build/navi33_smu_governor_test
-	./build/navi33_smu_governor_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gov_activity_test.cpp -o build/navi33_gov_activity_test
-	./build/navi33_gov_activity_test
+	$(call host_cpp,navi33_smu_dpm_test)
+	$(call host_cpp,navi33_smu_telemetry_test)
+	$(call host_cpp,navi33_smu_governor_test)
+	$(call host_cpp,navi33_gov_activity_test)
 	python3 -m unittest discover -s tests/host -p navi33_owner_snapshot_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_mp1_fwflags_smn_probe_test.cpp -o build/navi33_mp1_fwflags_smn_probe_test
-	./build/navi33_mp1_fwflags_smn_probe_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gc_queue_bringup_test.cpp -o build/navi33_gc_queue_bringup_test
-	./build/navi33_gc_queue_bringup_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_queue_hang_policy_test.cpp -o build/rn_queue_hang_policy_test
-	./build/rn_queue_hang_policy_test
+	$(call host_cpp,navi33_mp1_fwflags_smn_probe_test)
+	$(call host_cpp,navi33_gc_queue_bringup_test)
+	$(call host_cpp,rn_queue_hang_policy_test)
+	$(call host_cpp,rn_client_wait_test)
 	python3 -m unittest discover -s tests/host -p navi33_queue_hang_gate_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_p7_pmfw_test.cpp -o build/navi33_p7_pmfw_test
-	./build/navi33_p7_pmfw_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_linux_boot_parity_test.cpp -o build/navi33_linux_boot_parity_test
-	./build/navi33_linux_boot_parity_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/dma_pages_test.cpp -o build/dma_pages_test
-	./build/dma_pages_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/mes_workspace_test.cpp -o build/mes_workspace_test
-	./build/mes_workspace_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_vm_invalidate_test.cpp -o build/navi33_vm_invalidate_test
-	./build/navi33_vm_invalidate_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_plan_test.cpp -o build/navi33_vm_plan_test
-	./build/navi33_vm_plan_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_test.cpp -o build/navi33_vm_test
-	./build/navi33_vm_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_mux_test.cpp -o build/navi33_vm_mux_test
-	./build/navi33_vm_mux_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_va_ranges_test.cpp -o build/rn_va_ranges_test
-	./build/rn_va_ranges_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_share_test.cpp -o build/rn_share_test
-	./build/rn_share_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vram_pool_test.cpp -o build/navi33_vram_pool_test
-	./build/navi33_vram_pool_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_visible_pool_test.cpp -o build/navi33_visible_pool_test
-	./build/navi33_visible_pool_test
+	$(call host_cpp,navi33_p7_pmfw_test)
+	$(call host_cpp,navi33_linux_boot_parity_test)
+	$(call host_cpp,dma_pages_test)
+	$(call host_cpp,mes_workspace_test)
+	$(call host_cpp,navi33_vm_invalidate_test,-Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi)
+	$(call host_cpp,navi33_vm_plan_test)
+	$(call host_cpp,navi33_vm_test)
+	$(call host_cpp,navi33_vm_mux_test)
+	$(call host_cpp,rn_va_ranges_test)
+	$(call host_cpp,rn_submission_lookup_test)
+	$(call host_cpp,rn_share_test)
+	$(call host_cpp,navi33_vram_pool_test)
+	$(call host_cpp,navi33_visible_pool_test)
 	python3 tests/host/navi33_vm_gate_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi tests/host/navi33_dev_info_test.cpp -o build/navi33_dev_info_test
-	./build/navi33_dev_info_test
+	$(call host_cpp,navi33_dev_info_test,-Wno-gnu-anonymous-struct -Wno-nested-anon-types -IRedNavi)
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/mes_runtime_reject_test.cpp RedNavi/gfx11.cpp -o build/mes_runtime_reject_test
 	./build/mes_runtime_reject_test
@@ -1045,17 +1026,14 @@ endif
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/navi33_mes_reset_test.cpp -o build/navi33_mes_reset_test
 	./build/navi33_mes_reset_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_irq_owner_policy_test.cpp -o build/navi33_irq_owner_policy_test
-	./build/navi33_irq_owner_policy_test
+	$(call host_cpp,navi33_irq_owner_policy_test)
 	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -DRN_HOST_TEST -Itests/host/stubs -Icompat/include -IRedNavi \
 		tests/host/navi33_irq_owner_test.cpp -o build/navi33_irq_owner_test
 	./build/navi33_irq_owner_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_irq_eop_test.cpp -o build/navi33_irq_eop_test
-	./build/navi33_irq_eop_test
+	$(call host_cpp,navi33_irq_eop_test)
 	python3 -m unittest discover -s tests/host -p navi33_irq_eop_mask_test.py
 	python3 -m unittest discover -s tests/host -p navi33_irq_gate_test.py
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_vbl_irq_test.cpp -o build/navi33_dcn_vbl_irq_test
-	./build/navi33_dcn_vbl_irq_test
+	$(call host_cpp,navi33_dcn_vbl_irq_test)
 	python3 -m unittest discover -s tests/host -p navi33_dcn_vbl_irq_gate_test.py
 	python3 -m unittest discover -s tests/host -p navi33_gfx_queue_gate_test.py
 	python3 -m unittest discover -s tests/host -p 'navi33_pci_resources_test.py'
@@ -1070,47 +1048,37 @@ endif
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_rlc_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_gc_imu_firmware_generator_test.py'
 	python3 -m unittest discover -s tests/host -p 'navi33_mes_firmware_generator_test.py'
-	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
+	$(HOST_CXX) -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 	$(CC) -std=c11 -Wall -Wextra -Werror -DRN_HAVE_FFMPEG_HEADERS=0 -IRedNaviVideo tests/host/rn_vk_video_test.c RedNaviVideo/rn_vk_video.c -ldl -lpthread -o build/rn_vk_video_test
 	./build/rn_vk_video_test
-	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
+	$(CC) -std=c11 -Wall -Wextra $(HOST_VK_HEADERS) -Ibuild/toolchain/vulkan-headers/include tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test
 	./build/rn_caps_test
 	env -u RN_MTL_TILE_SHADERS ./build/rn_caps_test --interlock-only
 	RN_MTL_TILE_SHADERS=1 ./build/rn_caps_test --interlock-only
-	$(CC) -std=c11 -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
+	$(CC) -std=c11 -Wall -Wextra $(HOST_VK_HEADERS) -Ibuild/toolchain/vulkan-headers/include tests/host/rn_image_cache_budget_test.c -pthread -ldl -o build/rn_image_cache_budget_test
 	./build/rn_image_cache_budget_test
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_admission_test.c RedNaviMTL/rn_admission.c -o build/rn_admission_test
 	./build/rn_admission_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_sdma_queue_test.cpp -o build/navi33_sdma_queue_test
-	./build/navi33_sdma_queue_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_gpu_client_policy_test.cpp -o build/rn_gpu_client_policy_test
-	./build/rn_gpu_client_policy_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_vm_hugepage_test.cpp -o build/navi33_vm_hugepage_test
-	./build/navi33_vm_hugepage_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_hang_recovery_test.cpp -o build/navi33_hang_recovery_test
-	./build/navi33_hang_recovery_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfxoff_test.cpp -o build/navi33_gfxoff_test
-	./build/navi33_gfxoff_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gfx_cg_test.cpp -o build/navi33_gfx_cg_test
-	./build/navi33_gfx_cg_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/rn_accel_perf_stats_test.cpp -o build/rn_accel_perf_stats_test
-	./build/rn_accel_perf_stats_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_present_pacing_test.cpp -o build/navi33_present_pacing_test
-	./build/navi33_present_pacing_test
+	$(call host_cpp,navi33_sdma_queue_test)
+	$(call host_cpp,rn_gpu_client_policy_test)
+	$(call host_cpp,navi33_vm_hugepage_test)
+	$(call host_cpp,navi33_hang_recovery_test)
+	$(call host_cpp,navi33_gfxoff_test)
+	$(call host_cpp,navi33_gfx_cg_test)
+	$(call host_cpp,rn_accel_perf_stats_test)
 	$(CC) -std=c11 -Wall -Wextra -Werror -Itools tests/host/rn_frame_stats_test.c -o build/rn_frame_stats_test
 	./build/rn_frame_stats_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
-	./build/navi33_pm_suspend_test
-	$(HOST_CXX) -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn_display_features_test.cpp -o build/navi33_dcn_display_features_test
-	./build/navi33_dcn_display_features_test
-	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
+	$(call host_cpp,navi33_pm_suspend_test)
+	$(CC) -std=c11 -Wall -Wextra -Werror $(HOST_ENCODE_HEADERS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
-	@for sym in _vkCreateInstance _vkCreateDevice _vkQueueSubmit2 _vkCmdBeginRendering _vkCopyMemoryToImage _vkCmdPushDescriptorSet _vkCreateMetalSurfaceEXT _vkCreateMacOSSurfaceMVK _vkCreateSwapchainKHR; do \
-		nm -gU build/libvulkan.1.test.dylib | grep -q " $$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviVideo tests/host/rn_gva_bitstream_test.c -o build/rn_gva_bitstream_test
+	./build/rn_gva_bitstream_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(HOST_SHIM_FLAGS) -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
+	@for sym in vkCreateInstance vkCreateDevice vkQueueSubmit2 vkCmdBeginRendering vkCopyMemoryToImage vkCmdPushDescriptorSet vkCreateMetalSurfaceEXT vkCreateMacOSSurfaceMVK vkCreateSwapchainKHR; do \
+		$(HOST_SHIM_NM) build/libvulkan.1.test.dylib | grep -q " $(HOST_SHIM_PREFIX)$$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
 	done
 	@rm -f build/libvulkan.1.test.dylib
 	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_air_abi_test.c -o build/rn_air_abi_test
@@ -1140,7 +1108,10 @@ build/rn_surface_writers_test: tests/host/rn_surface_writers_test.m RedNaviMTL/r
 	$(CC) -O3 -Wall -Wextra -Werror -fobjc-arc -IRedNaviMTL -framework Foundation $< -o $@
 
 # Optional Metal bridge unit test: needs the local Vulkan headers, no GPU.
-build/metal_descriptor_pool_test: tests/host/metal_descriptor_pool_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
+METAL_VK_TESTS := build/metal_descriptor_pool_test build/metal_descriptor_array_test \
+	build/metal_uninit_image_zero_test build/metal_compressed_copy_extent_test
+$(METAL_VK_TESTS): build/%: tests/host/%.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h \
+		$(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
 
@@ -1148,30 +1119,18 @@ test-metal-descriptor-pool: build/metal_descriptor_pool_test
 	env -u RN_VK_DISABLE_DESCRIPTOR_CACHE ./build/metal_descriptor_pool_test
 	RN_VK_DISABLE_DESCRIPTOR_CACHE=1 ./build/metal_descriptor_pool_test
 
-build/metal_descriptor_array_test: tests/host/metal_descriptor_array_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
-	@mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
-
 test-metal-descriptor-array: build/metal_descriptor_array_test
 	./build/metal_descriptor_array_test
 
 # A texture nobody has written reads as zeros (no stale slab or pool VRAM): local Vulkan headers, no GPU.
-build/metal_uninit_image_zero_test: tests/host/metal_uninit_image_zero_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
-	@mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
-
 test-metal-uninit-image-zero: build/metal_uninit_image_zero_test
 	./build/metal_uninit_image_zero_test
 
 # A compressed texture-to-texture copy sized in whole blocks ends at the edge of a small level: local Vulkan headers, no GPU.
-build/metal_compressed_copy_extent_test: tests/host/metal_compressed_copy_extent_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h
-	@mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Ibuild/toolchain/vulkan-headers/include $< -pthread -ldl -o $@
-
 test-metal-compressed-copy-extent: build/metal_compressed_copy_extent_test
 	./build/metal_compressed_copy_extent_test
 
-.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool test-metal-uninit-image-zero test-metal-compressed-copy-extent
+.PHONY: all clean test mtl diag navi33-p4 check-kernel-firmware check-kernel-psp-firmware check-kernel-rlc-autoload test-metal-descriptor-pool test-metal-descriptor-array test-metal-uninit-image-zero test-metal-compressed-copy-extent
 
 
 build/metal_pipeline_test build/metal_pipeline_test_caret: tests/host/metal_pipeline_test.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk.h $(wildcard RedNaviMTL/rn_vk*.inc) $(RN_VK_SHADER_HEADERS) RedNaviMTL/rn_profile.h RedNaviMTL/rn_surface_rows.h
@@ -1198,7 +1157,7 @@ test-metal-pipeline: build/metal_pipeline_test build/metal_pipeline_test_caret b
 
 # This harness catches validation exceptions and checks ownership after unwinding.
 build/metal_command_lifecycle_bench: MTL_OBJCFLAGS += -O3
-build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m tests/host/metal_composite.inc Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(wildcard RedNaviMTL/*.h)
+build/metal_command_lifecycle_test build/metal_command_lifecycle_bench: tests/host/metal_command_lifecycle_test.m tests/host/metal_composite.inc Makefile tools/rn_mtl_perf.h tools/rn_mtl_atlas_bench.m tests/host/metal_hazard_graph.h tests/host/metal_nocopy_scatter_test.h tests/host/metal_swiftshader_guard.h mesa-bridge/test/vk_draw_spv.h tools/rn_mtl_color_spv.h RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h $(RN_VIDEO_HEADERS) $(wildcard RedNaviMTL/*.h)
 	@mkdir -p build
 	$(CC) $(MTL_OBJCFLAGS) $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo -IRedNaviMTL $< tools/rn_mtl_atlas_bench.m RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_air.c RedNaviMTL/metallib.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c \
 		-framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression -o $@
@@ -1307,6 +1266,35 @@ build/rn_vt_decoder_test: tests/video/rn_vt_decoder_test.m Makefile
 .PHONY: test-vt-decoder
 test-vt-decoder: $(MTLBUNDLE) build/rn_vt_decoder_test
 	build/rn_vt_decoder_test "$(MTLBUNDLE)"
+
+# Native encoder tests. A passing direct test does not imply discovery in
+# another process. None of these recipes installs or changes a system plug-in.
+VT_ENCODER_STAGE := build/vt-native
+VT_ENCODER_BIN := $(VT_ENCODER_STAGE)/RedNaviVCNEncoder.bundle/Contents/MacOS/RedNaviVCNEncoder
+.PHONY: vt-encoder vt-encoder-signed test-vt-encoder test-vt-encoder-directory test-vt-encoder-system
+vt-encoder: $(VT_ENCODER_BIN)
+
+$(VT_ENCODER_BIN): tools/rn_build_vt_encoder.sh RedNaviVideo/Encoder-Info.plist RedNaviVideo/rn_vt_encoder.m \
+	RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_vk_video.h \
+	RedNaviVideo/rn_venc_csc_spv.h RedNaviMTL/rn_vk.c $(wildcard RedNaviMTL/*.h RedNaviMTL/rn_vk*.inc)
+	tools/rn_build_vt_encoder.sh "$(VT_ENCODER_STAGE)"
+
+vt-encoder-signed:
+	tools/rn_build_vt_encoder.sh "$(VT_ENCODER_STAGE)" --sign
+
+build/rn_vt_encoder_test: tests/video/rn_vt_encoder_test.m Makefile
+	@mkdir -p build
+	clang -O2 -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -Wall -Wextra -Werror $< \
+		-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOKit -o $@
+
+test-vt-encoder: build/rn_vt_encoder_test vt-encoder
+	$< --direct "$(abspath $(VT_ENCODER_STAGE))/RedNaviVCNEncoder.bundle"
+
+test-vt-encoder-directory: build/rn_vt_encoder_test vt-encoder
+	$< --directory "$(abspath $(VT_ENCODER_STAGE))"
+
+test-vt-encoder-system: build/rn_vt_encoder_test
+	$< --system
 
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
 build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(RN_FFMPEG_LIBS)

@@ -5,9 +5,18 @@
 
 namespace rn_scanout {
 #if defined(__x86_64__)
+// A specialization keeps the identity path free of indirect calls without
+// a constexpr address comparison on sanitizer-instrumented functions.
+template<uint64_t (*convert)(uint64_t)>
+inline uint64_t convertPair(uint64_t word) { return convert(word); }
+template<>
+inline uint64_t convertPair<nullptr>(uint64_t word) { return word; }
+
+enum class HorizontalSampling { packed, fractional, half };
+
 // The copy paths supply whole, aligned WC lines. The unscaled instantiations
 // use one 64-bit source load per store and have no resampling arithmetic.
-template<uint64_t (*convert)(uint64_t) = nullptr, bool scaleX = false>
+template<uint64_t (*convert)(uint64_t) = nullptr, HorizontalSampling sample = HorizontalSampling::packed>
 inline void streamLines(uint8_t *dst, const uint8_t *src, size_t bytes, uint64_t step = 0) {
     uint64_t *out = reinterpret_cast<uint64_t *>(dst);
     uint64_t pos = 0;
@@ -17,17 +26,25 @@ inline void streamLines(uint8_t *dst, const uint8_t *src, size_t bytes, uint64_t
 #endif
         for (unsigned j = 0; j < 8; ++j) {
             uint64_t word;
-            if constexpr (scaleX) {
+            if constexpr (sample == HorizontalSampling::fractional) {
                 uint32_t lo, hi;
                 __builtin_memcpy(&lo, src + (pos >> 32) * 4, sizeof(lo));
                 pos += step;
                 __builtin_memcpy(&hi, src + (pos >> 32) * 4, sizeof(hi));
                 pos += step;
                 word = lo | (static_cast<uint64_t>(hi) << 32);
+            } else if constexpr (sample == HorizontalSampling::half) {
+                // floor(2*x) selects even pixels. Each 64-byte output
+                // line samples 128 bytes of the source row at fixed offsets.
+                uint32_t lo, hi;
+                const uint8_t *pair = src + 2 * i + 16 * j;
+                __builtin_memcpy(&lo, pair, sizeof(lo));
+                __builtin_memcpy(&hi, pair + 8, sizeof(hi));
+                word = lo | (static_cast<uint64_t>(hi) << 32);
             } else {
                 __builtin_memcpy(&word, src + i + 8 * j, sizeof(word));
             }
-            if constexpr (convert != nullptr) word = convert(word);
+            word = convertPair<convert>(word);
             __asm__ volatile("movnti %1, %0" : "=m"(out[i / 8 + j]) : "r"(word));
         }
     }
@@ -41,8 +58,9 @@ template<uint64_t (*convert)(uint64_t) = nullptr>
 inline bool copyPackedRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                            size_t bytes, size_t rows) {
 #if defined(__x86_64__)
-    if (!bytes || !rows || ((reinterpret_cast<uintptr_t>(dst) | dstPitch | bytes) & 63u) ||
-        bytes > dstPitch || bytes > srcPitch) return false;
+    if (!dst || !src || !bytes || !rows || ((reinterpret_cast<uintptr_t>(dst) | dstPitch | bytes) & 63u) ||
+        bytes > dstPitch || bytes > srcPitch || dstPitch > SIZE_MAX / rows || srcPitch > SIZE_MAX / rows)
+        return false;
     for (size_t y = 0; y < rows; ++y)
         streamLines<convert>(dst + y * dstPitch, src + y * srcPitch, bytes);
     return true;
@@ -115,31 +133,76 @@ constexpr uint64_t scaleStep(size_t srcWidth, size_t width) {
     return ((uint64_t(srcWidth) << 32) + width - 1) / width;
 }
 
-template<uint64_t (*convert)(uint64_t)>
+// For 3:2 enlargement floor(2*x/3) maps ABCD to AABCCD. Convert each
+// input pair just once, then duplicate in registers. Whole output lines
+// imply a multiple of 48 output pixels and 32 source pixels at this ratio.
+template<uint64_t (*convert)(uint64_t), bool duplicate = false>
+inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth, size_t pitch = 0) {
+    uint64_t *out = reinterpret_cast<uint64_t *>(dst);
+    for (size_t x = 0; x < srcWidth; x += 4, out += 3) {
+        uint64_t ab, cd;
+        __builtin_memcpy(&ab, src + 4 * x, sizeof(ab));
+        __builtin_memcpy(&cd, src + 4 * x + 8, sizeof(cd));
+        ab = convertPair<convert>(ab);
+        cd = convertPair<convert>(cd);
+        const uint64_t aa = (ab << 32) | static_cast<uint32_t>(ab);
+        const uint64_t bc = (ab >> 32) | (cd << 32);
+        __asm__ volatile("movnti %1, %0" : "=m"(out[0]) : "r"(aa));
+        __asm__ volatile("movnti %1, %0" : "=m"(out[1]) : "r"(bc));
+        __asm__ volatile("movnti %1, %0" : "=m"(out[2]) : "r"(cd));
+        if constexpr (duplicate) {
+            uint64_t *below = out + pitch / sizeof(*out);
+            __asm__ volatile("movnti %1, %0" : "=m"(below[0]) : "r"(aa));
+            __asm__ volatile("movnti %1, %0" : "=m"(below[1]) : "r"(bc));
+            __asm__ volatile("movnti %1, %0" : "=m"(below[2]) : "r"(cd));
+        }
+    }
+}
+
+template<uint64_t (*convert)(uint64_t), bool shareRows = false>
 inline void streamScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
-                             size_t width, size_t height, size_t srcWidth, size_t srcHeight) {
+                             size_t width, size_t height, size_t srcWidth, size_t srcHeight,
+                             bool specialize) {
+    const bool threeHalves = specialize && srcWidth * 3 == width * 2;
+    const bool half = specialize && srcWidth == width * 2;
+    // For exact 3:2 on both axes, rows AB become AAB. On converted
+    // images compute row A once and stream the same registers into two
+    // aligned WC rows. Never use one destination row as a source.
+    if constexpr (shareRows) {
+        if (threeHalves && srcHeight * 3 == height * 2) {
+            for (size_t y = 0; y < srcHeight; y += 2) {
+                uint8_t *out = dst + y / 2 * 3 * dstPitch;
+                const uint8_t *row = src + y * srcPitch;
+                streamThreeHalves<convert, true>(out, row, srcWidth, dstPitch);
+                streamThreeHalves<convert>(out + 2 * dstPitch, row + srcPitch, srcWidth);
+            }
+            return;
+        }
+    }
     const uint64_t step = scaleStep(srcWidth, width);
     for (size_t y = 0; y < height; ++y) {
         const uint8_t *row = src + (y * srcHeight / height) * srcPitch;
-        if (srcWidth == width) streamLines<convert>(dst + y * dstPitch, row, width * 4);
-        else streamLines<convert, true>(dst + y * dstPitch, row, width * 4, step);
+        if (threeHalves) streamThreeHalves<convert>(dst + y * dstPitch, row, srcWidth);
+        else if (srcWidth == width) streamLines<convert>(dst + y * dstPitch, row, width * 4);
+        else if (half) streamLines<convert, HorizontalSampling::half>(dst + y * dstPitch, row, width * 4);
+        else streamLines<convert, HorizontalSampling::fractional>(dst + y * dstPitch, row, width * 4, step);
     }
 }
 
 inline bool copyScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                            size_t width, size_t height, size_t srcWidth, size_t srcHeight,
-                           bool convert, bool usePext) {
+                           bool convert, bool usePext, bool specialize = true) {
     if (!dst || !src || !width || width > 65536 || !height || height > UINT32_MAX ||
         !srcWidth || srcWidth > UINT32_MAX || !srcHeight || srcHeight > UINT32_MAX ||
         ((reinterpret_cast<uintptr_t>(dst) | dstPitch | (width * 4)) & 63u) ||
         dstPitch < width * 4 || srcPitch < srcWidth * 4 ||
         dstPitch > SIZE_MAX / height || srcPitch > SIZE_MAX / srcHeight) return false;
     if (!convert)
-        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     else if (usePext)
-        streamScaledRows<packArgb2101010Pext>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<packArgb2101010Pext, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     else
-        streamScaledRows<packArgb2101010Pair>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight);
+        streamScaledRows<packArgb2101010Pair, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     return true;
 }
 #endif

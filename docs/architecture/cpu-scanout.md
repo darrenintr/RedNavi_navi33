@@ -38,24 +38,51 @@ clear, so new Accel2 always copies the whole frame with that probe.
   Vertical-only scaling reuses the packed row loop. Wider outputs and
   layouts unsuitable for complete 64-byte stores use the scalar fallback.
   Unscaled BGRA frames continue through the existing packed copy loop.
+  For exact 3:2 horizontal enlargement, four pixels ABCD map to AABCCD.
+  Two packed loads and three integer stores replace six indexed loads.
+  This also works for a padded 1280×720 source with a 7680-byte pitch.
+  At exactly 3:2 on both axes the converted path streams one conversion
+  of row A to both copies of A in AAB. BGRA uses one row at a time.
+  When the source is exactly twice as wide as the destination, each
+  16-byte group supplies the first and third pixels for one 64-bit store.
+  The vertical ratio is independent. Source rows can be unaligned and
+  padded. Scaling remains ineligible for a native in-place DCN target.
 * `rednavi_accel2_delta=1` opts into partial writes. The default is off.
   It requires the RX 7600 streaming path, matching P4 and Accel2 support,
   exclusive CPU slots, identical packed formats and tightly packed 1:1
   geometry. Exporting a reserved scanout buffer disables reuse for the
   rest of the probe's lifetime because a mapping may outlive its handle.
 * One host image and one slot mask byte per 64-byte line cost 8,424,000
-  bytes at 1080p, an increase of 113,400 bytes over the 512-byte masks.
-  The cap remains 16 MiB. Unsupported sizes or allocation failure use
-  full copies. A skipped line must match the reference exactly and have
-  the destination slot's bit set. Eight clean lines can be checked together.
+  bytes at 1080p. The 1080p allocation also holds up to 256 offsets and
+  exact 64-byte lines for each of three slots, for a total of 8,476,224
+  bytes. The cap remains 16 MiB. Unsupported sizes or allocation failure
+  use full copies. A line can be skipped when it matches the reference
+  exactly and the destination slot's bit is set, or when its offset and
+  all 64 bytes match that slot's retained line. The first recurring line
+  enables the remaining history entries. Every visit replaces the list,
+  including after bulk overwrites. Eight clean lines can be checked together.
   A change to both end words refreshes all eight. Edges and partly populated
-  slots are handled line by line. Replacing a line resets its mask and
-  streams from the new snapshot. No comparison reads the write-combined BAR.
+  slots are handled line by line. Replacing a line resets its mask.
+  No comparison reads the write-combined BAR.
   A generation or address change, conversion, scaling or rejected flip
   discards prior matches.
 * Changes in at least 16 of 32 sampled words force a full copy and invalidate
-  the reference. Sampling can never authorize a skipped write. Both paths
-  finish their integer streaming stores with a single fence before the flip.
+  the reference. At 1080p each band uses a different horizontal position.
+  The old spacing hit only four columns. Sampling can never authorize a
+  skipped write. Both paths finish their integer streaming stores with
+  a single fence before the flip.
+* Only a successful tracked CPU flip can return an optional publication
+  number. For exact native-sized BGRA, Accel2 may compare the full host
+  source with the shadow before asking for another slot. A changed line
+  can rule out a match cheaply. A moving edit or a failed full comparison
+  suppresses the precheck until the copy loop sees an unchanged image.
+  After the fence P4 must still confirm the same publication, live layout
+  and pending or scanned address with no conflicting writer. A confirmed
+  repeat takes no lease and issues no flip. An older P4 returns no number.
+  No content check reads WC memory or relies on the IOSurface unlock seed.
+
+See [Navi 33 display replay](navi33-display-replay.md) for the newer Linux
+traffic and scheduler experiment. The measurements below predate it.
 
 ## Host measurements
 
@@ -97,6 +124,29 @@ with destination sets fixed to each path, paired time saved was 16.2%
 and p95 increased from 2,011 to 2,170 µs. The rebuilt benchmark with
 exchanged destinations showed lower p95. The cause of this difference
 is unresolved. Neither test predicts tail latency on the BAR.
+
+### Exact 2:1 horizontal reduction
+
+Run `build/rn_scanout_bench --padded-4k` after building the benchmark above.
+The control is the general 32.32 streaming loop. Both paths read the same
+3840×2160 image at a three-byte offset with a 15,401-byte source pitch.
+They write 1920×1080 at a 7,744-byte pitch. The harness compares both
+frames and checks the 64 padding bytes per row after the store fence.
+
+On 2026-12-29, five runs on the same CPU model and OS, using Apple clang
+21.0.0 at `-Os -fno-builtin`, gave these medians. Each run used the same
+12 warmups, 120 paired frames and rotating RAM destinations as above.
+
+| Input and conversion | General µs p50/p95 | Fixed stride µs p50/p95 | Paired time saved |
+| --- | ---: | ---: | ---: |
+| BGRA | 768/962 | 629/798 | 17.8% |
+| l10r with shifts | 1,275/1,487 | 911/1,137 | 28.9% |
+| l10r with PEXT | 1,211/1,335 | 859/995 | 27.7% |
+
+An earlier five-run series before adding the benchmark's pitch guard
+measured 14.0%, 20.1% and 19.5% respectively. Absolute times varied
+between series. The output payload stays at 8,294,400 bytes per frame.
+These RAM measurements exclude BAR access and display timing.
 
 ### Partial writes
 

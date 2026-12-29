@@ -101,6 +101,14 @@ static void interleavedDestinations() {
     lru.observe(100); // touch 100 so 101 becomes the LRU victim
     lru.observe(200);
     assert(lru.knows(100) && lru.knows(200) && !lru.knows(101));
+    lru.forget(100);
+    lru.forget(0);
+    lru.forget(777);
+    assert(!lru.knows(100) && lru.knows(131) && lru.knows(200));
+    lru.observe(131);
+    lru.observe(300);
+    lru.observe(400);
+    assert(lru.knows(131) && !lru.knows(102) && lru.knows(103));
 }
 
 static void asyncPendingFenceSlots() {
@@ -127,6 +135,114 @@ static void asyncPendingFenceSlots() {
     assert(queue.take(42, 7, &owner, &seq) == s1);
     assert(owner == 3 && seq == 0x80000005u);
     assert(!queue.slotFence(s1, owner, seq));
+    // Taking a lease is not EOP. Even if the flip is cancelled, the
+    // writer still protects this physical slot across mode changes.
+    uint64_t t3 = 0;
+    assert(!queue.acquire(42,busyMask(2,3),t3));
+    queue.clear();
+    queue.setCount(1);
+    queue.observe(42);
+    assert(!queue.acquire(42,0,t3));
+    auto wrong = [](uint32_t o, uint32_t n) { return o == 4 && n == 0x80000005u; };
+    auto done = [](uint32_t o, uint32_t n) { return o == 3 && n == 0x80000005u; };
+    assert(queue.retireFences(wrong) == busyMask(1,0));
+    assert(!queue.acquire(42,0,t3));
+    assert(!queue.retireFences(done) && queue.acquire(42,0,t3) == 1);
+
+    // A later seed can consume an older publication without ever
+    // returning the earlier fence to the presentation caller.
+    queue.setCount(3);
+    assert(queue.finishPending(1,t3,10,3,0x80000005u));
+    assert(queue.acquire(42,0,t2) == 2);
+    assert(queue.finish(2,t2,11,true) && queue.take(42,11) == 2);
+    assert(!queue.take(42,10) && !queue.slotFence(1,owner,seq));
+    assert(queue.reservedMask() == busyMask(1,0));
+    assert(!queue.acquire(42,busyMask(2,3),t1));
+    assert(!queue.retireFences(done));
+    assert(queue.acquire(42,busyMask(2,3),t1) == 1);
+
+    // A pending armed slot is already in the busy mask. Selecting a
+    // different slot must not immediately query its fence a second time.
+    unsigned polls = 0;
+    auto pending = [&](uint32_t, uint32_t) { ++polls; return false; };
+    constexpr uint32_t tag = 6, end = 0x80000102u;
+    assert(!queue.fenceReached(1,3,0x80000005u,pending) && !polls); // previous lease expired
+    assert(queue.finishPending(1,t1,12,tag,end) && queue.take(42,12,&owner,&seq) == 1);
+    assert(!queue.fenceReached(0,tag,end,pending) && !queue.fenceReached(4,tag,end,pending));
+    assert(!queue.fenceReached(1,tag + 1,end,pending) && !queue.fenceReached(1,tag,end + 1,pending));
+    assert(!polls && !queue.fenceReached(1,tag,end,pending) && polls == 1);
+    assert(queue.retireFences(pending,busyMask(0,0,1)) == busyMask(1,0) && polls == 1);
+    assert(!queue.acquire(42,busyMask(2,3),t2));
+    // The closing producer alone still has the completed fence page.
+    // After close, a fresh lookup would always return "not reached".
+    assert(!queue.retireFences([&](uint32_t o, uint32_t s) {
+        ++polls;
+        return o == tag && s == end;
+    }) && polls == 2);
+    assert(queue.fenceReached(1,tag,end,pending) && polls == 2);
+    assert(!queue.fenceReached(1,tag,end + 1,pending) && polls == 2);
+    assert(!queue.acquire(42,busyMask(1,2,3),t2)); // EOP alone does not retire the display
+    assert(queue.acquire(42,busyMask(2,3),t2) == 1);
+    assert(!queue.fenceReached(1,tag,end,pending) && polls == 2);
+    assert(queue.finishPending(1,t2,13,tag,end));
+    assert(!queue.fenceReached(1,tag,end,pending) && polls == 3);
+    assert(queue.fenceReached(1,tag,end,[](uint32_t, uint32_t) { return true; }));
+    assert(queue.take(42,13,&owner,&seq) == 1 && !owner && !seq);
+    assert(queue.fenceReached(1,tag,end,pending) && polls == 3);
+}
+
+static void modeChangeBeforeFinish() {
+    // The old geometry disappeared while its producer still held the VA.
+    // A change of mode cannot stand in for FINISH, or FINISH for EOP.
+    rn_dcn_scanout::Queue q;
+    uint64_t a = 0, b = 0, c = 0, next = 0;
+    q.setCount(3);
+    q.observe(8);
+    assert(q.acquire(8,0,a) == 1 && q.acquire(8,0,b) == 2 && q.acquire(8,0,c) == 3);
+    q.clear();
+    q.setCount(2);
+    q.clear();
+    q.observe(8);
+    assert(!q.acquire(8,0,next));
+    assert(q.reservedMask() == busyMask(1,2,3));
+    assert(!q.finish(1,b,44,true));
+    assert(!q.finishPending(2,a,44,9,11));
+    assert(!q.acquire(8,0,next));
+    // A GPU-complete publication acknowledges its writer only. No stale
+    // frame can become READY for the new layout. ABORT releases just B.
+    assert(!q.finish(1,a,44,true) && !q.take(8,44));
+    assert(q.finish(2,b,0,false));
+    assert(q.acquire(8,0,next) == 1 && next > c);
+    assert(!q.finish(1,a,0,false) && q.finish(1,next,0,false));
+    assert(!q.finishPending(3,c,45,9,11));
+    assert(!q.finish(3,c,45,false));
+    q.setCount(3);
+    assert(!q.take(8,45) && !q.acquire(8,busyMask(1,2),next));
+    auto done = [](uint32_t o, uint32_t s) { return o == 9 && s == 11; };
+    assert(q.retireFences([](uint32_t, uint32_t){ return false; }) == busyMask(3,0));
+    assert(!q.retireFences(done) && q.acquire(8,busyMask(1,2),next) == 3);
+    // Shrinking alone also prevents reissuing an unreported write on grow.
+    q.setCount(1);
+    q.setCount(3);
+    assert(!q.acquire(8,busyMask(1,2),a) && q.finish(3,next,0,false));
+
+    // Closing a control connection does not wait on another connection's
+    // DMA. Even a matching token from a new owner cannot free that slot.
+    assert(q.acquire(8,0,a) == 1 && q.acquire(8,0,b) == 2);
+    q.clear();
+    assert(!q.quarantinedSlots() && q.retireFences(done) == busyMask(1,2));
+    assert(q.finish(1,a,0,false));
+    q.clear(true);
+    q.clear();
+    q.observe(8);
+    assert(!q.finish(2,b,0,false) && !q.finish(2,b,46,true));
+    assert(!q.finishPending(2,b,46,9,11) && q.quarantinedSlots() == 1);
+    assert(q.retireFences(done) == busyMask(2,0) && q.reservedMask() == busyMask(2,0));
+    assert(rn_dcn_scanout::pickCpuSlot(3,busyMask(1,3) | q.retireFences(done),1) == 0);
+    assert(q.acquire(8,busyMask(1,0),next) == 3);
+    assert(q.finishPending(3,next,47,9,11));
+    q.clear(true);
+    assert(q.quarantinedSlots() == 1 && q.retireFences(done) == busyMask(2,0));
 }
 
 static void cpuScanoutSlotSelection() {
@@ -223,6 +339,46 @@ static void cpuLayoutAndIntervals() {
     assert(stats.cpuWritten == 2 * bytes - 512 && stats.cpuSkipped == bytes + 512);
     for (int i = 0; i < 1024; ++i) stats.recordCpu(t += 10000000, bytes, 0);
     assert(stats.buckets[0] == 1025 && stats.cpuWritten == 1026 * bytes - 512);
+    rn_dcn_scanout::ExtraCpuStores extra;
+    assert(!extra.record(bytes,0,true,true)); // already in P4
+    assert(!extra.record(bytes,bytes + 1,true,false));
+    assert(!extra.framebuffer.events && !extra.rejected.events);
+    assert(extra.record(bytes,0,false,true)); // framebuffer, without slot
+    assert(extra.record(bytes,512,true,false)); // lost ownership after stores
+    assert(!extra.record(bytes,0,false,false)); // restore failed
+    assert(extra.rejected.bytes == 2 * bytes - 512 && extra.rejected.events == 2);
+    for (unsigned i = 2; i <= 1024; ++i)
+        assert(extra.record(bytes,0,false,true) == (i % 8 == 0));
+    assert(extra.framebuffer.bytes == 1024 * bytes && extra.framebuffer.events == 1024);
+}
+
+static void confirmedCpuRepeats() {
+    using namespace rn_dcn_scanout;
+    CpuWriter writer;
+    CpuScanoutSlot slot {2,0,8192,8294400};
+    CpuScanoutLayout layout {1920,1080,7680,0,false};
+    uint64_t receipt = 0;
+    assert(!writer.confirms(0,2) && !writer.confirms(1,0));
+    assert(writer.begin(slot,&layout) && layout.exclusive);
+    assert(writer.finish(slot,8294400,&receipt) && receipt);
+    assert(writer.confirms(receipt,2) && !writer.confirms(receipt,1));
+    assert(!writer.confirms(receipt,0) && !writer.confirms(receipt + 1,2));
+    assert(!writer.confirms(receipt,4)); // private target has replaced the CPU frame
+    const uint64_t old = receipt;
+    assert(writer.begin(slot,&layout) && !writer.confirms(old,2));
+    assert(writer.finish(slot,0,&receipt) && receipt && receipt != old);
+    assert(!writer.confirms(old,2) && writer.confirms(receipt,2));
+    writer.invalidate();
+    assert(!writer.confirms(receipt,2));
+    assert(writer.begin(slot,&layout));
+    writer.invalidate();
+    assert(!writer.finish(slot,0,&receipt) && !receipt);
+    assert(writer.begin(slot,&layout) && writer.finish(slot,0,&receipt));
+    assert(writer.confirms(receipt,2) && writer.expose(1) && !writer.confirms(receipt,2));
+    assert(writer.begin(slot,&layout) && writer.finish(slot,0,&receipt) && !receipt);
+    CpuWriter legacy;
+    assert(legacy.begin(slot,nullptr) && legacy.finish(slot,0,&receipt) && !receipt);
+    assert(legacy.begin(slot,&layout) && legacy.finish(slot) && !legacy.confirms(1,2));
 }
 
 int main() {
@@ -235,8 +391,10 @@ int main() {
     threeSlots();
     interleavedDestinations();
     asyncPendingFenceSlots();
+    modeChangeBeforeFinish();
     cpuScanoutSlotSelection();
     cpuWriterHandoff();
+    confirmedCpuRepeats();
     cpuLayoutAndIntervals();
     rn_dcn_scanout::AsyncHealth health;
     // A few startup misses should not affect the next measurement window.

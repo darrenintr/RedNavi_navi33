@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC's equivalent of the Clang anonymous-struct flags, scoped to the
+// imported MES wire declarations. Keep -pedantic on our code and tests.
+#include <stdint.h>
+__extension__ extern "C" {
+#include "mes_v11_api_def.h"
+}
+#endif
 #include "navi33_vm_invalidate.h"
 
 #include <cassert>

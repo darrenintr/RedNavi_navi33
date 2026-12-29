@@ -173,6 +173,25 @@ struct Workspace {
         }
         return Error::Ok;
     }
+    // Keep the same volatile dword writes while checking the host ring
+    // span once. A false return leaves memory unchanged. The caller's
+    // scalar fallback can still write a prefix before a later word fails.
+    bool tryWriteHostRing(uint64_t offset, uint32_t ringDwords, uint32_t wptr,
+                          const uint32_t *words, uint32_t count) const {
+        if (backing != Backing::Host || !words || !count || count >= ringDwords ||
+            (ringDwords & (ringDwords - 1u))) return false;
+        Region ring;
+        if (region(offset, static_cast<uint64_t>(ringDwords) * 4u, 4, &ring) != Error::Ok)
+            return false;
+        auto *dst = reinterpret_cast<volatile uint32_t *>(cpuBase + ring.offset);
+        const uint32_t start = wptr & (ringDwords - 1u);
+        const uint32_t remaining = ringDwords - start;
+        const uint32_t first = count < remaining ? count : remaining;
+        for (uint32_t i = 0; i < first; ++i) dst[start + i] = words[i];
+        for (uint32_t i = first; i < count; ++i) dst[i - first] = words[i];
+        return true;
+    }
+
     Error write32(uint64_t offset, uint32_t value, VramWrite write,
                   void *context) const {
         Region r;

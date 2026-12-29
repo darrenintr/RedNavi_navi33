@@ -4,28 +4,14 @@
 // Prints the limits, alignments and sizes a Metal device reports, for the real device (`system`) and for the RedNavi plug-in (a bundle path, loaded as in ca_renderer_test), so the two can be diffed.
 // QuartzCore sizes and aligns its buffer arenas from these. usage: mtl_limits <RedNaviMTLDriver.bundle|system>
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
-#include <IOKit/IOKitLib.h>
+#import "rn_mtl_probe_device.h"
 
 typedef struct { MTLSize a; } sz;
 int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> dev = nil;
-        if (argc < 2 || !strcmp(argv[1], "system")) dev = MTLCreateSystemDefaultDevice();
-        else {
-            NSBundle *b = [NSBundle bundleWithPath:@(argv[1])];
-            if (![b load]) { puts("bundle load failed"); return 3; }
-            Class k = objc_getClass("RedNaviMTLDevice");
-            io_service_t svc = 0; io_iterator_t it; io_object_t o;
-            if (k && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS)
-                while (!svc && (o = IOIteratorNext(it))) { if (IOObjectConformsTo(o, "IOAccelerator")) svc = o; else IOObjectRelease(o); }
-            if (!k || !svc) { puts("no RedNaviMTLDevice or accelerator"); return 3; }
-            id d = ((id (*)(id, SEL))objc_msgSend)((id)k, sel_registerName("alloc"));
-            dev = ((id (*)(id, SEL, unsigned))objc_msgSend)(d, sel_registerName("initWithAcceleratorPort:"), svc);
-        }
-        if (!dev) { puts("no device"); return 4; }
+        int rc = rn_probe_device_arg(argc, argv, &dev);
+        if (rc) return rc;
         printf("device %s class %s\n", dev.name.UTF8String, class_getName(object_getClass(dev)));
         // NSUInteger-returning getters
         const char *u[] = {"maxBufferLength", "maxThreadgroupMemoryLength", "maxArgumentBufferSamplerCount", "minimumLinearTextureAlignmentForPixelFormat:", "minimumTextureBufferAlignmentForPixelFormat:",

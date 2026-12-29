@@ -490,7 +490,7 @@ cmd_enable() {
     elif [ -x "$TARGET_HOME/Library/Application Support/RedNavi/vk/rn_vulkan_session_env.sh" ]; then
         run_in_user_gui_session "$TARGET_HOME/Library/Application Support/RedNavi/vk/rn_vulkan_session_env.sh"
     fi
-    echo "Global Vulkan passthrough ENABLED."
+    echo "Vulkan kill-switch cleared. Run 'make vk-global-probe' to check loader discovery."
 }
 
 cmd_disable() {
@@ -550,7 +550,12 @@ cmd_status() {
     if [ -e "$OFF_FILE" ]; then
         echo "  Kill-switch              : ACTIVE ($OFF_FILE exists -> passthrough OFF)"
     else
-        echo "  Kill-switch              : off (passthrough OPEN globally)"
+        echo "  Kill-switch              : off (policy permits passthrough)"
+    fi
+    if [ ! -f "$SYS_LIB_DIR/libvulkan.1.dylib" ] && [ ! -f "$TARGET_HOME/lib/libvulkan.1.dylib" ]; then
+        echo "  Loader discovery         : no loader at either managed install path"
+    else
+        echo "  Loader discovery         : check with 'make vk-global-probe' in the target session"
     fi
     if [ -s "$DENY_FILE" ]; then
         echo "  Per-process denylist     : $(tr '\n' ' ' <"$DENY_FILE")"

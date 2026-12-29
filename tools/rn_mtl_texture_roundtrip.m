@@ -5,36 +5,8 @@
 //   RN_METAL_COMPUTE=1 build/Release/rn_mtl_texture_roundtrip [--bundle system|<RedNaviMTLDriver.bundle>]
 //
 // Uses only ordinary Metal calls from this one process. Exit status: 0 all match, 1 a case differs, 2 could not run.
-#import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
-#import <Metal/Metal.h>
+#import "rn_mtl_probe_device.h"
 #import <mach-o/dyld.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
-
-static id<MTLDevice> deviceFromBundle(const char *path) {
-    if (!path || !strcmp(path, "system")) return MTLCreateSystemDefaultDevice();
-    NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
-    NSError *error = nil;
-    if (![bundle loadAndReturnError:&error]) {
-        fprintf(stderr, "cannot load %s: %s\n", path, error.localizedDescription.UTF8String ?: "unknown error");
-        return nil;
-    }
-    Class deviceClass = objc_getClass("RedNaviMTLDevice");
-    io_service_t service = IO_OBJECT_NULL;
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    if (deviceClass && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &iterator) == KERN_SUCCESS) {
-        io_object_t object;
-        while (!service && (object = IOIteratorNext(iterator))) {
-            if (IOObjectConformsTo(object, "IOAccelerator")) service = object;
-            else IOObjectRelease(object);
-        }
-        IOObjectRelease(iterator);
-    }
-    if (!deviceClass || !service) { fprintf(stderr, "no RedNaviMTLDevice class or accelerator service\n"); return nil; }
-    id allocated = ((id (*)(id, SEL))objc_msgSend)((id)deviceClass, sel_registerName("alloc"));
-    return ((id (*)(id, SEL, unsigned))objc_msgSend)(allocated, sel_registerName("initWithAcceleratorPort:"), service);
-}
 
 typedef enum { ViaReplace, ViaBlit } Upload;
 typedef enum { AllAtOnce, SmallestFirstWithUses } Order;   // the second is how a streamed texture arrives: low levels, drawn, then higher ones
@@ -351,7 +323,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--bundle") && i + 1 < argc) bundlePath = argv[++i];
             else { fprintf(stderr, "usage: rn_mtl_texture_roundtrip [--bundle system|<bundle>]\n"); return 2; }
         }
-        gDevice = deviceFromBundle(bundlePath);
+        gDevice = rn_probe_device_from_bundle(bundlePath);
         gQueue = [gDevice newCommandQueue];
         if (!gDevice || !gQueue) { fprintf(stderr, "no Metal device or command queue (is this process admitted? RN_METAL_COMPUTE=1)\n"); return 2; }
         printf("device: %s\n", gDevice.name.UTF8String);

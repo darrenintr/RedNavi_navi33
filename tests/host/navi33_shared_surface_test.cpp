@@ -2,10 +2,14 @@
 // Host unit tests for cross-process GPU-to-GPU IOSurface VRAM registry.
 #include "navi33_shared_surface.h"
 #include "navi33_bo_lifetime.h"
+#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
 #include "rn_uapi.h"
+#if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
 #include <cassert>
 #include <cstdio>
 

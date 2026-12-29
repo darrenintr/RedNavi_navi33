@@ -9,18 +9,19 @@ Keep the complete bundles together with the runtime from their own build.
 ## Source checkout
 
 The adapter is in the `rn-m2v/` directory of the
-[`translator(darren)` branch](https://github.com/Helemen7/rn-air2spirv/tree/translator%28darren%29/rn-m2v).
+[RX 7600 adapter release 0.0.73](https://github.com/darrenintr/rn-air2spirv/tree/c4d3c311bec79496903e2577d1028e6ed38957fa/rn-m2v).
 To use a sibling checkout from the RedNavi root, set the adapter path explicitly.
 Use a local steelbrain/metal2vulkan checkout containing the pinned revision.
 
 ```sh
-git clone --single-branch --branch 'translator(darren)' https://github.com/Helemen7/rn-air2spirv.git ../rn-air2spirv
+git clone --single-branch --branch main https://github.com/darrenintr/rn-air2spirv.git ../rn-air2spirv
+git -C ../rn-air2spirv checkout --detach c4d3c311bec79496903e2577d1028e6ed38957fa
 export RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"
 python3 -I "$RN_M2V_DIR/tools/upstream.py" prepare --source ../metal2vulkan
 make test-m2v
 ```
 
-If the translator checkout already exists, use its matching branch and skip the
+If the translator checkout already exists, use the pinned commit above and skip the
 clone. The root Cargo package of rn-air2spirv builds the separate AIR C ABI.
 
 ## Inputs and outputs

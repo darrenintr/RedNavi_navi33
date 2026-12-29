@@ -13,6 +13,7 @@ static struct rn_uc_wait_seq_result fence;
 static unsigned submits;
 static unsigned wait_calls;
 static unsigned query_calls;
+static unsigned mock_query_fail_call;
 static uint32_t mock_last_query_flags;
 static uint64_t mock_query_point;
 static unsigned transfer_calls;
@@ -22,6 +23,7 @@ static uint32_t info_version = RN_UAPI_VERSION;
 static size_t info_size = sizeof(struct rn_uc_info);
 static uint32_t mock_caps;
 static uint32_t mock_next_bo = 1;
+static uint32_t mock_next_sync = 120u;
 static uint32_t mock_last_map_handle, mock_last_map_flags;
 static uint64_t mock_last_map_va, mock_last_map_offset, mock_last_map_size;
 static uint64_t mock_last_unmap_va, mock_last_unmap_size;
@@ -55,6 +57,27 @@ static uint32_t mock_gfx_submit_in_counts[8];
 static uint32_t mock_gfx_submit_out_counts[8];
 static bool mock_relax_gfx_chain_check;
 static bool mock_relax_wait_seq_check;
+
+struct submit_capture {
+   struct ac_drm_device *dev;
+   struct amdgpu_bo *tracked_bo;
+   struct rn_uc_submit packets[2];
+   unsigned count;
+   uint32_t recycle_handle;
+   bool fail_final;
+};
+static struct submit_capture *mock_capture;
+
+static void *recycle_submit_output(void *data)
+{
+   struct submit_capture *capture = data;
+   assert(ac_drm_cs_destroy_syncobj(capture->dev, capture->recycle_handle) == 0);
+   mock_next_sync = capture->recycle_handle;
+   uint32_t handle = 0;
+   assert(ac_drm_cs_create_syncobj2(capture->dev, RN_UC_SYNCOBJ_CREATE_SIGNALED, &handle) == 0);
+   assert(handle == capture->recycle_handle);
+   return NULL;
+}
 
 static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const void *input,
                                size_t input_size, void *output, size_t *output_size)
@@ -94,6 +117,8 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
       assert(in->count >= 1 && in->count <= RN_UC_SYNC_MAX);
       query_calls++;
       mock_last_query_flags = in->flags;
+      if (query_calls == mock_query_fail_call)
+         return kIOReturnBadArgument;
       memcpy(out, in, sizeof(*out));
       const uint64_t pt = mock_query_point ? mock_query_point : mock_syncobj_query_point;
       for (uint32_t i = 0; i < in->count; i++)
@@ -109,8 +134,7 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
    }
    case RN_UC_SYNCOBJ_CREATE: {
       assert(input_size == sizeof(struct rn_uc_syncobj_create) && output && output_size && *output_size == sizeof(struct rn_uc_syncobj_create_result));
-      static uint32_t next_sync = 120u;
-      *(struct rn_uc_syncobj_create_result *)output = (struct rn_uc_syncobj_create_result){next_sync++, 0};
+      *(struct rn_uc_syncobj_create_result *)output = (struct rn_uc_syncobj_create_result){mock_next_sync++, 0};
       return reply;
    }
    case RN_UC_SYNCOBJ_SIGNAL:
@@ -216,6 +240,25 @@ static kern_return_t mock_call(mach_port_t connection, uint32_t selector, const 
    case RN_UC_SUBMIT: {
       const struct rn_uc_submit *submit = input;
       assert(input_size == sizeof(*submit) && *output_size == sizeof(struct rn_uc_submit_result));
+      if (mock_capture) {
+         struct submit_capture *capture = mock_capture;
+         assert(capture->count < ARRAY_SIZE(capture->packets));
+         capture->packets[capture->count++] = *submit;
+         if (capture->count == ARRAY_SIZE(capture->packets)) {
+            const uint32_t accepted = 0x80000000u | submits;
+            pthread_mutex_lock(&capture->dev->lock);
+            assert(capture->dev->last_submitted_seq[1] == accepted);
+            assert(atomic_load_explicit(&capture->tracked_bo->last_seq[1], memory_order_acquire) == accepted);
+            pthread_mutex_unlock(&capture->dev->lock);
+            if (capture->fail_final)
+               return kIOReturnBadArgument;
+            if (capture->recycle_handle) {
+               pthread_t thread;
+               assert(pthread_create(&thread, NULL, recycle_submit_output, capture) == 0);
+               assert(pthread_join(thread, NULL) == 0);
+            }
+         }
+      }
       if (submit->flags == RN_SUBMIT_VCN) {
          assert(submit->ib_dwords == 16 && submit->ib_count == 0);
          *(struct rn_uc_submit_result *)output = (struct rn_uc_submit_result){0xc0000000u | ++submits, 0};
@@ -390,10 +433,173 @@ static void *spin_wake_thread(void *arg)
    return NULL;
 }
 
+static void test_submitted_points(void)
+{
+   struct ac_drm_device dev = {.conn = 1, .lock = PTHREAD_MUTEX_INITIALIZER};
+   uint32_t handles[3];
+   mock_next_sync = RN_SYNC_SUBMITTED_CAP;
+   mock_query_point = 5;
+   reply = KERN_SUCCESS;
+   track_sync_submitted(NULL, 1, 1);
+   track_sync_submitted(&dev, 0, 1);
+   for (unsigned i = 0; i < ARRAY_SIZE(handles); i++)
+      assert(ac_drm_cs_create_syncobj2(&dev, 0, &handles[i]) == 0);
+
+   const uint64_t high_point = (1ull << 32) + 10;
+   struct drm_amdgpu_cs_chunk_syncobj outputs[] = {
+      {handles[2], 0, 0}, {handles[0], 0, high_point}, {handles[1], 0, 20},
+      {handles[0], 0, 9}, {handles[1], 0, 10},
+   };
+   struct drm_amdgpu_cs_chunk_ib ib = {.ip_type = AMDGPU_HW_IP_VCN_ENC, .va_start = 0x40000, .ib_bytes = 64};
+   struct drm_amdgpu_cs_chunk chunks[] = {
+      {AMDGPU_CHUNK_ID_IB, sizeof(ib) / 4, (uintptr_t)&ib},
+      {AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, sizeof(outputs) / 4, (uintptr_t)outputs},
+   };
+   const uint32_t last_submitted = DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED;
+   uint64_t seq, points[ARRAY_SIZE(handles)];
+   assert(ac_drm_cs_submit_raw2(&dev, 1, 0, ARRAY_SIZE(chunks), chunks, &seq) == 0);
+   assert(dev.nsubmitted_syncs == 1);  // Only the oversized handle with a timeline point needs the fallback list.
+   assert(ac_drm_cs_syncobj_query2(&dev, handles, points, ARRAY_SIZE(handles), last_submitted) == 0);
+   assert(points[0] == high_point && points[1] == 20 && points[2] == 5);
+
+   uint32_t many_handles[RN_UC_SYNC_MAX + 2];
+   uint64_t many_points[ARRAY_SIZE(many_handles)];
+   for (unsigned i = 0; i < ARRAY_SIZE(many_handles); i++) {
+      many_handles[i] = handles[i % ARRAY_SIZE(handles)];
+      many_points[i] = UINT64_MAX;
+   }
+   query_calls = 0;
+   mock_query_fail_call = 2;
+   assert(ac_drm_cs_syncobj_query2(&dev, many_handles, many_points, ARRAY_SIZE(many_handles), last_submitted) == -EINVAL);
+   assert(query_calls == 2 && mock_last_query_flags == last_submitted);
+   for (unsigned i = 0; i < RN_UC_SYNC_MAX; i++)
+      assert(many_points[i] == points[i % ARRAY_SIZE(points)]);
+   assert(many_points[RN_UC_SYNC_MAX] == UINT64_MAX && many_points[RN_UC_SYNC_MAX + 1] == UINT64_MAX);
+
+   mock_query_fail_call = 0;
+   assert(ac_drm_cs_syncobj_query2(&dev, many_handles, many_points, ARRAY_SIZE(many_handles), last_submitted) == 0);
+   assert(query_calls == 4);
+   for (unsigned i = 0; i < ARRAY_SIZE(many_handles); i++)
+      assert(many_points[i] == points[i % ARRAY_SIZE(points)]);
+
+   assert(sp_signal(&dev.sync, handles, ARRAY_SIZE(handles)) == 0);
+   outputs[1].point = UINT64_MAX;
+   outputs[2].point = UINT64_MAX;
+   reply = kIOReturnBadArgument;
+   assert(ac_drm_cs_submit_raw2(&dev, 1, 0, ARRAY_SIZE(chunks), chunks, &seq) == -EINVAL);
+   reply = KERN_SUCCESS;
+   assert(ac_drm_cs_syncobj_query2(&dev, handles, points, ARRAY_SIZE(handles), last_submitted) == 0);
+   assert(points[0] == high_point && points[1] == 20 && points[2] == 5);
+
+   assert(sp_reset(&dev.sync, handles, ARRAY_SIZE(handles)) == 0);
+   assert(ac_drm_cs_syncobj_query2(&dev, handles, points, ARRAY_SIZE(handles), last_submitted) == 0);
+   assert(points[0] == 5 && points[1] == 5 && points[2] == 5);
+
+   assert(ac_drm_cs_submit_raw2(&dev, 1, 0, ARRAY_SIZE(chunks), chunks, &seq) == 0);
+   mock_next_sync = handles[0];
+   for (unsigned i = 0; i < ARRAY_SIZE(handles); i++) {
+      uint32_t reused_handle = 0;
+      assert(ac_drm_cs_destroy_syncobj(&dev, handles[i]) == 0);
+      assert(ac_drm_cs_create_syncobj2(&dev, 0, &reused_handle) == 0 && reused_handle == handles[i]);
+   }
+   assert(ac_drm_cs_syncobj_query2(&dev, handles, points, ARRAY_SIZE(handles), last_submitted) == 0);
+   assert(points[0] == 5 && points[1] == 5 && points[2] == 5);
+
+   free(dev.submitted_syncs);
+   pthread_mutex_destroy(&dev.lock);
+}
+
+static void test_submit_batch_tracking(void)
+{
+   alarm(10);
+   uint32_t fence_page[8] = {0};
+   struct amdgpu_bo tracked = {.handle = 1}, untouched = {.handle = 2};
+   struct amdgpu_bo *bos[] = {NULL, &tracked, &untouched, NULL};
+   struct ac_drm_device dev = {.conn = 1, .lock = PTHREAD_MUTEX_INITIALIZER, .fence_page = fence_page,
+                               .bos = bos, .nbos = ARRAY_SIZE(bos)};
+   const struct {
+      struct drm_amdgpu_bo_list_entry entry;
+      uint64_t padding;
+   } entries[] = {{{1, 0}, 0}, {{3, 0}, 0}, {{7, 0}, 0}};
+   struct drm_amdgpu_bo_list_in bo_list = {
+      .bo_number = ARRAY_SIZE(entries), .bo_info_size = sizeof(entries[0]),
+      .bo_info_ptr = (uintptr_t)entries,
+   };
+   struct drm_amdgpu_cs_chunk_ib ibs[6];
+   struct drm_amdgpu_cs_chunk chunks[9];
+   for (unsigned i = 0; i < ARRAY_SIZE(ibs); i++) {
+      ibs[i] = (struct drm_amdgpu_cs_chunk_ib){.ip_type = AMDGPU_HW_IP_GFX,
+                                             .va_start = 0x10000 + 0x1000 * i, .ib_bytes = 64};
+      chunks[i] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_IB, sizeof(ibs[i]) / 4, (uintptr_t)&ibs[i]};
+   }
+   struct drm_amdgpu_cs_chunk_syncobj in = {12, 0, 9};
+   struct drm_amdgpu_cs_chunk_syncobj out[] = {
+      {30, 0, 0}, {31, 0, 27}, {32, 0, 19}, {33, 0, 4},
+      {33, 0, 6}, {34, 0, 0}, {34, 0, 16}, {35, 0, (1ull << 32) + 30},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(out); i++)
+      sync_shadow_init_new(&dev, out[i].handle, false);
+   chunks[6] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_BO_HANDLES, sizeof(bo_list) / 4, (uintptr_t)&bo_list};
+   chunks[7] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, sizeof(in) / 4, (uintptr_t)&in};
+   chunks[8] = (struct drm_amdgpu_cs_chunk){AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, sizeof(out) / 4, (uintptr_t)out};
+
+   struct submit_capture capture = {.dev = &dev, .tracked_bo = &tracked, .recycle_handle = 32};
+   mock_capture = &capture;
+   mock_relax_gfx_chain_check = true;
+   submits = 0;
+   reply = KERN_SUCCESS;
+   uint64_t seq = 0;
+   assert(ac_drm_cs_submit_raw2(&dev, 1, 0, ARRAY_SIZE(chunks), chunks, &seq) == 0);
+   assert(capture.count == 2 && seq == 0x80000002u);
+   assert(capture.packets[0].ib_count == 4 && capture.packets[0].out_count == 0);
+   assert(capture.packets[0].in_count == 1 && capture.packets[0].in[0].handle == in.handle &&
+          capture.packets[0].in[0].point == in.point);
+   assert(capture.packets[1].ib_count == 2 && capture.packets[1].in_count == 0);
+   const struct rn_uc_submit *final = &capture.packets[1];
+   assert(final->out_count == ARRAY_SIZE(out));
+   for (unsigned i = 0; i < final->out_count; i++)
+      assert(final->out[i].handle == out[i].handle && final->out[i].point == out[i].point);
+   assert(tracked.last_seq[1] == seq && !untouched.last_seq[1] && !dev.untracked_seq[1]);
+
+   assert((dev.sync_shadow[30] & RN_SHADOW_STATE_MASK) == RN_SHADOW_BOUND_SEQ);
+   assert((dev.sync_shadow[32] & RN_SHADOW_STATE_MASK) == RN_SHADOW_SIGNALED);
+   assert(!(dev.sync_shadow[33] & RN_SHADOW_STATE_MASK) && !(dev.sync_shadow[34] & RN_SHADOW_STATE_MASK));
+   bool done = true;
+   assert(sync_shadow_eval_one(&dev, out[1].handle, out[1].point, &done) && !done);
+   assert(sync_shadow_eval_one(&dev, out[7].handle, out[7].point, &done) && !done);
+   fence_page[2] = (uint32_t)seq;
+   assert(sync_shadow_eval_one(&dev, out[1].handle, out[1].point, &done) && done);
+   assert(sync_shadow_eval_one(&dev, out[7].handle, out[7].point, &done) && done);
+
+   capture.count = 0;
+   capture.recycle_handle = 0;
+   capture.fail_final = true;
+   seq = UINT64_MAX;
+   uint64_t submitted = 0, after_failure = 0;
+   const uint32_t last_submitted = DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED;
+   assert(ac_drm_cs_syncobj_query2(&dev, &out[7].handle, &submitted, 1, last_submitted) == 0);
+   assert(submitted == out[7].point);
+   out[7].point++;
+   assert(ac_drm_cs_submit_raw2(&dev, 1, 0, ARRAY_SIZE(chunks), chunks, &seq) == -EINVAL);
+   assert(capture.count == 2 && seq == UINT64_MAX);
+   assert(dev.last_submitted_seq[1] == 0x80000003u && tracked.last_seq[1] == 0x80000003u);
+   assert(ac_drm_cs_syncobj_query2(&dev, &out[7].handle, &after_failure, 1, last_submitted) == 0);
+   assert(after_failure == submitted);
+   assert(!sync_shadow_eval_one(&dev, out[7].handle, out[7].point, &done));
+
+   mock_capture = NULL;
+   mock_relax_gfx_chain_check = false;
+   free(dev.submitted_syncs);
+   free(atomic_load_explicit(&dev.tl_shadow, memory_order_relaxed));
+   pthread_mutex_destroy(&dev.lock);
+   alarm(0);
+}
+
 int main(void)
 {
    test_client_info();
-   struct ac_drm_device dev = {.conn = 1, .info.vmid = 2, .sync.wait = sp_wait, .sync.timeline_wait = sp_timeline_wait};
+   struct ac_drm_device dev = {.conn = 1, .info.vmid = 2, .lock = PTHREAD_MUTEX_INITIALIZER,
+                               .sync.wait = sp_wait, .sync.timeline_wait = sp_timeline_wait};
    uint32_t handle = 2, first = 99;
    uint64_t point = 41;
    reply = kIOReturnTimeout;
@@ -496,6 +702,10 @@ int main(void)
    transfer_calls = 0;
    assert(ac_drm_cs_submit_raw2(&dev, 9, 0, 3, vcn_many_chunks, &vcn_seq) == 0 && vcn_seq == 0xc0000003u);
    assert(wait_calls == 1 && transfer_calls == 3);
+   uint32_t extra_out_handle = vcn_out[10].handle;
+   uint64_t extra_out_point = 0;
+   assert(ac_drm_cs_syncobj_query2(&dev, &extra_out_handle, &extra_out_point, 1, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) == 0);
+   assert(extra_out_point == vcn_out[10].point);
 
    /* Zero-caps fallbacks and 1-byte prt_wa_bit write check */
    reply = KERN_SUCCESS;
@@ -1066,9 +1276,12 @@ int main(void)
    free(dev.submitted_syncs);
    free(dev1.bos);
    free(dev2.bos);
+   pthread_mutex_destroy(&dev.lock);
    pthread_mutex_destroy(&dev1.lock);
    pthread_mutex_destroy(&dev2.lock);
 
-   puts("IOKit ABI negotiation, timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, share tokens, heap/sensor/reset/multi-IB/LAST_SUBMITTED/4200-map: PASS");
+   test_submitted_points();
+   test_submit_batch_tracking();
+   puts("IOKit ABI negotiation, timeout errno, lost fence status, VCN submit/caps, PRT/VA ops, share tokens, heap/sensor/reset/multi-IB/LAST_SUBMITTED/4200-map, batch shadow and BO tracking: PASS");
    return 0;
 }

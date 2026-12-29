@@ -37,12 +37,9 @@
 // render service time. CA and surface modes have no per-window presentation times.
 #import <Cocoa/Cocoa.h>
 #import <CoreVideo/CoreVideo.h>
-#import <IOKit/IOKitLib.h>
+#import "rn_mtl_probe_device.h"
 #import <IOSurface/IOSurface.h>
-#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 
@@ -184,30 +181,6 @@ static CVReturn linkCallback(CVDisplayLinkRef link, const CVTimeStamp *now, cons
     return kCVReturnSuccess;
 }
 
-static id<MTLDevice> deviceFromBundle(const char *path) {
-    if (!path || !strcmp(path, "system")) return MTLCreateSystemDefaultDevice();
-    NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
-    NSError *error = nil;
-    if (![bundle loadAndReturnError:&error]) {
-        fprintf(stderr, "cannot load %s: %s\n", path, error.localizedDescription.UTF8String ?: "unknown error");
-        return nil;
-    }
-    Class deviceClass = objc_getClass("RedNaviMTLDevice");
-    io_service_t service = IO_OBJECT_NULL;
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    if (deviceClass && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &iterator) == KERN_SUCCESS) {
-        io_object_t object;
-        while (!service && (object = IOIteratorNext(iterator))) {
-            if (IOObjectConformsTo(object, "IOAccelerator")) service = object;
-            else IOObjectRelease(object);
-        }
-        IOObjectRelease(iterator);
-    }
-    if (!deviceClass || !service) { fprintf(stderr, "no RedNaviMTLDevice class or accelerator service\n"); return nil; }
-    id allocated = ((id (*)(id, SEL))objc_msgSend)((id)deviceClass, sel_registerName("alloc"));
-    return ((id (*)(id, SEL, unsigned))objc_msgSend)(allocated, sel_registerName("initWithAcceleratorPort:"), service);
-}
-
 static void pump(double seconds) {
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
@@ -278,7 +251,7 @@ static void drawSoftwareFrame(IOSurfaceRef surface, unsigned frame) {
 // tree into a private texture of the device under test, at the times a display of refreshHz would ask for.
 static int runOffscreen(const char *bundlePath, unsigned width, unsigned height, unsigned layers, unsigned frames,
                         double refreshHz, BOOL paced, double *lowOut) {
-    id<MTLDevice> device = deviceFromBundle(bundlePath);
+    id<MTLDevice> device = rn_probe_device_from_bundle(bundlePath);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (!device || !queue) { fprintf(stderr, "no Metal device or command queue (RN_METAL_COMPUTE=1?)\n"); return 3; }
     printf("metal device: %s (%s)\n", device.name.UTF8String, class_getName(object_getClass(device)));
@@ -586,7 +559,7 @@ int main(int argc, char **argv) {
             printf("display link: %.2f callbacks/s\n", (double)(linkAfter - linkBefore) / ((double)(after.hostNs - before.hostNs) / 1e9));
             reportKernel(before, after);
         } else {
-            id<MTLDevice> device = deviceFromBundle(bundlePath);
+            id<MTLDevice> device = rn_probe_device_from_bundle(bundlePath);
             id<MTLCommandQueue> queue = [device newCommandQueue];
             if (!device || !queue) { fprintf(stderr, "no Metal device or command queue (is this process admitted? RN_METAL_COMPUTE=1)\n"); return 3; }
             printf("metal device: %s (%s)\n", device.name.UTF8String, class_getName(object_getClass(device)));
