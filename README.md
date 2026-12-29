@@ -14,6 +14,10 @@ Native macOS graphics driver for AMD **Navi 33 (Radeon RX 7600, `1002:7480`)** a
 
 > **For developers only.** Experimental kernel driver requiring OpenCore, relaxed SIP, and opt-in `rednavi_*` boot-args. Test only with SSH, an independent display, and a rescue EFI USB.
 
+**RX 7600 on Intel macOS Tahoe** · [Precompiled driver prereleases](https://github.com/darrenintr/RedNavi_navi33/releases) · [Build and verification](scripts/prerelease/README.md)
+
+Download the `RedNavi-Tahoe-RX7600-*.zip` release asset and check its SHA-256. Live installation requires your own AMFIAnchor certificate chain. Follow the installation guide inside the ZIP.
+
 ```sh
 sh scripts/bootstrap.sh && make && make navi33-p4 && make test
 ```

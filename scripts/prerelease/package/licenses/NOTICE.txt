@@ -1,0 +1,49 @@
+RedNavi third-party notices
+
+1. AMD register definitions and behaviour documented in the Linux amdgpu driver (MIT)
+
+RedNavi/dcn_reglist.h, RedNavi/dcn_replay.h (register names and offsets), tools/dcn32_reglist.txt, tools/dcn32_pipe_reglist.txt, the message numbers in RedNavi/smu13.h and the constants and structure layouts used by the probe (PSP, DMUB, SMU, DCN, VBIOS tables) come from the Linux kernel's amdgpu driver, whose files carry this licence:
+
+  Copyright (C) Advanced Micro Devices, Inc.
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the "Software"),
+  to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense,
+  and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+  THE COPYRIGHT HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+  WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
+  OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+2. AMD GPU firmware embedded in this prerelease archive
+
+The staged RedNaviNavi33P4.kext contains firmware-derived binary data for Navi 33. The applicable AMD binary redistribution notice is reproduced in LICENSE.amdgpu. It restricts redistribution to binary form, prohibits reverse engineering, decompilation and disassembly, and includes export-control terms. The staged firmware-inputs.json records the source-input digests. This archive's built kext includes generated firmware data; the source repository does not carry vendor firmware blobs.
+
+3. Mesa RADV
+
+The staged libvulkan_radeon.dylib is based on Mesa RADV with RedNavi Darwin IOKit and Metal WSI changes. Mesa's primary license is MIT, while individual source files can have other terms. See Mesa/ and the corresponding source-file notices.
+
+4. FFmpeg
+
+The staged FFmpeg 8.1.3 libavcodec and libavutil shared libraries are covered by LGPL-2.1.txt. The exact source archive, RedNavi patch and build recipe are identified in THIRD_PARTY_SOURCES.md.
+
+5. Vulkan loader
+
+The staged libvulkan.1.dylib is identified by the adapter build script as the Khronos Vulkan Loader; Apache-2.0.txt is included. Its staged digest does not match the loader digest pinned by that script. Exact source provenance is unresolved and must be reconciled before publication.
+
+6. Rust Metal-to-Vulkan runtime
+
+The staged librn_m2v.dylib includes the external Rust adapter/runtime. The adapter uses LGPL-3.0-or-later; the pinned upstream metal2vulkan workspace offers GPL-2.0-or-later or LGPL-3.0-or-later. The relevant license texts are included. See THIRD_PARTY_SOURCES.md for source requirements and the outstanding per-crate Rust dependency notice inventory.
+
+7. FidelityFX
+
+The integrated experimental FidelityFX SDK material carries the AMD MIT notice in FidelityFX-LICENSE.txt. See THIRD_PARTY_SOURCES.md for the SDK version and corresponding source artifact needed.
