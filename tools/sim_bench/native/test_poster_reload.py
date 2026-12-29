@@ -27,6 +27,19 @@ class ReloadTests(unittest.TestCase):
                           event(5, 4), event(6, 4, "Finished SUCCESSFULLY")])
         self.assertEqual((result["status"], result["overlaps"]), ("COMPLETE", 1))
 
+    def test_same_address_and_clock_across_log_formats(self):
+        finish = event(2, "0A", "Finished SUCCESSFULLY")
+        finish["timestamp"] = "2026-12-29 03:06:02.120001+00:00"
+        result = analyze([event(1, "a"), finish])
+        self.assertEqual(result["operations"][0]["duration_ms"], 1000)
+        with self.assertRaises(ValueError):
+            analyze([event(1, "a"), event(2, "0A")])
+
+    def test_invalid_operation_identity(self):
+        for row in (None, event(1, 0), event(1, 1, pid=None), event(1, 1, pid=True)):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                analyze([row])
+
     def test_incomplete_or_invalid_evidence(self):
         for events in ([], [event(3, 1)], [event(3, 1, "Finished SUCCESSFULLY")]):
             self.assertEqual(analyze(events)["status"], "INCONCLUSIVE")

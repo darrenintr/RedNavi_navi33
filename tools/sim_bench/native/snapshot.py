@@ -9,6 +9,7 @@ timeline. A lack of coverage cannot qualify a run as free from long gaps.
 import argparse
 import json
 from datetime import datetime
+from decimal import Decimal
 from math import isfinite
 from pathlib import Path
 import sys
@@ -61,7 +62,10 @@ def measure(lcd, lines):
         data[name] = times
     records = []
     for first, last in completed_snapshots(lines):
-        begin, end = (first - origin) * 1000, (last - origin) * 1000
+        # Convert only the small relative offsets back to float. Subtracting
+        # binary epoch seconds first can put an exact match outside coverage.
+        begin, end = (float((Decimal(str(t)) - Decimal(str(origin))) * 1000)
+                      for t in (first, last))
         if end < 0 or begin > duration:
             continue
         item = dict(start_ms=round(begin, 3), duration_ms=round(end - begin, 3))

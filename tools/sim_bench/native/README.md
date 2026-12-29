@@ -4,6 +4,23 @@ These BSD-3-Clause macOS development tools use private CoreSimulator and
 SimulatorKit interfaces from Xcode 26.5. Keep them out of shipped apps and
 driver bundles. Changed Xcode versions can change the private ABI.
 
+## Offline analysis on Linux or macOS
+
+Run the Python regressions from the repository root with the standard
+library alone. They use synthetic LCD, input and log records and mock
+the launcher commands. No compiled helper or device is needed.
+
+```sh
+python3 -B -m unittest discover -s tools/sim_bench/native -p 'test_*.py'
+```
+
+Keep separate captures for the first SpringBoard swipe and the first
+Settings drag. Record the foreground app and cache state independently.
+A changed grid is an observation of simulator output. These files cannot
+identify app commits, input-to-display latency or physical display frames.
+
+## Native helpers on macOS
+
 From the repository root, build and check the framework bindings offline.
 The input check allocates and frees test packets in memory. Neither check
 looks up a simulator or sends input.
@@ -57,6 +74,12 @@ status is `sent`, `failed`, `spacing` (16.1 ms guard) or `late` (past
 release time). Completion reports the host HID call only. In offline
 checks packets are freed locally. Serialization happens after release.
 
+For complete traces the swipe analysis checks the sender's schedule,
+packet timing and skipped moves. The sender divides the planned duration
+into `floor(planned_ms / 20)` equal steps. One step remains for release.
+The three-decimal `actual_ms` can round down by 0.0005 ms relative to
+`up_send_ms`. Keep actions in order in a single input stream.
+
 `poll_gaps_ms` lists [begin, end] times for run-loop wake intervals longer
 than `poll_gap_threshold_ms` (8 ms). `seed_poll_gaps_ms` and
 `max_seed_poll_ms` measure the intervals between actual seed reads, which
@@ -71,6 +94,18 @@ python3 -B tools/sim_bench/native/swipes.py lcd.json input.jsonl >swipes.json
 python3 -B tools/sim_bench/native/test_swipes.py
 ```
 
+The held interval includes the swipe start and excludes `up_send_ms`
+(`actual_ms` on older traces). Compare the recorded epoch seconds and
+relative milliseconds before rounding the report. This preserves exact
+ties but cannot correct clock drift or prove when the app handled input.
+
+With a seed stream, the initial seed plus all seed changes must account
+for every stable or skipped sample. The first stable grid serves as the
+baseline. Only later stable grids produce changes or repeats. A final
+seed read can follow the last wake by up to `max_seed_poll_ms`. The swipe
+report ignores such trailing events beyond `duration_ms`. Skipped samples
+are a capture total. Their individual times are unknown.
+
 The report keeps initial delay, gaps between changed samples, the interval
 up to release and entirely unchanged swipes separate. Each interval over
 25 ms includes repeated samples, damage callbacks, sent moves and overlap
@@ -80,8 +115,9 @@ separately. The first changed grid may reflect an unrelated animation.
 
 `across_release` reports the whole interval from the last changed grid
 during the drag to the next change after lift-off. It is null without both
-endpoints, if the next action intervenes, or when there is no change within
-130 ms after release. The interval overlaps the held-touch measurement.
+endpoints or if a change lands exactly at release. The next change must
+be at most 130 ms later, within the recording and strictly before the
+next non-wait action. The interval overlaps the held-touch measurement.
 Never add them together. A gap across first presentation also needs the
 app's launch and drag signposts to distinguish startup from scrolling.
 
@@ -105,7 +141,11 @@ launch. This only affects the selected boot. It leaves caches, accessibility
 settings and task priorities alone. Cache isolation for a cold run is a
 separate operation.
 
-The last output line reports elapsed time through bootstatus. A returned
+The last output line reports monotonic seconds through bootstatus. A
+bootstatus timeout produces no successful timing record. A widget request
+timeout can still leave a valid boot time with a null PID. `early_request`
+records the selected mode. A null `widget_request_ms` means no request
+was sent. A returned
 PID alone cannot establish an earlier start. In the simulator log, compare
 the time of the chronod spawn against SpringBoard's first synchronous
 widget request and the first extension list. Check the extension count

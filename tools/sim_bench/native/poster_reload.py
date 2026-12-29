@@ -22,6 +22,8 @@ def analyze(events, bundle=PRIDE):
     unmatched = 0
     last = None
     for event in events:
+        if not isinstance(event, dict):
+            raise ValueError("expected a unified log object")
         if Path(event.get("processImagePath", "")).name != "PosterBoard":
             continue
         match = OPERATION.search(event.get("eventMessage", ""))
@@ -32,18 +34,21 @@ def analyze(events, bundle=PRIDE):
         if when.tzinfo is None or (last is not None and when < last):
             raise ValueError("expected ordered events with time zones")
         last = when
-        key = event["processID"], match[1]
+        pid, pointer = event.get("processID"), int(match[1], 16)
+        if type(pid) is not int or pid <= 0 or not pointer:
+            raise ValueError("invalid PosterBoard PID or operation address")
+        key = pid, pointer
         if match[3].startswith("Starting"):
             if key in active:
                 raise ValueError("repeated start for the same live operation")
-            overlaps += int(any(pid == key[0] for pid, _ in active))
+            overlaps += int(any(owner == pid for owner, _ in active))
             active[key] = when
             continue
         start = active.pop(key, None)
         if start is None:
             unmatched += 1
             continue
-        tasks.append(dict(pid=key[0], start=start.isoformat(), end=when.isoformat(),
+        tasks.append(dict(pid=pid, start=start.isoformat(), end=when.isoformat(),
                           duration_ms=round((when - start).total_seconds() * 1000, 3),
                           success=match[3] == "Finished SUCCESSFULLY"))
     # Reload failure does not identify a crash. Check the extension's IPS report separately.

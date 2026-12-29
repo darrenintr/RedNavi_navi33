@@ -27,6 +27,12 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(row["damage_max_ms"], 219)
         self.assertEqual(row["damage_gaps"], 3)
 
+    def test_exact_first_and_last_sample(self):
+        self.lines[0] = self.lines[0].replace("00.400", "00.100")
+        self.lcd["damage"] = self.lcd["fingerprint"] = dict(n=2, events_ms=[100, 500])
+        row, = measure(self.lcd, self.lines)["snapshots"]
+        self.assertEqual((row["start_ms"], row["fingerprint_max_ms"]), (100, 400))
+
     def test_incomplete_evidence(self):
         for changes in (dict(surface_swaps=1), dict(truncated=True),
                         dict(damage=dict(n=1, events_ms=[420])),

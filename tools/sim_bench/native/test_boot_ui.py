@@ -41,6 +41,20 @@ class BootTests(unittest.TestCase):
             b.SIMCTL + ["bootstatus", UDID],
         ])
 
+    @patch("boot_ui.time")
+    @patch("boot_ui.subprocess.run")
+    @patch("boot_ui.subprocess.check_output")
+    def test_control_time_and_bootstatus_timeout(self, inventory, run, clock):
+        inventory.side_effect = [devices(), devices("Booted"), devices()]
+        clock.monotonic.side_effect = [100, 102.3456, 200]
+        self.assertEqual(b.boot(UDID), dict(udid=UDID, bootstatus_s=2.346,
+                                           early_request=False, widget_request_ms=None,
+                                           chronod_pid=None))
+        run.side_effect = [None, None, subprocess.TimeoutExpired("bootstatus", 120)]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            b.boot(UDID)
+        run.assert_called_with(b.SIMCTL + ["bootstatus", UDID], check=True, timeout=120)
+
     @patch("boot_ui.subprocess.run")
     def test_service_unavailable(self, run):
         run.side_effect = [subprocess.CompletedProcess([], 1, "123"),
