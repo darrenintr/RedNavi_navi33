@@ -12,9 +12,11 @@ inline uint64_t convertPair(uint64_t word) { return convert(word); }
 template<>
 inline uint64_t convertPair<nullptr>(uint64_t word) { return word; }
 
+enum class HorizontalSampling { packed, fractional, half };
+
 // The copy paths supply whole, aligned WC lines. The unscaled instantiations
 // use one 64-bit source load per store and have no resampling arithmetic.
-template<uint64_t (*convert)(uint64_t) = nullptr, bool scaleX = false>
+template<uint64_t (*convert)(uint64_t) = nullptr, HorizontalSampling sample = HorizontalSampling::packed>
 inline void streamLines(uint8_t *dst, const uint8_t *src, size_t bytes, uint64_t step = 0) {
     uint64_t *out = reinterpret_cast<uint64_t *>(dst);
     uint64_t pos = 0;
@@ -24,12 +26,20 @@ inline void streamLines(uint8_t *dst, const uint8_t *src, size_t bytes, uint64_t
 #endif
         for (unsigned j = 0; j < 8; ++j) {
             uint64_t word;
-            if constexpr (scaleX) {
+            if constexpr (sample == HorizontalSampling::fractional) {
                 uint32_t lo, hi;
                 __builtin_memcpy(&lo, src + (pos >> 32) * 4, sizeof(lo));
                 pos += step;
                 __builtin_memcpy(&hi, src + (pos >> 32) * 4, sizeof(hi));
                 pos += step;
+                word = lo | (static_cast<uint64_t>(hi) << 32);
+            } else if constexpr (sample == HorizontalSampling::half) {
+                // floor(2*x) selects even pixels. Each 64-byte output
+                // line samples 128 bytes of the source row at fixed offsets.
+                uint32_t lo, hi;
+                const uint8_t *pair = src + 2 * i + 16 * j;
+                __builtin_memcpy(&lo, pair, sizeof(lo));
+                __builtin_memcpy(&hi, pair + 8, sizeof(hi));
                 word = lo | (static_cast<uint64_t>(hi) << 32);
             } else {
                 __builtin_memcpy(&word, src + i + 8 * j, sizeof(word));
@@ -152,7 +162,9 @@ inline void streamThreeHalves(uint8_t *dst, const uint8_t *src, size_t srcWidth,
 template<uint64_t (*convert)(uint64_t), bool shareRows = false>
 inline void streamScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                              size_t width, size_t height, size_t srcWidth, size_t srcHeight,
-                             bool threeHalves) {
+                             bool specialize) {
+    const bool threeHalves = specialize && srcWidth * 3 == width * 2;
+    const bool half = specialize && srcWidth == width * 2;
     // For exact 3:2 on both axes, rows AB become AAB. On converted
     // images compute row A once and stream the same registers into two
     // aligned WC rows. Never use one destination row as a source.
@@ -172,7 +184,8 @@ inline void streamScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, 
         const uint8_t *row = src + (y * srcHeight / height) * srcPitch;
         if (threeHalves) streamThreeHalves<convert>(dst + y * dstPitch, row, srcWidth);
         else if (srcWidth == width) streamLines<convert>(dst + y * dstPitch, row, width * 4);
-        else streamLines<convert, true>(dst + y * dstPitch, row, width * 4, step);
+        else if (half) streamLines<convert, HorizontalSampling::half>(dst + y * dstPitch, row, width * 4);
+        else streamLines<convert, HorizontalSampling::fractional>(dst + y * dstPitch, row, width * 4, step);
     }
 }
 
@@ -184,13 +197,12 @@ inline bool copyScaledRows(uint8_t *dst, size_t dstPitch, const uint8_t *src, si
         ((reinterpret_cast<uintptr_t>(dst) | dstPitch | (width * 4)) & 63u) ||
         dstPitch < width * 4 || srcPitch < srcWidth * 4 ||
         dstPitch > SIZE_MAX / height || srcPitch > SIZE_MAX / srcHeight) return false;
-    const bool ratio = specialize && srcWidth * 3 == width * 2;
     if (!convert)
-        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
+        streamScaledRows<nullptr>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     else if (usePext)
-        streamScaledRows<packArgb2101010Pext, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
+        streamScaledRows<packArgb2101010Pext, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     else
-        streamScaledRows<packArgb2101010Pair, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, ratio);
+        streamScaledRows<packArgb2101010Pair, true>(dst, dstPitch, src, srcPitch, width, height, srcWidth, srcHeight, specialize);
     return true;
 }
 #endif

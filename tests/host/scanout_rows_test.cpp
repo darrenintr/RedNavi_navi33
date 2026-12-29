@@ -55,7 +55,9 @@ static void checkScaling() {
     constexpr Size sizes[] = {{1, 1, 16, 13}, {32, 7, 32, 13}, {81, 15, 48, 7}, {37, 11, 96, 13},
                               {64, 15, 96, 1}, {39, 13, 16, 13}, {17, 1, 96, 5},
                               {32, 2, 48, 3}, {64, 8, 96, 12}, {32, 8, 48, 11}, {64, 8, 96, 13},
-                              {63, 8, 96, 12}, {65, 8, 96, 12}};
+                              {63, 8, 96, 12}, {65, 8, 96, 12},
+                              {32, 2, 16, 1}, {64, 13, 32, 13}, {64, 13, 32, 8},
+                              {64, 5, 32, 13}, {63, 13, 32, 8}, {65, 13, 32, 8}};
     for (auto size : sizes) for (unsigned pass = 0; pass < (havePext ? 3u : 2u); ++pass) {
         const auto [sw, sh, w, h] = size;
         std::memset(expected, 0xcc, sizeof(expected));
@@ -65,10 +67,13 @@ static void checkScaling() {
             if (pass) px = packArgb2101010ToBgra8(px);
             std::memcpy(expected + y * dp + x * 4, &px, 4);
         }
-        std::memset(dst, 0xcc, sizeof(dst));
-        assert(copyScaledRows(dst, dp, src + 3, sp, w, h, sw, sh, pass != 0, pass == 2));
-        __asm__ volatile("sfence" ::: "memory");
-        assert(!std::memcmp(dst, expected, sizeof(dst)));
+        const bool specializationModes[] = {false, true};
+        for (bool specialize : specializationModes) {
+            std::memset(dst, 0xcc, sizeof(dst));
+            assert(copyScaledRows(dst, dp, src + 3, sp, w, h, sw, sh, pass != 0, pass == 2, specialize));
+            __asm__ volatile("sfence" ::: "memory");
+            assert(!std::memcmp(dst, expected, sizeof(dst)));
+        }
         std::memset(dst, 0xcc, sizeof(dst));
         scaleRowsFallback(dst, dp, src + 3, sp, w, h, sw, sh, pass != 0);
         assert(!std::memcmp(dst, expected, sizeof(dst)));
