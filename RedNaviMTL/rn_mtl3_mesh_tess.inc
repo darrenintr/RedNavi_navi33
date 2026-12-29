@@ -118,47 +118,9 @@ static NSString *rn_bind_unified_set0(rn_vk *vk, rn_vk_render_batch *batch,
             aip += cnt;
             continue;
         }
-        uint32_t bMask = 0, byMask = 0, aMask = 0;
-        rn_tex_mask tMask = 0;
-        uint16_t sMask = 0;
-        RedNaviMTLBuffer *const *bArr = NULL;
-        const uint64_t *oArr = NULL;
-        const void *const *byArr = NULL;
-        const uint32_t *blArr = NULL;
-        RedNaviMTLTexture *const *tArr = NULL;
-        RedNaviMTLSamplerState *const *sArr = NULL;
-        RedNaviMTLAccelerationStructure *const *aArr = NULL;
-        const BOOL *hlArr = NULL;
-        const float *lminArr = NULL, *lmaxArr = NULL;
-        if (stageTag == 0 || stageTag == 1) {
-            bMask = d->bufMask[stageTag]; byMask = d->bytesMask[stageTag];
-            tMask = d->texMask[stageTag]; sMask = d->sampMask[stageTag];
-            aMask = d->accelMask[stageTag];
-            bArr = d->bufs[stageTag]; oArr = d->offs[stageTag];
-            byArr = d->bytesPtr[stageTag]; blArr = d->bytesLen[stageTag];
-            tArr = d->texs[stageTag]; sArr = d->samps[stageTag];
-            aArr = d->accels[stageTag];
-            hlArr = d->hasSampLod[stageTag]; lminArr = d->sampLodMin[stageTag]; lmaxArr = d->sampLodMax[stageTag];
-        } else if (d->meshState && (stageTag == 2 || stageTag == 3)) {
-            const unsigned mi = stageTag - 2u;
-            RNMeshStageState *ms = d->meshState;
-            bMask = ms->bufMask[mi]; byMask = ms->bytesMask[mi];
-            tMask = ms->texMask[mi]; sMask = ms->sampMask[mi];
-            aMask = ms->accelMask[mi];
-            bArr = ms->bufs[mi]; oArr = ms->offs[mi];
-            byArr = ms->bytesPtr[mi]; blArr = ms->bytesLen[mi];
-            tArr = ms->texs[mi]; sArr = ms->samps[mi];
-            aArr = ms->accels[mi];
-            hlArr = ms->hasSampLod[mi]; lminArr = ms->sampLodMin[mi]; lmaxArr = ms->sampLodMax[mi];
-        }
-        unsigned oneKind = rawKind, oneMi = slot, oneCnt = cnt;
-        NSString *why = rn_bind_args(vk, batch, 1, &oneKind, &oneMi, &oneCnt,
-            bMask, byMask, tMask, sMask, aMask,
-            (RedNaviMTLBuffer *__unsafe_unretained *)bArr, oArr, byArr, blArr,
-            (RedNaviMTLTexture *__unsafe_unretained *)tArr,
-            (RedNaviMTLSamplerState *__unsafe_unretained *)sArr,
-            (id __unsafe_unretained const *)aArr,
-            hlArr, lminArr, lmaxArr, &outArgs[aip], temps, NULL, NULL);
+        const RNStageBindings bindings = rn_draw_bindings(d, stageTag);
+        NSString *why = rn_bind_args(vk, batch, 1, &rawKind, &slot, &cnt, &bindings,
+                                     &outArgs[aip], temps, NULL, NULL, NO);
         if (why) return why;
         aip += cnt;
     }
@@ -465,6 +427,30 @@ static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDe
     return p;
 }
 
+// Patch and control-point indices are independent. Both are optional for
+// non-indexed draws, which otherwise record the same tessellation state.
+static void rn_record_patch_buffers(RedNaviMTLRenderCommandEncoder *_Nonnull encoder, RNDraw *_Nonnull draw,
+                                    NSUInteger points, id<MTLBuffer> _Nullable patches, NSUInteger patchOffset,
+                                    id<MTLBuffer> _Nullable controls, NSUInteger controlOffset) {
+    draw->isTess = YES;
+    draw->patchControlPoints = (uint8_t)MIN(points, 32u);
+    draw->tessFactorBuf = encoder->tessFactorBuf;
+    draw->tessFactorOff = encoder->tessFactorOff;
+    draw->tessFactorStride = encoder->tessFactorStride;
+    draw->tessFactorScale = encoder->tessFactorScale;
+    if ([patches isKindOfClass:[RedNaviMTLBuffer class]]) {
+        draw->patchIndexBuf = (RedNaviMTLBuffer *)patches;
+        draw->patchIndexOff = patchOffset;
+        draw->patchIndexBound = 1;
+        rn_pass_retain(encoder->pass, patches);
+    }
+    if ([controls isKindOfClass:[RedNaviMTLBuffer class]]) {
+        draw->ctrlPtIndexBuf = (RedNaviMTLBuffer *)controls;
+        draw->ctrlPtIndexOff = controlOffset;
+        rn_pass_retain(encoder->pass, controls);
+    }
+}
+
 @implementation RedNaviMTLRenderCommandEncoder (RNMeshAndTessellation)
 - (RNMeshStageState *)ensureMeshState {
     if (!meshState) meshState = [RNMeshStageState new];
@@ -482,47 +468,18 @@ static id rn_mesh_pso_from_descriptor(id<MTLDevice> dev, MTLMeshRenderPipelineDe
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount
    patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
       instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
-    if (!pso || !patchCount || !instanceCount) return;
-    RNDraw *d = [self captureDrawState];
-    if (!d) return;
-    d->isTess = YES;
-    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
-    d->vertexStart = (unsigned)patchStart;
-    d->vertexCount = (unsigned)patchCount;
-    d->instanceCount = (unsigned)instanceCount;
-    d->baseInstance = (unsigned)baseInstance;
-    d->tessFactorBuf = tessFactorBuf;
-    d->tessFactorOff = tessFactorOff;
-    d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale;
-    if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
-        d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
-        d->patchIndexBound = 1u;
-        rn_pass_retain(pass, patchIndexBuffer);
-    }
+    [self drawIndexedPatches:numberOfPatchControlPoints patchStart:patchStart patchCount:patchCount
+            patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
+     controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+               instanceCount:instanceCount baseInstance:baseInstance];
 }
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
 patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer
 indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (!pso || ![indirectBuffer isKindOfClass:[RedNaviMTLBuffer class]]) return;
-    RNDraw *d = [self captureDrawState];
-    if (!d) return;
-    d->isTess = YES;
-    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
-    d->indirect = (RedNaviMTLBuffer *)indirectBuffer;
-    d->indirectOffset = indirectBufferOffset;
-    d->tessFactorBuf = tessFactorBuf;
-    d->tessFactorOff = tessFactorOff;
-    d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale;
-    rn_pass_retain(pass, indirectBuffer);
-    if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
-        d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
-        d->patchIndexBound = 1u;
-        rn_pass_retain(pass, patchIndexBuffer);
-    }
+    [self drawIndexedPatches:numberOfPatchControlPoints
+            patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset
+     controlPointIndexBuffer:nil controlPointIndexBufferOffset:0
+              indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount
           patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -531,27 +488,12 @@ indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (!pso || !patchCount || !instanceCount) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
-    d->isTess = YES;
-    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->vertexStart = (unsigned)patchStart;
     d->vertexCount = (unsigned)patchCount;
     d->instanceCount = (unsigned)instanceCount;
     d->baseInstance = (unsigned)baseInstance;
-    d->tessFactorBuf = tessFactorBuf;
-    d->tessFactorOff = tessFactorOff;
-    d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale;
-    if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
-        d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
-        d->patchIndexBound = 1u;
-        rn_pass_retain(pass, patchIndexBuffer);
-    }
-    if ([controlPointIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->ctrlPtIndexBuf = (RedNaviMTLBuffer *)controlPointIndexBuffer;
-        d->ctrlPtIndexOff = (uint64_t)controlPointIndexBufferOffset;
-        rn_pass_retain(pass, controlPointIndexBuffer);
-    }
+    rn_record_patch_buffers(self, d, numberOfPatchControlPoints, patchIndexBuffer, patchIndexBufferOffset,
+                            controlPointIndexBuffer, controlPointIndexBufferOffset);
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
@@ -560,26 +502,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     if (!pso || ![indirectBuffer isKindOfClass:[RedNaviMTLBuffer class]]) return;
     RNDraw *d = [self captureDrawState];
     if (!d) return;
-    d->isTess = YES;
-    d->patchControlPoints = (uint8_t)(numberOfPatchControlPoints <= 32 ? numberOfPatchControlPoints : 32);
     d->indirect = (RedNaviMTLBuffer *)indirectBuffer;
     d->indirectOffset = indirectBufferOffset;
-    d->tessFactorBuf = tessFactorBuf;
-    d->tessFactorOff = tessFactorOff;
-    d->tessFactorStride = tessFactorStride;
-    d->tessFactorScale = tessFactorScale;
     rn_pass_retain(pass, indirectBuffer);
-    if ([patchIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->patchIndexBuf = (RedNaviMTLBuffer *)patchIndexBuffer;
-        d->patchIndexOff = (uint64_t)patchIndexBufferOffset;
-        d->patchIndexBound = 1u;
-        rn_pass_retain(pass, patchIndexBuffer);
-    }
-    if ([controlPointIndexBuffer isKindOfClass:[RedNaviMTLBuffer class]]) {
-        d->ctrlPtIndexBuf = (RedNaviMTLBuffer *)controlPointIndexBuffer;
-        d->ctrlPtIndexOff = (uint64_t)controlPointIndexBufferOffset;
-        rn_pass_retain(pass, controlPointIndexBuffer);
-    }
+    rn_record_patch_buffers(self, d, numberOfPatchControlPoints, patchIndexBuffer, patchIndexBufferOffset,
+                            controlPointIndexBuffer, controlPointIndexBufferOffset);
 }
 - (void)bindMeshStageBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i slot:(unsigned)s {
     if (i >= RN_MTL_MAX_BUFFERS) return;
@@ -637,7 +564,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     if (index < RN_MTL_MAX_THREADGROUP) [self ensureMeshState]->objTgLen[index] = (uint32_t)length;
 }
 - (void)setObjectVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {
-    id<MTLBuffer> buf = [t isKindOfClass:[RedNaviMTLVisibleFunctionTable class]] ? ((RedNaviMTLVisibleFunctionTable *)t)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_visible_table_buffer(t);
     if (t) rn_pass_retain(pass, t);
     [self bindMeshStageBuffer:buf offset:0 index:i slot:0];
 }
@@ -645,7 +572,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     for (NSUInteger i = 0; i < r.length; i++) [self setObjectVisibleFunctionTable:(t ? t[i] : nil) atBufferIndex:r.location + i];
 }
 - (void)setObjectIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)i {
-    id<MTLBuffer> buf = [t isKindOfClass:[RedNaviMTLIntersectionFunctionTable class]] ? ((RedNaviMTLIntersectionFunctionTable *)t)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_intersection_table_buffer(t);
     if (t) rn_pass_retain(pass, t);
     [self bindMeshStageBuffer:buf offset:0 index:i slot:0];
 }
@@ -698,7 +625,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     for (NSUInteger i = 0; i < r.length; i++) [self setMeshSamplerState:(s ? s[i] : nil) lodMinClamp:(lo ? lo[i] : 0.0f) lodMaxClamp:(hi ? hi[i] : 1000.0f) atIndex:r.location + i];
 }
 - (void)setMeshVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {
-    id<MTLBuffer> buf = [t isKindOfClass:[RedNaviMTLVisibleFunctionTable class]] ? ((RedNaviMTLVisibleFunctionTable *)t)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_visible_table_buffer(t);
     if (t) rn_pass_retain(pass, t);
     [self bindMeshStageBuffer:buf offset:0 index:i slot:1];
 }
@@ -706,7 +633,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirect
     for (NSUInteger i = 0; i < r.length; i++) [self setMeshVisibleFunctionTable:(t ? t[i] : nil) atBufferIndex:r.location + i];
 }
 - (void)setMeshIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)i {
-    id<MTLBuffer> buf = [t isKindOfClass:[RedNaviMTLIntersectionFunctionTable class]] ? ((RedNaviMTLIntersectionFunctionTable *)t)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_intersection_table_buffer(t);
     if (t) rn_pass_retain(pass, t);
     [self bindMeshStageBuffer:buf offset:0 index:i slot:1];
 }

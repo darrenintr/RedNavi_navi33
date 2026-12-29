@@ -17,19 +17,32 @@ static int pipe_test_dladdr(const void *addr, Dl_info *info) {
 }
 static kern_return_t pipe_test_io(io_connect_t, uint32_t, const void *, size_t, void *, size_t *);
 static int pipe_test_copy(rn_vk_render_batch *, rn_vk_image *, uint32_t, int);
+// A distinct batch token exercises the real binding cache without an ICD.
+static unsigned testUploadCount;
+static int test_batch_upload(rn_vk_render_batch *batch, const void *src, size_t len, size_t align,
+                             rn_vk_buffer **buffer, uint64_t *offset) {
+    if (batch != (rn_vk_render_batch *)&testUploadCount)
+        return rn_vk_render_batch_upload(batch, src, len, align, buffer, offset);
+    assert(align == 16 && src);
+    *buffer = (rn_vk_buffer *)src;
+    *offset = 16u * ++testUploadCount;
+    return 1;
+}
+#define rn_vk_render_batch_upload test_batch_upload
 #define dladdr pipe_test_dladdr
 #define IOConnectCallStructMethod pipe_test_io
 #define rn_vk_render_batch_scanout_ex pipe_test_copy
 #define IOSurfaceLock rn_test_surface_lock
 #define IOSurfaceUnlock rn_test_surface_unlock
 #import "../../RedNaviMTL/compute.m"
+#undef rn_vk_render_batch_upload
 #undef dladdr
 #undef IOConnectCallStructMethod
 #undef rn_vk_render_batch_scanout_ex
 #undef IOSurfaceLock
 #undef IOSurfaceUnlock
 #import <CoreVideo/CoreVideo.h>
-#include "rn_vk_video.h"
+#include "rn_cm_video_format.h"
 #include "rn_vk_video_encode.h"
 #include "metal_hazard_graph.h"
 #include "metal_swiftshader_guard.h"
@@ -2655,6 +2668,30 @@ static rn_vk *rn_test_stub_vk_opener(void) {
     return NULL;
 }
 
+static void test_video_format_config(void) {
+    rn_vk_video_codec_t codec;
+    assert(rn_cm_codec('hev1', &codec) && codec == RN_VDEC_HEVC);
+    assert(!rn_cm_codec('none', &codec));
+    NSData *sps = [NSData dataWithBytes:"\x67" length:1];
+    NSData *pps = [NSData dataWithBytes:"\x68" length:1];
+    const uint8_t avcc[] = {1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68};
+    assert(!rn_cm_avcc(@[sps], @[], 0xff));
+    assert([rn_cm_avcc(@[sps], @[pps], 0xff) isEqualToData:[NSData dataWithBytes:avcc length:sizeof(avcc)]]);
+
+    NSMutableArray<NSData *> *sets[3] = {};
+    for (uint8_t i = 0; i < 3; i++) {
+        uint8_t type = (32 + i) << 1;
+        sets[i] = [NSMutableArray arrayWithObject:[NSData dataWithBytes:&type length:1]];
+    }
+    NSData *bridge = rn_cm_hvcc(sets, 0xfd, RNVideoToolbox);
+    NSData *extension = rn_cm_hvcc(sets, 0xfd, RNMediaExtension);
+    const uint8_t *vt = bridge.bytes, *me = extension.bytes;
+    assert(bridge.length == 41 && extension.length == 41);
+    assert(vt[13] == 0xf0 && vt[15] == 0xfc && vt[16] == 0xfd && vt[17] == 0xf8 && vt[18] == 0xf8);
+    for (unsigned i = 0; i < 41; i++) assert(me[i] == (i >= 13 && i <= 18 ? 0 : vt[i]));
+    assert(vt[21] == 0xfd && vt[22] == 3 && vt[23] == 0xa0 && vt[29] == 0xa1 && vt[35] == 0xa2);
+}
+
 static void test_vt_bridge_lazy_policy(void) {
     // 1. Vulkan video codec op bitmask -> RN_VDEC_MASK_* mapping.
     assert(rn_vt_codec_mask_from_vk_ops(0) == 0);
@@ -3064,6 +3101,63 @@ static size_t rn_test_desc_spv(uint32_t *w, BOOL arrayA, BOOL scalarB, BOOL runt
     return n * 4;
 }
 
+static void test_stage_bindings(void) {
+    rn_vk_render_batch *batch = (rn_vk_render_batch *)&testUploadCount;
+    RNUploadCache cache = {0};
+    rn_vk_arg args[RN_VK_MAX_BINDINGS] = {0};
+    RNDispatch *dispatch = [RNDispatch new];
+    dispatch->bytesAt[5] = [NSMutableData dataWithLength:129];
+    const void *src = dispatch->bytesAt[5].bytes;
+    const unsigned kind = RN_VK_BUFFER, index = 5;
+    rn_vk_push_slot slot = {.slot_index = index};
+    testUploadCount = 0;
+    // Large constants bypass the cache. Raw setBytes takes precedence over NSData.
+    for (int i = 0; i < 2; i++)
+        assert(!rn_bind_push_slot_compute_args(NULL, batch, 1, &slot, dispatch, args, nil, &cache));
+    assert(testUploadCount == 2 && args[0].range == 129);
+    dispatch->bytesPtr[index] = src;
+    for (unsigned i = 0; i < 9; i++) {
+        dispatch->bytesLen[index] = 128 - i;
+        assert(!rn_bind_push_slot_compute_args(NULL, batch, 1, &slot, dispatch, args, nil, &cache));
+        assert(args[0].push_local && args[0].range == 128 - i && args[0].offset == 16 * (3 + i));
+    }
+    // A descriptor reuses the cached slice, clears push state and sees eviction of the oldest entry.
+    dispatch->hasMasks = YES;
+    dispatch->bytesMask = 1u << index;
+    for (unsigned len = 127; len <= 128; len++) {
+        dispatch->bytesLen[index] = len;
+        assert(!rn_bind_dispatch_args(NULL, batch, dispatch, NULL, 1, &kind, &index, NULL, args, nil, &cache));
+        assert(!args[0].push_local && args[0].range == len && args[0].offset == (len == 127 ? 64 : 192));
+    }
+    dispatch->bytesLen[index] = 0;
+    assert(!rn_bind_dispatch_args(NULL, batch, dispatch, NULL, 1, &kind, &index, NULL, args, nil, &cache));
+    assert(args[0].range == 1 && !args[0].push_local);
+    assert(!rn_bind_push_slot_compute_args(NULL, batch, 1, &slot, dispatch, args, nil, &cache));
+    assert(args[0].range == 0 && args[0].push_local && testUploadCount == 13);
+
+    RNDraw draw = {0};
+    RNMeshStageState *mesh = [RNMeshStageState new];
+    draw.meshState = mesh;
+    rn_vk_push_slot slots[5];
+    for (unsigned i = 0; i < 5; i++) {
+        slots[i] = (rn_vk_push_slot){.stage = i, .slot_index = index};
+        if (i < 2) {
+            draw.bytesMask[i] = mesh->bytesMask[i] = 1u << index;
+            draw.bytesPtr[i][index] = mesh->bytesPtr[i][index] = src;
+            draw.bytesLen[i][index] = i + 1;
+            mesh->bytesLen[i][index] = i + 3;
+        }
+    }
+    memset(args, 0xff, sizeof(args));
+    assert(!rn_bind_push_slot_render_args(NULL, batch, 5, slots, &draw, args, nil, &cache));
+    for (unsigned i = 0; i < 4; i++)
+        assert(args[i].push_local && args[i].range == i + 1 && args[i].buffer == src && !args[i].image);
+    assert(!args[4].buffer && !args[4].range && !args[4].push_local);
+    draw.meshState = nil;
+    assert(!rn_bind_push_slot_render_args(NULL, batch, 1, &slots[2], &draw, args, nil, &cache));
+    assert(!args[0].buffer && !args[0].offset && !args[0].push_local);
+}
+
 static void test_render_constants(void) {
     __weak RedNaviMTLRenderPipelineState *observed;
     RNRenderPass *pass = [RNRenderPass new];
@@ -3110,9 +3204,9 @@ static void test_render_constants(void) {
             rn_vk_arg arg = {0};
             // Only the pointer identity is consumed by this synthetic binding.
             rn_vk_buffer *token = (rn_vk_buffer *)(void *)&data[st];
+            const RNStageBindings bindings = {0};
             NSString *why = rn_bind_args(NULL, NULL, n, p->kind[st], p->mi[st], p->count[st],
-                0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                &arg, nil, token, NULL);
+                                         &bindings, &arg, nil, token, NULL, NO);
             assert(!why && arg.buffer == token && !arg.offset);
         }
         rn_clear_pso_caches();
@@ -3786,10 +3880,15 @@ static void test_sparse_draw_copy(void) {
     src = (RNDraw){.hasMasks = YES};
     rn_copy_draw(&dst, &src);
     assert(!dst.bufMask[0] && !dst.texMask[1] && !dst.vstrideMask && !dst.barrierBefore);
+    // Unused entries still contain the 0xa5 poison above. Even retaining one
+    // as an Objective-C texture would crash before a batch could be opened.
+    RNRenderPass *pass = [RNRenderPass new];
+    *rn_pass_append_draw(pass) = dst;
+    rn_prewarm_display_scan((rn_vk *)(void *)&dst, @[pass], 0);
     src.hasMasks = NO;
     src.texs[1][17] = tex;
     rn_copy_draw(&dst, &src);
-    assert(dst.texs[1][17] == tex);
+    assert(dst.texs[1][17] == tex && (rn_draw_texture_mask(&dst, 1) & RN_TM_BIT(17)));
 }
 
 static void test_parallel_render_encoder(void) {
@@ -9499,6 +9598,19 @@ static void test_metal3_full_features(void) {
     const uint32_t *iw = [ift tableWords];
     assert(iw[0] == 1u && iw[1] == 3u && iw[2] == 1u && iw[3] == 0u && iw[4] == 3u);
 
+    assert(vft.allocatedSize == 6 * sizeof(uint32_t));
+    assert(ift.allocatedSize == (5 + 2 * RN_MTL_MAX_BUFFERS) * sizeof(uint32_t));
+    assert(![vft isKindOfClass:[RedNaviMTLIntersectionFunctionTable class]]);
+    assert(![ift isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]);
+    assert([vft conformsToProtocol:@protocol(MTLVisibleFunctionTable)]);
+    assert([ift conformsToProtocol:@protocol(MTLIntersectionFunctionTable)]);
+    id<MTLFunctionHandle> __unsafe_unretained emptyHandles[2] = {nil, nil};
+    [vft setFunctions:emptyHandles withRange:NSMakeRange(1, 2)];
+    [ift setFunction:h0 atIndex:3]; // must not overwrite the first buffer address
+    assert(vw[3] == 0 && iw[5] == 0 && iw[6] == 0);
+    [ift makeAliasable];
+    assert(ift.isAliasable && !vft.isAliasable);
+
     // 2. Ray Tracing Acceleration Structures & Descriptor Translation
     MTLAccelerationStructureTriangleGeometryDescriptor *tri = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     tri.triangleCount = 12;
@@ -9924,6 +10036,23 @@ static void test_merged_mtl3_bugfix_regressions(void) {
         [enc1 setTessellationFactorScale:0.0f];
         [enc1 drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
         assert(pass1->drawCount == 2 && pass1->draws[1].tessFactorScale == 0.0f);
+        RedNaviMTLBuffer *patches = [RedNaviMTLBuffer new], *controls = [RedNaviMTLBuffer new];
+        RedNaviMTLBuffer *args = [RedNaviMTLBuffer new];
+        [enc1 setTessellationFactorBuffer:(id)patches offset:8 instanceStride:16];
+        [enc1 drawIndexedPatches:40 patchStart:2 patchCount:4 patchIndexBuffer:(id)patches patchIndexBufferOffset:32
+            controlPointIndexBuffer:(id)controls controlPointIndexBufferOffset:64 instanceCount:5 baseInstance:6];
+        [enc1 drawPatches:3 patchIndexBuffer:(id)patches patchIndexBufferOffset:16 indirectBuffer:(id)args indirectBufferOffset:48];
+        [enc1 drawIndexedPatches:4 patchIndexBuffer:nil patchIndexBufferOffset:0 controlPointIndexBuffer:(id)controls
+            controlPointIndexBufferOffset:8 indirectBuffer:(id)args indirectBufferOffset:24];
+        assert(pass1->drawCount == 5);
+        const RNDraw *patch = &pass1->draws[2], *indirect = patch + 1, *indexed = indirect + 1;
+        assert(patch->isTess && patch->patchControlPoints == 32 && patch->vertexStart == 2 && patch->vertexCount == 4);
+        assert(patch->patchIndexBound && patch->patchIndexOff == 32 && patch->ctrlPtIndexOff == 64);
+        assert(patch->instanceCount == 5 && patch->baseInstance == 6 && !patch->indirect);
+        assert(indirect->indirect == args && indirect->indirectOffset == 48 && !indirect->ctrlPtIndexBuf);
+        assert(indirect->tessFactorBuf == patches && indirect->tessFactorOff == 8 && indirect->tessFactorStride == 16);
+        assert(!indexed->patchIndexBound && indexed->ctrlPtIndexBuf == controls && indexed->ctrlPtIndexOff == 8);
+        assert(indexed->indirect == args && indexed->indirectOffset == 24);
         pass1->draws[0].requiresIndirectFirstInstance = YES;
         pass1 = nil; // returns draw array to g_drawPool
 
@@ -10748,9 +10877,11 @@ int main(int argc, char **argv, char **envp) {
         test_display_role_and_quarantine_ledger();
         test_blit_overlap_and_alignment();
         test_default_library_and_gl_carrier_errors();
+        test_video_format_config();
         test_vt_bridge_lazy_policy();
         test_iosurface_alive_probe();
         test_pso_cache_keys_and_lru();
+        test_stage_bindings();
         test_render_constants();
         test_descriptor_array_reflection();
         test_slot_ranges();

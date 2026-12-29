@@ -107,53 +107,19 @@ static rn_vk_accel_struct *rn_accel_vk_handle(id obj) {
 - (NSUInteger)tableWordCount;
 @end
 
+static inline id<MTLBuffer> _Nullable rn_intersection_table_buffer(id _Nullable table) {
+    return [table isKindOfClass:[RedNaviMTLIntersectionFunctionTable class]] ? (id<MTLBuffer>)((RedNaviMTLIntersectionFunctionTable *)table)->backingBuffer : nil;
+}
+
 @implementation RedNaviMTLIntersectionFunctionTable
 + (void)load {
     class_addProtocol(self, @protocol(MTLIntersectionFunctionTable));
     class_addProtocol(self, @protocol(MTLResource));
 }
-- (instancetype)initWithDevice:(id<MTLDevice>)d functionCount:(NSUInteger)count {
-    if (count > (UINT32_MAX - 2u) / 4u) return nil;
-    if (!(self = [super init])) return nil;
-    dev = d;
-    functionCount = count;
-    lock = OS_UNFAIR_LOCK_INIT;
-    const NSUInteger wordCount = 2 + count + RN_MTL_MAX_BUFFERS * 2u;
-    NSUInteger byteLen = wordCount * sizeof(uint32_t);
-    if (byteLen < 16) byteLen = 16;
-    rn_vk *vk = rn_vk_shared();
-    if (vk) {
-        backingBuffer = [[RedNaviMTLBuffer alloc] initWithDevice:d length:byteLen options:MTLResourceStorageModeShared];
-        if (!backingBuffer) return nil;
-        uint32_t *w = (uint32_t *)backingBuffer.contents;
-        if (w) {
-            memset(w, 0, byteLen);
-            w[0] = 1u;
-            w[1] = (uint32_t)count;
-        }
-        heapTableId = rn_vk_heap_register_func_table(vk, backingBuffer->b);
-    } else {
-        hostWords = [NSMutableData dataWithLength:byteLen];
-        uint32_t *w = (uint32_t *)hostWords.mutableBytes;
-        if (w) {
-            w[0] = 1u;
-            w[1] = (uint32_t)count;
-        }
-    }
-    return self;
-}
-- (void)dealloc {
-    if (heapTableId) {
-        rn_vk *vk = rn_vk_shared();
-        if (vk) rn_vk_heap_unregister_func_table(vk, heapTableId);
-        heapTableId = 0;
-    }
-}
-- (const uint32_t *)tableWords {
-    if (backingBuffer) return (const uint32_t *)backingBuffer.contents;
-    return (const uint32_t *)hostWords.bytes;
-}
-- (NSUInteger)tableWordCount { return 2 + functionCount; }
+#define RN_TABLE_EXTRA_WORDS (RN_MTL_MAX_BUFFERS * 2u)
+#include "rn_mtl3_table_methods.inc"
+#undef RN_TABLE_EXTRA_WORDS
+
 - (void)setRawWord:(uint32_t)word atIndex:(NSUInteger)index {
     if (index >= functionCount) return;
     os_unfair_lock_lock(&lock);
@@ -166,10 +132,6 @@ static rn_vk_accel_struct *rn_accel_vk_handle(id obj) {
     if ([function isKindOfClass:[RedNaviMTLFunctionHandle class]])
         word = ((RedNaviMTLFunctionHandle *)function)->handleWord;
     [self setRawWord:word atIndex:index];
-}
-- (void)setFunctions:(const id<MTLFunctionHandle> __unsafe_unretained [])functions withRange:(NSRange)range {
-    for (NSUInteger i = 0; i < range.length; i++)
-        [self setFunction:(functions ? functions[i] : nil) atIndex:range.location + i];
 }
 - (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature atIndex:(NSUInteger)index {
     (void)signature;
@@ -212,32 +174,13 @@ static rn_vk_accel_struct *rn_accel_vk_handle(id obj) {
         [self setBuffer:(buffers ? buffers[i] : nil) offset:(offsets ? offsets[i] : 0) atIndex:range.location + i];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> buf = [functionTable isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]
-        ? ((RedNaviMTLVisibleFunctionTable *)functionTable)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_visible_table_buffer(functionTable);
     [self setBuffer:buf offset:0 atIndex:bufferIndex];
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])functionTables withBufferRange:(NSRange)bufferRange {
     for (NSUInteger i = 0; i < bufferRange.length; i++)
         [self setVisibleFunctionTable:(functionTables ? functionTables[i] : nil) atBufferIndex:bufferRange.location + i];
 }
-- (MTLResourceID)gpuResourceID {
-    MTLResourceID r = { (uint64_t)heapTableId };
-    return r;
-}
-- (id<MTLDevice>)device { return dev; }
-- (NSString *)label { return label_; }
-- (void)setLabel:(NSString *)l { label_ = [l copy]; }
-- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
-- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
-- (NSUInteger)allocatedSize { return backingBuffer ? backingBuffer.length : hostWords.length; }
-- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
-- (void)makeAliasable { aliasable = YES; }
-- (BOOL)isAliasable { return aliasable; }
-- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { (void)token; return 0; }
 @end
 
 // Translate an MTLAccelerationStructureDescriptor into rn_vk_accel_build_desc.

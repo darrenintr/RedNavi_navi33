@@ -78,6 +78,13 @@
     rn_vk_arg av[RN_VK_MAX_BINDINGS];
     NSMutableArray<NSValue *> *temps = [NSMutableArray new];
     RNTileStageState *st = state;
+    const RNStageBindings bindings = st ? (RNStageBindings){
+        .bufMask = st->bufMask, .bytesMask = st->bytesMask, .accelMask = st->accelMask,
+        .texMask = st->texMask, .sampMask = st->sampMask,
+        .bufs = st->bufs, .offs = st->offs, .bytesPtr = st->bytesPtr, .bytesLen = st->bytesLen,
+        .texs = st->texs, .samps = st->samps, .accels = st->accels,
+        .hasSampLod = st->hasSampLod, .sampLodMin = st->sampLodMin, .sampLodMax = st->sampLodMax,
+    } : (RNStageBindings){0};
     unsigned aip = 0;
     for (unsigned i = 0; i < pso->n[0]; i++) {
         const unsigned cnt = pso->count[0][i] ? pso->count[0][i] : 1u;
@@ -93,14 +100,8 @@
             aip += cnt;
             continue;
         }
-        unsigned oneKind = rawKind, oneMi = slot, oneCnt = cnt;
-        NSString *why = rn_bind_args(vk, NULL, 1, &oneKind, &oneMi, &oneCnt,
-            st ? st->bufMask : 0, st ? st->bytesMask : 0, st ? st->texMask : 0, st ? st->sampMask : 0, st ? st->accelMask : 0,
-            st ? st->bufs : NULL, st ? st->offs : NULL, st ? st->bytesPtr : NULL, st ? st->bytesLen : NULL,
-            st ? st->texs : NULL, st ? st->samps : NULL,
-            st ? (id __unsafe_unretained const *)st->accels : NULL,
-            st ? st->hasSampLod : NULL, st ? st->sampLodMin : NULL, st ? st->sampLodMax : NULL,
-            &av[aip], temps, rn_vk_compute_constants(pso->tileCompute), NULL);
+        NSString *why = rn_bind_args(vk, NULL, 1, &rawKind, &slot, &cnt, &bindings,
+                                     &av[aip], temps, rn_vk_compute_constants(pso->tileCompute), NULL, NO);
         if (why) { rn_finish_uploads(vk, temps, NO); return why; }
         aip += cnt;
     }
@@ -321,8 +322,7 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         [self setTileSamplerState:(samplers ? samplers[i] : nil) lodMinClamp:(lo ? lo[i] : 0.0f) lodMaxClamp:(hi ? hi[i] : 1000.0f) atIndex:range.location + i];
 }
 - (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> buf = [functionTable isKindOfClass:[RedNaviMTLVisibleFunctionTable class]]
-        ? ((RedNaviMTLVisibleFunctionTable *)functionTable)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_visible_table_buffer(functionTable);
     [self setTileBuffer:buf offset:0 atIndex:bufferIndex];
 }
 - (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])functionTables withBufferRange:(NSRange)range {
@@ -330,8 +330,7 @@ static RedNaviMTLRenderPipelineState *rn_tile_pso_from_descriptor(id<MTLDevice> 
         [self setTileVisibleFunctionTable:(functionTables ? functionTables[i] : nil) atBufferIndex:range.location + i];
 }
 - (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> buf = [intersectionFunctionTable isKindOfClass:[RedNaviMTLIntersectionFunctionTable class]]
-        ? ((RedNaviMTLIntersectionFunctionTable *)intersectionFunctionTable)->backingBuffer : nil;
+    id<MTLBuffer> buf = rn_intersection_table_buffer(intersectionFunctionTable);
     [self setTileBuffer:buf offset:0 atIndex:bufferIndex];
 }
 - (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])intersectionFunctionTables withBufferRange:(NSRange)range {
