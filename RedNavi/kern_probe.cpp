@@ -114,6 +114,7 @@
 #include "rn_dcn_bound_targets.h"
 #include "rn_queue_hang_policy.h"
 #include "rn_client_teardown.h"
+#include "rn_host_budget.h"
 #include "navi33_irq_owner.h"
 #include "navi33_dcn_vbl_irq.h"
 #include "navi33_irq_eop.h"
@@ -714,7 +715,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint64_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; uint16_t exportSlot; };
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint64_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; bool quarantined; bool navi33; IOMemoryDescriptor *imported; uint32_t extraRefs; bool importReadOnly; uint8_t hostOwner; uint16_t exportSlot; };
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch.
     using VramPool = rn_vram_pool::Pool;
     VramPool devPool, visPool;
@@ -1003,6 +1004,16 @@ class RedNaviProbe : public IOService {
     bool navi33SharedSurfaceEnabled {false};
     bool navi33SharedSurfaceDemandOnly {true};
     bool navi33SharedSurfaceLabEnabled {false};
+    struct HostReservation;
+    rn_host_budget::Tracker hostTracker {}; // charged by backing, under boLock
+    bool keepDisplayMemory(task_t requester) const {
+        const task_t owner = __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE);
+        return rn_host_budget::protect(navi33Card, liveScanoutEnabled, requester == TASK_NULL,
+            owner != TASK_NULL, owner != TASK_NULL && owner == requester && current_task() == owner);
+    }
+    uint64_t hostLimit(task_t requester) const {
+        return boBudget - (keepDisplayMemory(requester) ? rn_host_budget::reserve(boBudget) : 0);
+    }
     uint64_t hostImportBytes {0};
     uint64_t hostImportBudget {2048ull << 20};            // wired userptr/host-import cap (boot-arg rednavi_host_import_mb)
     uint64_t boBudget {4096ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
@@ -1226,8 +1237,9 @@ class RedNaviProbe : public IOService {
                                         int *smuRcOut = nullptr, uint32_t *smuRespOut = nullptr);
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
-    int createHostBo(uint64_t size, bool writeCombine = false, bool gart = true);
-    int importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly);
+    int createHostBo(uint64_t size, bool writeCombine = false, bool gart = true,
+                     task_t requester = TASK_NULL, int32_t pid = 0);
+    int importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly, int32_t pid);
     int importNavi33SharedSurfaceBo(uint32_t iosurfaceId, uint32_t plane, uint64_t bytes, uint32_t ownerTag);
     int importNavi33SharedSurfaceGrant(uint64_t entrySerial, uint32_t iosurfaceId, uint32_t plane,
                                       uint64_t bytes, int expectedBoIdx, uint32_t ownerTag);
@@ -1253,7 +1265,8 @@ class RedNaviProbe : public IOService {
     void releaseSharedSurfacesForOwner(uint32_t ownerTag);
     void releaseAllSharedSurfaces();
     rn_navi33::shared_surface::Table sharedSurfaces {};
-    int createNavi33HostBo(uint64_t size, bool needGart = true); // host BO on Navi 33 (GART-mapped only when needGart)
+    int createNavi33HostBo(uint64_t size, bool needGart = true,
+                           task_t requester = TASK_NULL, int32_t pid = 0); // host BO on Navi 33 (GART-mapped only when needGart)
     bool ensureNavi33BoGartMapped(int idx);        // lazy VMID0 GART mapping for diagnostic RN_UC_NATIVE_COMPUTE
     void navi33GartWritePte(uint32_t page, uint64_t pte);
     void navi33GartFlushWrites();
@@ -6086,6 +6099,10 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         if (prop) prop->release();
     }
+    int32_t hostCreatorPid() {
+        if (clientPid <= 0) captureClientCreator();
+        return clientPid;
+    }
     friend class RedNaviProbe;
 
     static constexpr uint32_t kMaxSync = 512;
@@ -6507,7 +6524,15 @@ class IOAccelRedNaviClient : public IOUserClient {
         memset(out, 0, outSize);
         const struct rn_drm_info *li = gpuOwner->asic ? gpuOwner->asic->drm_info : nullptr;
         if (!li) return kIOReturnUnsupported;                                // a card outside the ASIC table: nothing to answer with
-        const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
+        const uint64_t gttTotal = gpuOwner->hostLimit(importTask);
+        // A display allocation can temporarily push global usage above a regular
+        // client's usable cap. Never report negative headroom to Mesa.
+        uint64_t gttUsed = 0;
+        if (r->query == AMDGPU_INFO_MEMORY || r->query == AMDGPU_INFO_GTT_USAGE) {
+            RNLockGuard guard(gpuOwner->boLock);
+            const uint64_t used = gpuOwner->boBytes + gpuOwner->hostTracker.pending.total;
+            gttUsed = used < gttTotal ? used : gttTotal;
+        }
         switch (r->query) {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
         case AMDGPU_INFO_DEV_INFO: {
@@ -7162,7 +7187,7 @@ public:
                                        gpuOwner->navi33NativeReady;
                 o->gart_base = gpuOwner->navi33Card ? gpuOwner->navi33Gmc.gart_start
                                                     : 0x2000000000ull;
-                o->gart_bytes = gpuOwner->boBudget;                // no longer a window: the host memory the kext may wire for buffers
+                o->gart_bytes = gpuOwner->hostLimit(importTask);                // no longer a window: the host memory the kext may wire for buffers
                 o->max_bo_bytes = RedNaviProbe::kBoMaxBytes;
                 o->bo_count = boUsed;
                 o->bo_limit = kMaxHandles;
@@ -7201,9 +7226,10 @@ public:
                 int idx = -1;
                 if (!scan && !in->flags) {
                     const uint64_t reqSize = in->size;
+                    const int32_t pid = hostCreatorPid();
                     {
                         UnlockedOpGuard unlock(this);
-                        idx = gpuOwner->createHostBo(reqSize, false, false);   // not in the GART window: the address spaces map it from its page list
+                        idx = gpuOwner->createHostBo(reqSize, false, false, importTask, pid);   // not in the GART window: the address spaces map it from its page list
                     }
                     if (idx < 0) { rc = kIOReturnNoResources; break; }
                     if (closing) {
@@ -7323,9 +7349,10 @@ public:
                     ((in.address | in.size) & 4095) || in.address >= userLimit || in.size > userLimit - in.address) break;
                 if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
                 int idx = -1;
+                const int32_t pid = hostCreatorPid();
                 {
                     UnlockedOpGuard unlock(this);
-                    idx = gpuOwner->importHostBo(importTask, in.address, in.size, true);
+                    idx = gpuOwner->importHostBo(importTask, in.address, in.size, true, pid);
                 }
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 if (closing) {
@@ -7368,9 +7395,10 @@ public:
                     ((in.addr | in.size) & 4095) || in.addr >= userLimit || in.size > userLimit - in.addr) break;
                 if (boUsed >= kMaxHandles) { rc = kIOReturnNoResources; break; }
                 int idx = -1;
+                const int32_t pid = hostCreatorPid();
                 {
                     UnlockedOpGuard unlock(this);
-                    idx = gpuOwner->importHostBo(importTask, in.addr, in.size, false);
+                    idx = gpuOwner->importHostBo(importTask, in.addr, in.size, false, pid);
                 }
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 if (closing) {
@@ -9184,6 +9212,7 @@ void RedNaviProbe::destroyBoLocked(int idx, DetachedBoResources *detached) {
     local.md = bos[idx].md;
     local.size = bos[idx].size;
     local.importReadOnly = bos[idx].importReadOnly;
+    if (bos[idx].navi33) hostTracker.release(bos[idx].hostOwner, bos[idx].size);
     boBytes -= bos[idx].size;
     if (bos[idx].imported) hostImportBytes -= bos[idx].size;
     bos[idx] = {};
@@ -10199,13 +10228,19 @@ void RedNaviProbe::publishVramBo() {
 }
 
 void RedNaviProbe::publishNavi33BoStatsLocked() {
+    const auto largest = hostTracker.largest();
+    const bool protecting = navi33Card && (liveScanoutEnabled ||
+        __atomic_load_n(&displayRoleTask, __ATOMIC_ACQUIRE) != TASK_NULL);
     static const char *const n[] = {
         "bo_count", "bo_cap", "bo_bytes_mib", "bo_budget_mib",
         "host_import_mib", "host_import_budget_mib",
         "host_alloc_fails", "host_import_fails", "vm_unmap_inv_fails",
         "dev_pool_segs", "dev_pool_free_mib", "dev_pool_dropped_pages",
         "dev_pool_dropped_ranges", "vis_pool_dropped_pages", "gart_pool_dropped_pages",
-        "dev_pool_largest_mib", "shared_vram_mib"
+        "dev_pool_largest_mib", "shared_vram_mib",
+        "host_live_bos", "host_unknown_bos", "host_peak_mib", "host_pending_mib",
+        "host_largest_pid", "host_largest_mib", "host_peak_pid", "host_peak_pid_mib",
+        "display_reserve_mib", "display_import_reserve_mib", "display_reserve_denials"
     };
     const uint32_t v[] = {
         boCount,
@@ -10224,8 +10259,16 @@ void RedNaviProbe::publishNavi33BoStatsLocked() {
         visPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(visPool.droppedPages),
         navi33GartPool.droppedPages > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(navi33GartPool.droppedPages),
         static_cast<uint32_t>(devPool.largestPages() >> 8),
-        static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20)
+        static_cast<uint32_t>(sharedSurfaces.vramBytes >> 20),
+        hostTracker.live, hostTracker.unattributed, static_cast<uint32_t>(hostTracker.peakBytes >> 20),
+        static_cast<uint32_t>(hostTracker.pending.total >> 20),
+        static_cast<uint32_t>(largest.pid), static_cast<uint32_t>(largest.bytes >> 20),
+        static_cast<uint32_t>(hostTracker.peakOwner.pid), static_cast<uint32_t>(hostTracker.peakOwner.bytes >> 20),
+        protecting ? static_cast<uint32_t>(rn_host_budget::reserve(boBudget) >> 20) : 0u,
+        protecting ? static_cast<uint32_t>(rn_host_budget::reserve(hostImportBudget) >> 20) : 0u,
+        hostTracker.blocked
     };
+    static_assert(sizeof(n) / sizeof(n[0]) == sizeof(v) / sizeof(v[0]));
     rnPublish(this, "navi33-bo-stats", n, v, sizeof(v) / sizeof(v[0]));
 }
 
@@ -10275,11 +10318,57 @@ void RedNaviProbe::vramBoRefused(uint32_t reason, uint64_t size, const VramPool 
 }
 
 
-int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart) {
+// Reserve the bytes before dropping boLock for XNU wiring. A failure on any
+// path (including descriptor preparation) gives them back. Recheck the role
+// and both limits under the same lock that installs the BO.
+struct RedNaviProbe::HostReservation {
+    RedNaviProbe &probe;
+    task_t requester;
+    bool isImport;
+    uint64_t held {0};
+
+    HostReservation(RedNaviProbe &p, task_t task, bool imported)
+        : probe(p), requester(task), isImport(imported) {}
+    HostReservation(const HostReservation &) = delete;
+    HostReservation &operator=(const HostReservation &) = delete;
+
+    const char *checkLocked(uint64_t size) const {
+        using namespace rn_host_budget;
+        switch (check({probe.boBudget, probe.hostImportBudget},
+                      {probe.boBytes, probe.hostImportBytes}, probe.hostTracker.pending,
+                      size, isImport, probe.keepDisplayMemory(requester))) {
+            case Result::Total: return "bo_budget";
+            case Result::Import: return "import_budget";
+            case Result::Display: ++probe.hostTracker.blocked; return "display_reserve";
+            case Result::Ok: return nullptr;
+        }
+    }
+    const char *beginLocked(uint64_t size) {
+        if (const char *reason = checkLocked(size)) return reason;
+        if (probe.firstFreeBoLocked() < 0) return "no_slot";
+        probe.hostTracker.begin(size, isImport);
+        held = size;
+        return nullptr;
+    }
+    const char *finishLocked() {
+        const uint64_t size = held;
+        probe.hostTracker.end(size, isImport);
+        held = 0;
+        return checkLocked(size);
+    }
+    ~HostReservation() {
+        if (held) {
+            RNLockGuard guard(probe.boLock);
+            probe.hostTracker.end(held, isImport);
+        }
+    }
+};
+
+int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart, task_t requester, int32_t pid) {
     // On Navi 33 with user-VM enabled, user host BOs (gart == false) only need
     // wired physical DMA pages (b.bus[]) for 4-level user VM mapping; they do NOT
     // consume the 1 GiB VMID0 GART window or trigger MES GART TLB flushes.
-    if (navi33Card) return createNavi33HostBo(size, gart || !navi33VmEnabled);
+    if (navi33Card) return createNavi33HostBo(size, gart || !navi33VmEnabled, requester, pid);
     RNLockGuard g(boLock);
     if (!gpuLive || !bos || size == 0 || size > kBoMaxBytes) return -1;
     const int slot = firstFreeBoLocked();
@@ -10356,11 +10445,12 @@ int RedNaviProbe::createHostBo(uint64_t size, bool writeCombine, bool gart) {
 // new to the hub, so no invalidation is needed for them (the same reason the
 // boot path does not need one for the queue memory).
 // Pinned user pages have no GART address or driver-provided CPU mapping.
-int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly) {
+int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, bool readOnly, int32_t pid) {
     if (!size || (size & 4095ull) || size > kBoMaxBytes) {
         recordHostBoFail(true, "bad_size", size);
         return -1;
     }
+    HostReservation reservation {*this, task, true};
     const char *failReason = "unknown";
     // Pre-check budgets and slot availability briefly under boLock, then drop boLock
     // across XNU VM page wiring and DMA scatter-gather so other processes (such as
@@ -10368,9 +10458,7 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
     {
         RNLockGuard guard(boLock);
         if (!bos) { failReason = "no_bos"; }
-        else if (boBytes + size > boBudget) { failReason = "bo_budget"; }
-        else if (hostImportBytes + size > hostImportBudget) { failReason = "import_budget"; }
-        else failReason = firstFreeBoLocked() < 0 ? "no_slot" : nullptr;
+        else failReason = reservation.beginLocked(size);
     }
     if (failReason) {
         recordHostBoFail(true, failReason, size);
@@ -10411,7 +10499,8 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
     }
     if (ready) {
         RNLockGuard guard(boLock);
-        if (bos && boBytes + size <= boBudget && hostImportBytes + size <= hostImportBudget) {
+        failReason = reservation.finishLocked();
+        if (bos && !failReason) {
             const int slot = firstFreeBoLocked();
             if (slot >= 0) {
                 if (static_cast<uint32_t>(slot) == boCount) boCount++;
@@ -10421,11 +10510,12 @@ int RedNaviProbe::importHostBo(task_t task, uint64_t address, uint64_t size, boo
                 bos[slot].importReadOnly = readOnly;
                 boBytes += size;
                 hostImportBytes += size;
+                if (navi33Card) bos[slot].hostOwner = hostTracker.charge(pid, size, boBytes);
                 return static_cast<int>(slot);
             }
             failReason = "race_no_slot";
-        } else {
-            failReason = "race_budget";
+        } else if (!bos) {
+            failReason = "no_bos";
         }
     }
     if (bus) IOFree(bus, busBytes);
@@ -10906,19 +10996,19 @@ bool RedNaviProbe::ensureNavi33BoGartMapped(int idx) {
     return true;
 }
 
-int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
+int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart, task_t requester, int32_t pid) {
     if (!navi33Card || !navi33NativeReady || size == 0 || size > kBoMaxBytes) {
         recordHostBoFail(false, "bad_state_or_size", size);
         return -1;
     }
     size = (size + 4095ull) & ~4095ull;
     const uint32_t pages = static_cast<uint32_t>(size / 4096ull);
+    HostReservation reservation {*this, requester, false};
     const char *failReason = nullptr;
     {
         RNLockGuard g(boLock);
         if (!navi33Card || !navi33NativeReady || !bos) failReason = "no_bos";
-        else if (boBytes + size > boBudget) failReason = "bo_budget";
-        else if (firstFreeBoLocked() < 0) failReason = "no_slot";
+        else failReason = reservation.beginLocked(size);
     }
     if (failReason) {
         recordHostBoFail(false, failReason, size);
@@ -10968,10 +11058,11 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
         recordHostBoFail(false, "dma_pages", size);
         return -1;
     }
-    failReason = "race_budget_or_gart";
     {
         RNLockGuard g(boLock);
-        if (navi33Card && navi33NativeReady && bos && boBytes + size <= boBudget) {
+        failReason = reservation.finishLocked();
+        if (!navi33Card || !navi33NativeReady || !bos) failReason = "no_bos";
+        if (!failReason) {
             const int slot = firstFreeBoLocked();
             if (slot >= 0 && !needGart) {
                 const int idx = slot;
@@ -10979,6 +11070,7 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
                 bos[idx] = {md, dma, 0, size, bus, false};
                 bos[idx].navi33 = true;
                 boBytes += size;
+                bos[idx].hostOwner = hostTracker.charge(pid, size, boBytes);
                 return idx;
             }
             // The pages of the window a buffer may take: the pool over the pages above
@@ -11022,6 +11114,7 @@ int RedNaviProbe::createNavi33HostBo(uint64_t size, bool needGart) {
                     bos[idx] = {md, dma, navi33Gmc.gart_start + pageOff, size, bus, true};
                     bos[idx].navi33 = true;
                     boBytes += size;
+                    bos[idx].hostOwner = hostTracker.charge(pid, size, boBytes);
                     publishNavi33GartPool();
                     return idx;
                 }
