@@ -212,6 +212,7 @@ static struct {
     uint8_t h264_last_idr_flag;
     StdVideoH264PictureType h264_last_pic_type;
     uint8_t h264_last_is_ref;
+    int32_t h264_last_qp;
     uint8_t h264_last_l1_slot;
     StdVideoH265PictureType h265_last_pic_type;
     uint8_t h265_rps_num_neg;
@@ -693,6 +694,8 @@ static void VKAPI_CALL mockCmdEncodeVideo(VkCommandBuffer cb, const VkVideoEncod
         assert(pi && pi->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR);
         assert(pi->pStdPictureInfo != NULL);
         g_mock_av1.h264_last_frame_num = pi->pStdPictureInfo->frame_num;
+        assert(pi->naluSliceEntryCount == 1 && pi->pNaluSliceEntries);
+        g_mock_av1.h264_last_qp = pi->pNaluSliceEntries[0].constantQp;
         g_mock_av1.h264_last_poc = pi->pStdPictureInfo->PicOrderCnt;
         g_mock_av1.h264_last_idr_flag = pi->pStdPictureInfo->flags.IdrPicFlag;
         g_mock_av1.h264_last_pic_type = pi->pStdPictureInfo->primary_pic_type;
@@ -961,6 +964,7 @@ static void testHevcAndH264MockEncode(void) {
     rn_vk_venc_session_t *sess = NULL;
     assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
     assert(g_mock_av1.saw_h265_params && g_mock_av1.h265_ctb_diff == 3u && g_mock_av1.h265_tb_diff == 3u);
+    assert(rn_vk_venc_set_constant_qp(sess, 25) == -ENOTSUP);
 
     uint8_t *y_plane = (uint8_t *)calloc(256u * 128u, 1u);
     uint8_t *uv_plane = (uint8_t *)calloc(256u * 64u, 1u);
@@ -1016,6 +1020,19 @@ static void testHevcAndH264MockEncode(void) {
         }
     }
 
+    rn_vk_venc_session_destroy(sess);
+    cfg.rc_mode = RN_VENC_RC_DISABLED;
+    assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess);
+    assert(rn_vk_venc_set_constant_qp(NULL, 26) == -EINVAL);
+    for (uint32_t i = 0; i < 3; ++i) {
+        uint32_t qp = 1 + 25 * i;
+        assert(!rn_vk_venc_set_constant_qp(sess, qp));
+        assert(rn_vk_venc_set_constant_qp(sess, 0) == -EINVAL);
+        assert(rn_vk_venc_set_constant_qp(sess, 52) == -EINVAL);
+        assert(!rn_vk_venc_encode_frame(sess, &fin, &fout));
+        assert(g_mock_av1.h264_last_qp == (int32_t)qp);
+        assert(g_mock_av1.h264_last_frame_num == i && fout.is_keyframe == (i == 0));
+    }
     free(y_plane);
     free(uv_plane);
     rn_vk_venc_session_destroy(sess);

@@ -1909,6 +1909,15 @@ uint8_t rn_vk_venc_session_av1_level(const rn_vk_venc_session_t *s) {
     return (s && s->av1_level_idx) ? s->av1_level_idx : (uint8_t)STD_VIDEO_AV1_LEVEL_5_1;
 }
 
+int rn_vk_venc_set_constant_qp(rn_vk_venc_session_t *s, uint32_t qp) {
+    if (!s || !qp || qp > 51) return -EINVAL;
+    if (s->active_rc != RN_VENC_RC_DISABLED || s->cfg.codec == RN_VENC_AV1 ||
+        s->cfg.max_b_frames) return -ENOTSUP;
+    if (s->ring_in_flight || s->pending_count) return -EBUSY;
+    s->cfg.constant_qp = (int32_t)qp;
+    return 0;
+}
+
 int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *s,
                                    uint64_t target_bitrate_bps,
                                    uint64_t max_bitrate_bps,

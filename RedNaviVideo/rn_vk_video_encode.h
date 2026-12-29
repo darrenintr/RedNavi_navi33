@@ -215,6 +215,10 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
                               rn_vk_venc_session_t **out_session);
 void rn_vk_venc_session_destroy(rn_vk_venc_session_t *session);
 
+// A synchronous caller driving rate control itself may select the next
+// H.264/HEVC slice QP without resetting references or recreating the session.
+int rn_vk_venc_set_constant_qp(rn_vk_venc_session_t *session, uint32_t qp);
+
 // Dynamically update rate control, frame rate, and/or GOP length on an active session.
 // Zero values leave the corresponding parameter unchanged.
 int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *session,

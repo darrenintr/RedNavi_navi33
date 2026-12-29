@@ -1282,6 +1282,43 @@ build/rn_stardesk_encoder_test: tests/video/rn_stardesk_encoder_test.m Makefile
 test-stardesk-encoder: build/rn_stardesk_encoder_test
 	$< "$(abspath $(STARDESK_BUNDLE))/Contents/MacOS/librn_venc.dylib"
 
+# Standalone VA provider and offscreen ABI tests. No installation, changes
+# to boot arguments or implicit enabling in the default Accel2 personality.
+GVA_BINARY := build/RedNaviVADriver.bundle/Contents/MacOS/RedNaviVADriver
+GVA_SOURCES := RedNaviVideo/rn_gva_vcn.c RedNaviVideo/rn_vk_video_encode.c RedNaviMTL/rn_vk.c
+GVA_HEADERS := $(wildcard RedNaviVideo/*.h RedNaviMTL/*.h RedNaviMTL/rn_vk*.inc)
+GVA_TEST_FLAGS := -arch x86_64 -mmacosx-version-min=26.0 -O2 -fobjc-arc -Wall -Wextra -Werror \
+	-IRedNaviVideo -IRedNaviMTL -Ibuild/toolchain/vulkan-headers/include
+GVA_TEST_LIBS := -framework Foundation -framework VideoToolbox -framework CoreMedia \
+	-framework CoreVideo -framework IOSurface -framework IOKit
+GVA_ICD_DIR ?= /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk
+.PHONY: gva-driver gva-driver-signed test-gva-driver test-gva-vcn
+gva-driver: $(GVA_BINARY)
+$(GVA_BINARY): $(GVA_SOURCES) $(GVA_HEADERS) RedNaviVideo/rn_gva_driver.c RedNaviVideo/VA-Info.plist tools/rn_build_gva.sh Makefile
+	tools/rn_build_gva.sh
+
+gva-driver-signed:
+	tools/rn_build_gva.sh --sign
+
+build/rn_gva_vcn_test: tests/video/rn_gva_vcn_test.m $(GVA_SOURCES) $(GVA_HEADERS) Makefile
+	@mkdir -p build
+	clang $(GVA_TEST_FLAGS) -DRN_VT_NATIVE_ENCODER=1 $< $(GVA_SOURCES) $(GVA_TEST_LIBS) -o $@
+
+test-gva-vcn: build/rn_gva_vcn_test
+	$< "$(GVA_ICD_DIR)"
+
+build/rn_gva_driver_test: tests/video/rn_gva_driver_test.m RedNaviVideo/rn_vk_video_encode.c $(GVA_HEADERS) Makefile
+	@mkdir -p build
+	clang $(GVA_TEST_FLAGS) $< RedNaviVideo/rn_vk_video_encode.c $(GVA_TEST_LIBS) -o $@
+
+test-gva-driver: build/rn_gva_driver_test $(GVA_BINARY)
+	$< "$(abspath $(GVA_BINARY))"
+
+.PHONY: test-gva-hevc-abi
+test-gva-hevc-abi: build/rn_gva_driver_test
+	tools/rn_build_gva.sh --test-hevc
+	$< "$(abspath build/va-abi/RedNaviVADriver.bundle/Contents/MacOS/RedNaviVADriver)" --test-hevc
+
 VT_ENCODER_BIN := $(VT_ENCODER_STAGE)/RedNaviVCNEncoder.bundle/Contents/MacOS/RedNaviVCNEncoder
 .PHONY: vt-encoder vt-encoder-signed test-vt-encoder test-vt-encoder-directory test-vt-encoder-system
 vt-encoder: $(VT_ENCODER_BIN)
