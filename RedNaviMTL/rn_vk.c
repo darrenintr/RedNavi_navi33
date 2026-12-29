@@ -16119,6 +16119,19 @@ static inline int rn_f4_eq(const float a[4], const float b[4]) {
     return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
 }
 
+// A direct draw can select a later slice of the same unbounded index binding
+// with firstIndex. Keep the original bind for partial or unrepresentable spans.
+static inline uint32_t rn_draw_first_index(const rn_vk_draw *dr, VkDeviceSize boundOffset) {
+    if (dr->indirect_buffer || dr->index_length || dr->index_offset <= boundOffset) return 0;
+    const unsigned shift = dr->index32 ? 2u : 1u;
+    if ((boundOffset | dr->index_offset) & ((1u << shift) - 1u)) return 0;
+    const uint64_t first = (dr->index_offset - boundOffset) >> shift;
+    // The pass preflight has already checked index_offset < size.
+    if (first > UINT32_MAX - dr->vertex_count ||
+        ((uint64_t)dr->vertex_count << shift) > dr->index_buffer->size - dr->index_offset) return 0;
+    return (uint32_t)first;
+}
+
 int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt,
     const rn_vk_depth_target *depth, const rn_vk_pass_extra *extra, const rn_vk_draw *draws, unsigned nd) {
     if (batch->count == RN_VK_RENDER_BATCH_LIMIT) return 2;
@@ -18210,12 +18223,13 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 depthBoundsValid = 1;
             }
         }
+        uint32_t changedVbufs = 0;
+        const uint8_t wantDyn = dr->pipe->dynamicVstride && vk->CmdBindVertexBuffers2EXT;
         for (unsigned i = 0; i < dr->pipe->nvl; i++) {
             const unsigned bind = dr->pipe->vlbind[i];
             const rn_vk_vbuf *vbf = &dr->vbufs[bind];
-            VkBuffer vbuf = vbf->buffer->buf;
-            VkDeviceSize voff = vbf->offset;
-            const uint8_t wantDyn = (dr->pipe->dynamicVstride && vk->CmdBindVertexBuffers2EXT) != 0;
+            const VkBuffer vbuf = vbf->buffer->buf;
+            const VkDeviceSize voff = vbf->offset;
             const VkDeviceSize stride = wantDyn
                 ? (dr->pipe->vlconstant[i] ? 0 : dr->has_vstride[bind] ? (VkDeviceSize)dr->vstrides[bind] : (VkDeviceSize)dr->pipe->vlstride[i])
                 : 0;
@@ -18223,15 +18237,23 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             if ((vbufBoundMask & bit) && lastVbuf[bind] == vbuf && lastVoff[bind] == voff &&
                 lastVdyn[bind] == wantDyn && (!wantDyn || lastVstride[bind] == stride))
                 continue;
-            if (wantDyn)
-                vk->CmdBindVertexBuffers2EXT(cb, bind, 1, &vbuf, &voff, NULL, &stride);
-            else
-                vk->CmdBindVertexBuffers(cb, bind, 1, &vbuf, &voff);
             lastVbuf[bind] = vbuf;
             lastVoff[bind] = voff;
             lastVstride[bind] = stride;
             lastVdyn[bind] = wantDyn;
-            vbufBoundMask |= bit;
+            changedVbufs |= bit;
+        }
+        vbufBoundMask |= changedVbufs;
+        // Layouts need not be sorted. Emit consecutive changed slots together,
+        // leaving gaps untouched. Widen before scanning a run through slot 31.
+        while (changedVbufs) {
+            const unsigned first = (unsigned)__builtin_ctz(changedVbufs);
+            const unsigned count = (unsigned)__builtin_ctzll(~((uint64_t)changedVbufs >> first));
+            if (wantDyn)
+                vk->CmdBindVertexBuffers2EXT(cb, first, count, lastVbuf + first, lastVoff + first, NULL, lastVstride + first);
+            else
+                vk->CmdBindVertexBuffers(cb, first, count, lastVbuf + first, lastVoff + first);
+            changedVbufs &= UINT64_MAX << (first + count);
         }
         if (occPool) {
             if (queryActive && (dr->visibility_mode != queryMode || dr->visibility_offset != queryOff)) {
@@ -18245,6 +18267,25 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 queryActive = 1;
                 queryMode = dr->visibility_mode;
                 queryOff = dr->visibility_offset;
+            }
+        }
+        uint32_t firstIndex = 0;
+        if (dr->index_buffer && !dr->pipe->isMesh) {
+            const VkBuffer ib = dr->index_buffer->buf;
+            const VkIndexType itype = dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+            const int sameBinding = idxBound && lastIdxBuf == ib && lastIdxType == itype && lastIdxLength == dr->index_length;
+            if (sameBinding && lastIdxOff != dr->index_offset)
+                firstIndex = rn_draw_first_index(dr, lastIdxOff);
+            if (!sameBinding || (lastIdxOff != dr->index_offset && !firstIndex)) {
+                if (dr->index_length)
+                    vk->CmdBindIndexBuffer2KHR(cb, ib, dr->index_offset, dr->index_length, itype);
+                else
+                    vk->CmdBindIndexBuffer(cb, ib, dr->index_offset, itype);
+                lastIdxBuf = ib;
+                lastIdxOff = dr->index_offset;
+                lastIdxLength = dr->index_length;
+                lastIdxType = itype;
+                idxBound = 1;
             }
         }
 #ifdef RN_VK_CARET_TRACE
@@ -18261,7 +18302,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             } else {
                 caret_emit(tracePass, "command d=%u op=%s count=%u instances=%u first=%u base_vertex=%d first_instance=%u",
                            d, dr->index_buffer ? "vkCmdDrawIndexed" : "vkCmdDraw", dr->vertex_count,
-                           dr->instance_count ? dr->instance_count : 1, dr->index_buffer ? 0 : dr->first_vertex,
+                           dr->instance_count ? dr->instance_count : 1, dr->index_buffer ? firstIndex : dr->first_vertex,
                            dr->index_buffer ? dr->base_vertex : 0, dr->first_instance);
             }
         }
@@ -18275,22 +18316,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                     dr->mesh_groups[2] ? dr->mesh_groups[2] : 1u);
             }
         } else if (dr->index_buffer) {
-            const VkBuffer ib = dr->index_buffer->buf;
-            const VkIndexType itype = dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-            if (!idxBound || lastIdxBuf != ib || lastIdxOff != dr->index_offset ||
-                lastIdxLength != dr->index_length || lastIdxType != itype) {
-                if (dr->index_length)
-                    vk->CmdBindIndexBuffer2KHR(cb, ib, dr->index_offset, dr->index_length, itype);
-                else
-                    vk->CmdBindIndexBuffer(cb, ib, dr->index_offset, itype);
-                lastIdxBuf = ib;
-                lastIdxOff = dr->index_offset;
-                lastIdxLength = dr->index_length;
-                lastIdxType = itype;
-                idxBound = 1;
-            }
             if (dr->indirect_buffer) vk->CmdDrawIndexedIndirect(cb, dr->indirect_buffer->buf, dr->indirect_offset, 1, sizeof(VkDrawIndexedIndirectCommand));
-            else vk->CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count ? dr->instance_count : 1, 0, dr->base_vertex, dr->first_instance);
+            else vk->CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count ? dr->instance_count : 1, firstIndex, dr->base_vertex, dr->first_instance);
         } else if (dr->indirect_buffer) {
             vk->CmdDrawIndirect(cb, dr->indirect_buffer->buf, dr->indirect_offset, 1, sizeof(VkDrawIndirectCommand));
         } else {

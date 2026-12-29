@@ -2238,7 +2238,9 @@ static struct {
     VkImageAspectFlags lastViewAspect;
     uint32_t lastBindingCount, lastBindingStride[8];
     unsigned bind1Calls, bind2Calls;
-    VkDeviceSize bind2Stride[8];
+    uint32_t bindFirst[8], bindCount[8];
+    VkBuffer boundVb[RN_VK_MAX_VERTEX_BINDINGS];
+    VkDeviceSize boundOff[RN_VK_MAX_VERTEX_BINDINGS], bind2Stride[RN_VK_MAX_VERTEX_BINDINGS];
     uint32_t divisorCount, divisorBinding[4], divisorValue[4];
     uint32_t lastInputCount, lastInputRef[8], lastDependencyCount;
     VkSubpassDescriptionFlags lastSubpassFlags;
@@ -2355,13 +2357,24 @@ static void t1_copy_q(VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t c,
     (void)cb; (void)p; (void)f; (void)c; (void)b; (void)o; (void)st; (void)fl;
 }
 
+static void t1_record_vb(uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *o) {
+    const unsigned call = tier1Mock.bind1Calls + tier1Mock.bind2Calls;
+    assert(call < 8 && count && first < RN_VK_MAX_VERTEX_BINDINGS && count <= RN_VK_MAX_VERTEX_BINDINGS - first);
+    tier1Mock.bindFirst[call] = first;
+    tier1Mock.bindCount[call] = count;
+    memcpy(tier1Mock.boundVb + first, b, count * sizeof(*b));
+    memcpy(tier1Mock.boundOff + first, o, count * sizeof(*o));
+}
 static void t1_bind_vb(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *o) {
-    (void)cb; (void)first; (void)count; (void)b; (void)o; tier1Mock.bind1Calls++;
+    (void)cb;
+    t1_record_vb(first, count, b, o);
+    tier1Mock.bind1Calls++;
 }
 static void t1_bind_vb2(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *o, const VkDeviceSize *sizes, const VkDeviceSize *strides) {
-    (void)cb; (void)b; (void)o; (void)sizes;
-    assert(count == 1 && first < 8 && strides);
-    tier1Mock.bind2Stride[first] = strides[0];
+    (void)cb;
+    assert(!sizes && strides);
+    t1_record_vb(first, count, b, o);
+    memcpy(tier1Mock.bind2Stride + first, strides, count * sizeof(*strides));
     tier1Mock.bind2Calls++;
 }
 
@@ -2880,19 +2893,71 @@ static void test_tier1_vk_features(void) {
     rn_vk_draw vdraw = {.pipe = dynPipe, .vertex_count = 3, .instance_count = 1, .vbufs = vbufs};
     batch = rn_vk_render_batch_begin(&svk);
     assert(batch && rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &vdraw, 1) == 0);
-    assert(tier1Mock.bind2Calls == 3 && !tier1Mock.bind1Calls);
+    assert(tier1Mock.bind2Calls == 1 && !tier1Mock.bind1Calls);
+    assert(tier1Mock.bindFirst[0] == 0 && tier1Mock.bindCount[0] == 3);
     assert(tier1Mock.bind2Stride[0] == 0 && tier1Mock.bind2Stride[1] == 16 && tier1Mock.bind2Stride[2] == 0);
+
+    // Repeating a draw changes nothing. Overrides change only slots 1 and 2,
+    // then two disjoint buffer changes must leave slot 1 untouched.
+    rn_vk_draw vdraws[5] = {vdraw, vdraw};
     for (unsigned i = 0; i < 3; i++) { vdraw.has_vstride[i] = 1; vdraw.vstrides[i] = 64 - 16 * i; }
+    vdraws[2] = vdraw;
+    rn_vk_buffer alt = {.buf = (VkBuffer)(uintptr_t)0x78, .size = 4096};
+    rn_vk_vbuf changed[RN_VK_MAX_VERTEX_BINDINGS] = {{&alt, 8}, {&vbuf, 0}, {&vbuf, 32}};
+    vdraws[3] = vdraw;
+    vdraws[3].vbufs = changed;
+    vdraws[4] = vdraws[3];
     tier1Mock.bind2Calls = 0;
-    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &vdraw, 1) == 0);
-    assert(tier1Mock.bind2Calls == 3);
+    assert(!rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, vdraws, 5));
+    assert(tier1Mock.bind2Calls == 4 && !tier1Mock.bind1Calls);
+    assert(tier1Mock.bindFirst[0] == 0 && tier1Mock.bindCount[0] == 3);
+    assert(tier1Mock.bindFirst[1] == 1 && tier1Mock.bindCount[1] == 2);
+    assert(tier1Mock.bindFirst[2] == 0 && tier1Mock.bindCount[2] == 1);
+    assert(tier1Mock.bindFirst[3] == 2 && tier1Mock.bindCount[3] == 1);
+    for (unsigned i = 0; i < 3; i++) {
+        assert(tier1Mock.boundVb[i] == changed[i].buffer->buf);
+        assert(tier1Mock.boundOff[i] == changed[i].offset);
+    }
     assert(tier1Mock.bind2Stride[0] == 0 && tier1Mock.bind2Stride[1] == 48 && tier1Mock.bind2Stride[2] == 32);
-    rn_vk_render_batch_abort(batch);
-    rn_vk_render_destroy(&svk, dynPipe);
     rdesc.dynamic_vstride = 0;
     rn_vk_render *staticPipe = rn_vk_render_create(&svk, &rdesc);
     assert(staticPipe && !staticPipe->dynamicVstride && tier1Mock.lastBindingStride[2] == 0);
+    vdraws[1].pipe = staticPipe;
+    tier1Mock.bind2Calls = 0;
+    assert(!rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, vdraws, 3));
+    assert(tier1Mock.bind2Calls == 2 && tier1Mock.bind1Calls == 1);
+    for (unsigned i = 0; i < 3; i++) assert(tier1Mock.bindFirst[i] == 0 && tier1Mock.bindCount[i] == 3);
+
+    // Without the dynamic entry point, unsorted slots 5, 30 and 31 form
+    // two static ranges. No missing slot may be read or bound.
+    svk.CmdBindVertexBuffers2EXT = NULL;
+    const rn_vk_vlayout sparseLayouts[] = {{.binding = 31}, {.binding = 5}, {.binding = 30}};
+    const rn_vk_vattr sparseAttrs[] = {{0, 31, VK_FORMAT_R32_SFLOAT, 0}, {1, 5, VK_FORMAT_R32_SFLOAT, 0},
+                                      {2, 30, VK_FORMAT_R32_SFLOAT, 0}};
+    rdesc.vlayouts = sparseLayouts;
+    rdesc.vattrs = sparseAttrs;
+    rdesc.dynamic_vstride = 1;
+    rn_vk_render *sparsePipe = rn_vk_render_create(&svk, &rdesc);
+    assert(sparsePipe && !sparsePipe->dynamicVstride);
+    rn_vk_vbuf sparseVbs[RN_VK_MAX_VERTEX_BINDINGS] = {[5] = {&vbuf, 24}, [31] = {&alt, 72}};
+    rn_vk_draw sparseDraw = {.pipe = sparsePipe, .vertex_count = 3, .vbufs = sparseVbs};
+    tier1Mock.bind1Calls = tier1Mock.bind2Calls = 0;
+    assert(rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &sparseDraw, 1) == 6);
+    assert(!tier1Mock.bind1Calls && !tier1Mock.bind2Calls);
+    sparseVbs[30] = (rn_vk_vbuf){&vbuf, 48};
+    assert(!rn_vk_render_pass_attachments(batch, sparseTargets, 4, &dtarget, &sparseDraw, 1));
+    assert(tier1Mock.bind1Calls == 2 && !tier1Mock.bind2Calls);
+    assert(tier1Mock.bindFirst[0] == 5 && tier1Mock.bindCount[0] == 1);
+    assert(tier1Mock.bindFirst[1] == 30 && tier1Mock.bindCount[1] == 2);
+    assert(tier1Mock.boundVb[5] == vbuf.buf && tier1Mock.boundOff[5] == 24);
+    assert(tier1Mock.boundVb[30] == vbuf.buf && tier1Mock.boundOff[30] == 48);
+    assert(tier1Mock.boundVb[31] == alt.buf && tier1Mock.boundOff[31] == 72);
+    rn_vk_render_batch_abort(batch);
+    rn_vk_render_destroy(&svk, sparsePipe);
+    rn_vk_render_destroy(&svk, dynPipe);
     rn_vk_render_destroy(&svk, staticPipe);
+    svk.CmdBindVertexBuffers2EXT = t1_bind_vb2;
+    rdesc.dynamic_vstride = 0;
 
     // Dynamic viewport and scissor counts: the shorter side is broadcast, defaults are the 16x16 target, the viewport is flipped.
     svk.multiViewport = VK_TRUE;
@@ -4704,6 +4769,11 @@ static struct {
     unsigned bindDsSetCount[16];
     unsigned bindVbCalls;
     unsigned bindIbCalls;
+    VkBuffer boundIb;
+    VkDeviceSize boundIbOffset;
+    VkIndexType boundIbType;
+    const rn_vk_draw *expectedIndexed;
+    unsigned expectedCount, checkedCount;
     unsigned bindIndexRangeCalls;
     VkDeviceSize indexRanges[4];
     unsigned indexedIndirectCalls;
@@ -4759,11 +4829,22 @@ static void opt_bind_vb(VkCommandBuffer cb, uint32_t first, uint32_t count, cons
     batchOptMock.bindVbCalls += count;
 }
 static void opt_draw_indexed(VkCommandBuffer cb, uint32_t ic, uint32_t inc, uint32_t fi, int32_t vo, uint32_t fin) {
-    (void)cb; (void)ic; (void)inc; (void)fi; (void)vo; (void)fin;
+    (void)cb;
+    if (!batchOptMock.expectedIndexed) return;
+    assert(batchOptMock.checkedCount < batchOptMock.expectedCount);
+    const rn_vk_draw *dr = &batchOptMock.expectedIndexed[batchOptMock.checkedCount++];
+    assert(batchOptMock.boundIb == dr->index_buffer->buf);
+    assert(batchOptMock.boundIbType == (dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16));
+    assert(batchOptMock.boundIbOffset + (uint64_t)fi * (dr->index32 ? 4u : 2u) == dr->index_offset);
+    assert(ic == dr->vertex_count && inc == (dr->instance_count ? dr->instance_count : 1));
+    assert(vo == dr->base_vertex && fin == dr->first_instance);
 }
 static void opt_bind_ib(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIndexType t) {
-    (void)cb; (void)buf; (void)off; (void)t;
+    (void)cb;
     batchOptMock.bindIbCalls++;
+    batchOptMock.boundIb = buf;
+    batchOptMock.boundIbOffset = off;
+    batchOptMock.boundIbType = t;
 }
 static void opt_bind_index_range(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkIndexType type) {
     (void)cb; (void)buf;
@@ -4824,7 +4905,7 @@ static void init_opt_mock_vk(rn_vk *vk) {
     vk->CmdFillBuffer = opt_fill_buffer;
 }
 
-static void test_bounded_indirect_draw(void) {
+static void test_indexed_draw_bindings(void) {
     memset(&batchOptMock, 0, sizeof(batchOptMock));
     memset(&dsDedupMock, 0, sizeof(dsDedupMock));
     rn_vk vk;
@@ -4869,6 +4950,64 @@ static void test_bounded_indirect_draw(void) {
     assert(rn_vk_render_pass(batch, &target, 1, draws, 4) == 0);
     assert(batchOptMock.bindIndexRangeCalls == 2 && batchOptMock.indexRanges[0] == 6 && batchOptMock.indexRanges[1] == 10);
     assert(batchOptMock.bindIbCalls == 1 && batchOptMock.indexedIndirectCalls == 4);
+
+    // Consecutive triangles share one binding per index type. The final
+    // triangle ends exactly at the logical end of the buffer.
+    enum { triangles = 128 };
+    rn_vk_draw *stream = calloc(triangles, sizeof(*stream));
+    assert(stream);
+    batchOptMock.expectedIndexed = stream;
+    for (unsigned wide = 0; wide < 2; wide++) {
+        const unsigned stride = wide ? 12u : 6u;
+        indices.size = 12u + triangles * stride;
+        for (unsigned i = 0; i < triangles; i++)
+            stream[i] = (rn_vk_draw){.pipe = pipeline, .index_buffer = &indices, .index32 = wide,
+                .index_offset = 12u + i * stride, .vertex_count = 3, .base_vertex = (int32_t)i - 8,
+                .instance_count = i % 4, .first_instance = i};
+        batchOptMock.expectedCount = triangles;
+        batchOptMock.checkedCount = batchOptMock.bindIbCalls = 0;
+        assert(!rn_vk_render_pass(batch, &target, 1, stream, triangles));
+        assert(batchOptMock.checkedCount == triangles && batchOptMock.bindIbCalls == 1);
+        printf("uint%u index stream: %u binds for %u direct draws\n", wide ? 32u : 16u,
+               batchOptMock.bindIbCalls, batchOptMock.checkedCount);
+    }
+
+    // Backward offset, restart, type change, buffer change and a truncated
+    // robust-access read each require a fresh binding at the requested byte.
+    rn_vk_buffer other = {.buf = (VkBuffer)(uintptr_t)707, .size = 64};
+    stream[1].index_offset = 8;
+    stream[2].barrier_before = 1;
+    stream[3].index32 = 0;
+    stream[4].index32 = 0;
+    stream[4].index_buffer = &other;
+    stream[4].index_offset = 4;
+    stream[5] = stream[4];
+    stream[5].index_offset = 60;
+    stream[6] = draw;
+    stream[6].index_length = 0;
+    stream[6].index_buffer = &other;
+    stream[6].index_offset = 62;
+    batchOptMock.checkedCount = batchOptMock.bindIbCalls = 0;
+    batchOptMock.expectedCount = 6;
+    assert(!rn_vk_render_pass(batch, &target, 1, stream, 7));
+    assert(batchOptMock.checkedCount == 6 && batchOptMock.bindIbCalls == 7);
+    assert(batchOptMock.indexedIndirectCalls == 5 && batchOptMock.boundIbOffset == 62);
+    batchOptMock.expectedIndexed = NULL;
+    free(stream);
+
+    rn_vk_draw edge = {.index_buffer = &indices, .vertex_count = 3, .index_offset = 4, .index32 = 1};
+    assert(!rn_draw_first_index(&edge, 2));    // misaligned binding
+    edge.index_offset = 6;
+    assert(!rn_draw_first_index(&edge, 0));    // misaligned slice
+    edge.index_offset = 8;
+    edge.index_length = 12;
+    assert(!rn_draw_first_index(&edge, 0));    // bounded direct draw
+    edge.index_length = 0;
+    indices.size = SIZE_MAX;
+    edge.index_offset = ((uint64_t)UINT32_MAX - 2) * 4;
+    assert(!rn_draw_first_index(&edge, 0));    // firstIndex + count would wrap
+    edge.index_offset = ((uint64_t)UINT32_MAX + 2) * 4;
+    assert(!rn_draw_first_index(&edge, 0));    // firstIndex itself would wrap
     rn_vk_render_batch_abort(batch);
     rn_vk_render_destroy(&vk, pipeline);
     fb_cache_clear(&vk);
@@ -7834,7 +7973,9 @@ static VkResult m2_copy_mem_to_img(VkDevice dev, const VkCopyMemoryToImageInfo *
     (void)dev;
     m2Mock.copyMemToImgCalls++;
     const VkMemoryToImageCopy *r = &ci->pRegions[0];
-    const size_t n = (size_t)r->imageExtent.width * r->imageExtent.height * 4u;
+    // This fixture uploads an RGBA8 texture and an R8_UINT shading-rate map.
+    const size_t texel = ci->dstImageLayout == VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR ? 1u : 4u;
+    const size_t n = (size_t)r->imageExtent.width * r->imageExtent.height * texel;
     if (n <= sizeof(m2Mock.imgPixels) && r->pHostPointer)
         memcpy(m2Mock.imgPixels, r->pHostPointer, n);
     return VK_SUCCESS;
@@ -8134,6 +8275,7 @@ static void test_m2_host_copy_vrs_gpl_and_descbuf(void) {
     uint8_t vrsRates[4] = {0x00, 0x05, 0x05, 0x0A};
     rn_vk_image *vrsImg = rn_vk_vrs_image_create(&svk, 2, 2, 1, vrsRates);
     assert(vrsImg && vrsImg->hostTransfer == 1 && vrsImg->layout == VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR);
+    assert(!memcmp(m2Mock.imgPixels, vrsRates, sizeof(vrsRates)));
     rd.has_shading_rate = 1;
     rn_vk_render *pVrs = rn_vk_render_create(&svk, &rd);
     assert(pVrs && pVrs->hasAttachmentShadingRate == 1);
@@ -8374,7 +8516,7 @@ int main(void) {
     test_phase3a_sync2_barriers_and_gfx_push_descriptors();
     test_m1_timeline_rt_batch_and_sparse_hash();
     test_m2_host_copy_vrs_gpl_and_descbuf();
-    if (!rn_profile_start()) test_bounded_indirect_draw();
+    if (!rn_profile_start()) test_indexed_draw_bindings();
     test_audit_vk_regressions();
     pthread_mutex_destroy(&vk.retireLock);
     pthread_mutex_destroy(&vk.renderPoolLock);
