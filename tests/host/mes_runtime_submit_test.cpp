@@ -116,5 +116,39 @@ int main() {
         assert(gGfxWptr == 64 && doorbells[kGfxDoorbell / 2] == 64);
         assert(ring0[32 + 15] == ((1u << 29) | (2u << 24)));
     }
+    // Replay the same job at zero and across both ring and WPTR wrap.
+    // Verify the entire packet, the shadow pointer and the actual kick.
+    gGfxBlk = rn_mes::kGraphicsBlockDriver;
+    gMappedDoorbell = kGfxDoorbell + 2;
+    for (const bool gfx : {true, false}) {
+        const auto block = gfx ? gGfxBlk : rn_mes::kComputeBlock;
+        const uint32_t mask = (gfx ? kGfxRingBytes : gMappedRingBytes) / 4 - 1;
+        const auto bell = (gfx ? kGfxDoorbell : gMappedDoorbell) / 2;
+        auto &wptr = gfx ? gGfxWptr : gMappedWptr;
+        auto submit = [&](uint32_t start) {
+            wptr = start;
+            gGfxLastVmid = UINT32_MAX;
+            memory[(block + rn_mes::kRptrAt) / 4] = start & mask;
+            memory[(block + rn_mes::kWptrAt) / 4 + 1] = UINT32_MAX;
+            doorbells[bell] = UINT64_MAX;
+            const int rc = gfx
+                ? rn_gfx_submit_chain(&device, one, 1, 0x2000201000ull, 7, 2)
+                : rn_compute_submit_chain(&device, 0, block, gMappedRingBytes, one, 1, 0x2000201000ull, 7, 2);
+            assert(rc == 0 && gMesMemoryError == rn_mes::Error::Ok);
+            assert(doorbells[bell] == wptr && memory[(block + rn_mes::kWptrAt) / 4] == wptr);
+            assert(memory[(block + rn_mes::kWptrAt) / 4 + 1] == 0);
+        };
+        auto *ring = &memory[(block + rn_mes::kRingAt) / 4];
+        submit(0);
+        const uint32_t n = wptr;
+        assert(n > 8 && n <= mask);
+        const std::vector<uint32_t> linear(ring, ring + n);
+        for (uint32_t i = 0; i <= mask; ++i) ring[i] = 0xA5A5A5A5;
+        const uint32_t start = UINT32_MAX - 7;
+        submit(start);
+        assert(wptr == start + n);
+        for (uint32_t i = 0; i <= mask; ++i)
+            assert(ring[(start + i) & mask] == (i < n ? linear[i] : 0xA5A5A5A5));
+    }
     std::puts("Actual runtime: submit errors, no false success/kick, immediate poll abort, late-frame rejection, the chain of a job PASS");
 }

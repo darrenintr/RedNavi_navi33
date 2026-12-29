@@ -102,11 +102,34 @@ int main() {
     assert(overlaps(firmwareArea, legacyGraphics.mqd));
     assert(overlaps(firmwareArea, legacyGraphics.rptr));
 
+    // Match the individual dword writes, including a packet crossing both
+    // the physical ring end and the 32-bit running pointer's wrap.
+    const uint32_t packet[] = {11, 22, 33, 44, 55, 66, 77};
+    const uint64_t offset = driverGraphics.ring.offset;
+    auto expected = nativeMemory;
+    for (uint32_t start : {0u, 1u, 7u, UINT32_MAX - 2u}) {
+        for (uint32_t i = 0; i < 7; ++i) expected[offset / 4 + ((start + i) & 7)] = packet[i];
+        assert(native.tryWriteHostRing(offset, 8, start, packet, 7));
+        assert(nativeMemory == expected);
+    }
+    // A declined span must leave every byte for the original scalar path.
+    assert(!native.tryWriteHostRing(offset, 8, 0, nullptr, 1));
+    assert(!native.tryWriteHostRing(offset, 8, 0, packet, 0));
+    assert(!native.tryWriteHostRing(offset, 0, 0, packet, 1));
+    assert(!native.tryWriteHostRing(offset, 7, 0, packet, 1));
+    assert(!native.tryWriteHostRing(offset, 4, 0, packet, 4));
+    assert(!native.tryWriteHostRing(offset, 4, 0, packet, 5));
+    assert(!native.tryWriteHostRing(offset + 1, 8, 0, packet, 1));
+    assert(!native.tryWriteHostRing(native.bytes - 4, 8, 0, packet, 1));
+    assert(!native.tryWriteHostRing(UINT64_MAX - 3, 8, 0, packet, 1));
+    assert(nativeMemory == expected);
+
     // The old, validated Navi32 VRAM placement has exactly the same GPU
     // fields while CPU accesses use its VRAM offset, never the MC address.
     const Workspace local = Workspace::vram(GpuVa(0x800C400000ull), VramOffset(0x0C400000), kWorkspaceBytes);
     assert(validateLayout(local) == Error::Ok);
     assert(local.queue(kComputeBlock, kComputeRingBytes, &compute) == Error::Ok);
+    assert(!local.tryWriteHostRing(compute.ring.offset, 8, 0, packet, 1));
     assert(compute.mqd.gpu.value == 0x800C442000ull);
     assert(compute.ring.gpu.value >> 8 == 0x800C4450ull);
     assert(local.write32(compute.ring.offset, 0xC0310800, VramRecorder::write, &vram) == Error::Ok);
@@ -129,6 +152,7 @@ int main() {
     };
     for (const auto &w : bad) {
         assert(!w.valid());
+        assert(!w.tryWriteHostRing(0, 8, 0, packet, 1));
         assert(validateLayout(w) != Error::Ok);
         assert(w.write32(0, 0, VramRecorder::write, &vram) != Error::Ok);
         assert(w.read32(0, &value, VramRecorder::read, &vram) != Error::Ok);

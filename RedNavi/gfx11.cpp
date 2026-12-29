@@ -114,6 +114,13 @@ static inline void mesWr32(struct rn_device *adev, u64 off, u32 v) {
     if (gMesMemoryError != rn_mes::Error::Ok) return;
     gMesMemoryError = gMesMemory.write32(off, v, mesVramWrite, adev);
 }
+static inline void mesWriteRingDwords(struct rn_device *adev, u64 offset, u32 mask,
+                                      u32 wptr, const u32 *packet, u32 count) {
+    if (gMesMemoryError != rn_mes::Error::Ok) return;
+    if (gMesMemory.tryWriteHostRing(offset, mask + 1u, wptr, packet, count)) return;
+    for (u32 i = 0; i < count; ++i)
+        mesWr32(adev, offset + ((wptr + i) & mask) * 4, packet[i]);
+}
 static u64 mesGpuAddress(u64 off, u64 bytes = 4, u64 alignment = 4) {
     rn_mes::Region region;
     if (gMesMemoryError != rn_mes::Error::Ok) return 0;
@@ -1991,7 +1998,8 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
             if (gMappedUsesMes && gMesMemoryError != rn_mes::Error::Ok) return -EIO;
             if (now != rptr) { rptr = now; spins = 1; }                         // the queue is working through a long backlog (a stress test: 2.3 s per 32 submits): not stuck
         }
-        for (u32 i = 0; i < n; i++) write(data + ((w + i) & mmask) * 4, pk[i]);
+        if (gMappedUsesMes) mesWriteRingDwords(adev, data, mmask, w, pk, n);
+        else for (u32 i = 0; i < n; i++) write(data + ((w + i) & mmask) * 4, pk[i]);
         write(wptrOff, w + n); write(wptrOff + 4, 0);          // the write-back word of the wptr, as mesRingSubmit keeps it
         (void)read(data + (((w + n - 1) & mmask) * 4));                    // the ring writes must have landed before the kick
         if (gMappedUsesMes && gMesMemoryError != rn_mes::Error::Ok) return -EIO;
@@ -3935,7 +3943,7 @@ static bool gfxRingEmit(struct rn_device *adev, const u32 *pk, u32 n) {
     const u32 mask = kGfxRingBytes / 4 - 1;
     const u64 data = gGfxBlk + kRingAt;
     const u32 w = gGfxWptr;
-    for (u32 i = 0; i < n; i++) mesWr32(adev, data + ((w + i) & mask) * 4, pk[i]);
+    mesWriteRingDwords(adev, data, mask, w, pk, n);
     mesWr32(adev, gGfxBlk + 0x1008, w + n); mesWr32(adev, gGfxBlk + 0x100C, 0);
     (void)mesRd32(adev, data + (((w + n - 1) & mask) * 4));
     if (gMesMemoryError != rn_mes::Error::Ok) return false;
