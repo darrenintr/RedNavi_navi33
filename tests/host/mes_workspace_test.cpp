@@ -108,7 +108,7 @@ int main() {
     const uint64_t offset = driverGraphics.ring.offset;
     auto expected = nativeMemory;
     for (uint32_t start : {0u, 1u, 7u, UINT32_MAX - 2u}) {
-        for (uint32_t i = 0; i < 7; ++i) expected[offset / 4 + ((start + i) & 7)] = packet[i];
+        for (uint32_t i = 0; i < 7; ++i) expected[offset / 4 + (uint64_t(start) + i) % 8] = packet[i];
         assert(native.tryWriteHostRing(offset, 8, start, packet, 7));
         assert(nativeMemory == expected);
     }
@@ -121,6 +121,8 @@ int main() {
     assert(!native.tryWriteHostRing(offset, 4, 0, packet, 5));
     assert(!native.tryWriteHostRing(offset + 1, 8, 0, packet, 1));
     assert(!native.tryWriteHostRing(native.bytes - 4, 8, 0, packet, 1));
+    assert(!native.tryWriteHostRing(native.bytes - 4, 8, 0, packet, 7));
+    assert(!native.tryWriteHostRing(offset, 1u << 31, UINT32_MAX, packet, 7));
     assert(!native.tryWriteHostRing(UINT64_MAX - 3, 8, 0, packet, 1));
     assert(nativeMemory == expected);
 

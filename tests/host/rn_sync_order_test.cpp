@@ -78,6 +78,13 @@ void testTimelineDecisions() {
     // Zero-seq entries are ignored.
     const PendingEntry zeroSeq[] = {{5u, 0u, 0u}};
     assert(decideTimelineWait(false, 5u, zeroSeq, 1u, kRingGfx) == SubmitWaitAction::WaitForAttach);
+
+    // Equal points from different owners keep the first valid attachment.
+    const PendingEntry tied[] = {
+        {UINT64_MAX, 0u, 1u}, {UINT64_MAX, 0xc0000001u, 2u}, {UINT64_MAX, 0x80000001u, 3u},
+    };
+    assert(decideTimelineWait(false, UINT64_MAX, tied, 3, kRingVcn) == SubmitWaitAction::SameRingOrdered);
+    assert(decideTimelineWait(false, UINT64_MAX, tied, 3, kRingGfx) == SubmitWaitAction::WaitForCompletion);
 }
 
 void testTimelineRetirement() {
@@ -148,7 +155,15 @@ void testBatchAttachments() {
     assert(retirementOrder[0] == 1 && retirementOrder[1] == 3);
     aliases = true;
 
+    // Three free slots. Equal points on the same handle or an alias each
+    // need a slot. Reject the fourth before visiting the final binary output.
+    a.npend = 1;
+    const Ref repeated[] = {{1, 42}, {1, 42}, {2, 42}, {2, 42}, {3, 0}};
+    assert(run(repeated, 3) && retired == 3 && a.npend == 1);
+    assert(!run(repeated, 5) && lookups == 4 && retired == 4 && a.npend == 1);
+
     // The second timeline retirement can observe new fence progress.
+    a.npend = 3;
     advance = true;
     const Ref mixed[] = {{1, 10}, {2, 0}, {3, 11}, {2, 12}};
     assert(run(mixed, 4) && lookups == 4 && retired == 3 && a.npend == 2);

@@ -9,6 +9,7 @@
 
 static unsigned reads, writes, delays;
 static bool poisonOnDelay;
+static uint32_t *advanceRptrOnDelay;
 // asic.cpp owns the register-offset table pointer of the kext; the test device is the 11.0.3 variant, the primary table.
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 extern "C" {
@@ -17,7 +18,14 @@ void IOLockFree(IOLock *) {}
 void IOLockLock(IOLock *) {}
 void IOLockUnlock(IOLock *) {}
 void IOLog(const char *, ...) {}
-void rn_delay_us(unsigned long) { ++delays; if (poisonOnDelay) gMesMemoryError = rn_mes::Error::OutsideWorkspace; }
+void rn_delay_us(unsigned long) {
+    ++delays;
+    if (poisonOnDelay) gMesMemoryError = rn_mes::Error::OutsideWorkspace;
+    if (advanceRptrOnDelay) {
+        ++*advanceRptrOnDelay;
+        advanceRptrOnDelay = nullptr;
+    }
+}
 void rn_sleep_ms(unsigned long) { ++delays; if (poisonOnDelay) gMesMemoryError = rn_mes::Error::OutsideWorkspace; }
 uint64_t rn_now_ns(void) {          // a clock that moves, so that a bounded wait ends
     static uint64_t now = 0;
@@ -71,6 +79,19 @@ int main() {
     gGfxBlk = rn_mes::kWorkspaceBytes - 0x2000;
     gGfxWptr = 0;
     assert(gfxSubmit() == -EIO && gGfxWptr == 0 && gGfxLastVmid == 2 && doorbells == previousDoorbells);
+    // Inject a truncated ring with space for only the first eight words.
+    // Even if the scalar fallback wrote a prefix, it must never publish it.
+    gMesMemoryError = rn_mes::Error::Ok;
+    gGfxBlk = rn_mes::kWorkspaceBytes - kRingAt - 4096;
+    gGfxWptr = 4096 / 4 - 8;
+    memory[(gGfxBlk + rn_mes::kRptrAt) / 4] = gGfxWptr;
+    const auto shadow = (gGfxBlk + rn_mes::kWptrAt) / 4;
+    memory[shadow] = memory[shadow + 1] = UINT32_MAX;
+    const auto writesBefore = writes;
+    assert(gfxSubmit() == -EIO && gGfxWptr == 4096 / 4 - 8 && gGfxLastVmid == 2);
+    assert(memory[shadow] == UINT32_MAX && memory[shadow + 1] == UINT32_MAX);
+    assert(writes == writesBefore && doorbells == previousDoorbells);
+
     gMapped = true;
     gMappedUsesMes = true;
     gMappedRingAt = rn_mes::kRingAt;
@@ -125,10 +146,11 @@ int main() {
         const uint32_t mask = (gfx ? kGfxRingBytes : gMappedRingBytes) / 4 - 1;
         const auto bell = (gfx ? kGfxDoorbell : gMappedDoorbell) / 2;
         auto &wptr = gfx ? gGfxWptr : gMappedWptr;
-        auto submit = [&](uint32_t start) {
+        auto &rptr = memory[(block + rn_mes::kRptrAt) / 4];
+        auto submit = [&](uint32_t start, uint32_t read) {
             wptr = start;
             gGfxLastVmid = UINT32_MAX;
-            memory[(block + rn_mes::kRptrAt) / 4] = start & mask;
+            rptr = read;
             memory[(block + rn_mes::kWptrAt) / 4 + 1] = UINT32_MAX;
             doorbells[bell] = UINT64_MAX;
             const int rc = gfx
@@ -139,13 +161,18 @@ int main() {
             assert(memory[(block + rn_mes::kWptrAt) / 4 + 1] == 0);
         };
         auto *ring = &memory[(block + rn_mes::kRingAt) / 4];
-        submit(0);
-        const uint32_t n = wptr;
-        assert(n > 8 && n <= mask);
+        submit(0, 0);
+        const uint32_t n = gfx ? 24u : 16u;
+        assert(wptr == n);
         const std::vector<uint32_t> linear(ring, ring + n);
         for (uint32_t i = 0; i <= mask; ++i) ring[i] = 0xA5A5A5A5;
         const uint32_t start = UINT32_MAX - 7;
-        submit(start);
+        // With the reserved slot, rptr == start + n leaves n - 1 free.
+        // Releasing one dword must suffice across ring and WPTR wrap.
+        delays = 0;
+        advanceRptrOnDelay = &rptr;
+        submit(start, (start + n) & mask);
+        assert(delays == 1 && !advanceRptrOnDelay);
         assert(wptr == start + n);
         for (uint32_t i = 0; i <= mask; ++i)
             assert(ring[(start + i) & mask] == (i < n ? linear[i] : 0xA5A5A5A5));

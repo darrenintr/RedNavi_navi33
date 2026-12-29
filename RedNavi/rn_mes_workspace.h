@@ -174,7 +174,8 @@ struct Workspace {
         return Error::Ok;
     }
     // Keep the same volatile dword writes while checking the host ring
-    // span once. The caller uses the original write32 path on false.
+    // span once. A false return leaves memory unchanged. The caller's
+    // scalar fallback can still write a prefix before a later word fails.
     bool tryWriteHostRing(uint64_t offset, uint32_t ringDwords, uint32_t wptr,
                           const uint32_t *words, uint32_t count) const {
         if (backing != Backing::Host || !words || !count || count >= ringDwords ||

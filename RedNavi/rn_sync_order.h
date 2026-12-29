@@ -67,11 +67,16 @@ bool checkAttachmentPrefix(const Ref *refs, uint32_t count, Find find, Retire re
         resolved[i] = object;
         if (refs[i].point == 0) continue;
         retire(*object);
+        // At most i earlier outputs can alias this object. Count them
+        // only if the current output might exceed the remaining slots.
+        if (object->npend >= object->kPendCap) return false;
+        const uint32_t room = object->kPendCap - object->npend;
+        if (room > i) continue;
         uint32_t extra = 1;
         for (uint32_t j = 0; j < i; ++j) {
             if (refs[j].point != 0 && resolved[j] == object) ++extra;
         }
-        if (object->npend + extra > object->kPendCap) return false;
+        if (extra > room) return false;
     }
     return true;
 }
@@ -124,6 +129,7 @@ inline SubmitWaitAction decideTimelineWait(bool done, uint64_t waitPoint,
             found = true;
             bestPoint = pend[i].point;
             bestSeq = pend[i].seq;
+            if (bestPoint == waitPoint) break; // First exact match wins ties.
         }
     }
     if (!found) return SubmitWaitAction::WaitForAttach;
