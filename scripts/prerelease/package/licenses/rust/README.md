@@ -1,6 +1,6 @@
 # Rust crate notices
 
-This inventory covers the registry crates selected by the locked normal/build dependency graph for the rn-m2v release library on `x86_64-apple-darwin`. It excludes Cargo.lock packages absent from that graph (such as target-specific or development-only packages) and local path dependencies, which are inventoried with their source snapshot separately. Each crate folder contains the original top-level license/notice files extracted from the corresponding Cargo `.crate` archive. `../source-inputs/rust/` contains those archives; its SHA256SUMS values were checked against Cargo.lock.
+This inventory covers the registry crates selected by the locked normal/build dependency graph for the rn-m2v release library on `x86_64-apple-darwin`. It excludes Cargo.lock packages absent from that graph (such as target-specific or development-only packages) and local path dependencies, which are inventoried with their source snapshot separately. Each crate folder contains the original top-level license/notice files extracted from the corresponding Cargo `.crate` archive. The `rust/` directory in the companion source archive contains these crates. Its SHA256SUMS values were checked against Cargo.lock.
 
 | Crate | Version | SPDX expression | Cargo.lock SHA-256 | Included notice files |
 |---|---:|---|---|---|

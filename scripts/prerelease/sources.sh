@@ -87,9 +87,9 @@ FSR_PATHS=(LICENSE.txt sdk/include sdk/src/components/fsr3upscaler sdk/src/compo
     sdk/src/backends/vk/shaders/frameinterpolation sdk/src/backends/vk/shaders/opticalflow)
 archive_part "$FSR314_SDK" "$FSR_SHA" FidelityFX-SDK "${FSR_PATHS[@]}"
 
-: "${RN_VULKAN_HEADERS:?export RN_VULKAN_HEADERS at the pinned Vulkan-Headers Git checkout}"
-RN_VULKAN_HEADERS=$(cd "$RN_VULKAN_HEADERS" && pwd -P)
-archive_part "$RN_VULKAN_HEADERS" "$VULKAN_HEADERS_SHA" Vulkan-Headers LICENSE.md LICENSES include
+: "${RN_VULKAN_HEADERS:?export RN_VULKAN_HEADERS pointing at the Vulkan include directory}"
+headers_repo=$(git -C "$RN_VULKAN_HEADERS" rev-parse --show-toplevel)
+archive_part "$headers_repo" "$VULKAN_HEADERS_SHA" Vulkan-Headers LICENSE.md LICENSES include
 
 FFMPEG_SHA=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 FFMPEG_NAME=ffmpeg-8.1.3.tar.xz
