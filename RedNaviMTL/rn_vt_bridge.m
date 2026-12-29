@@ -128,8 +128,10 @@ extern CFDictionaryRef VTDecoderSessionGetDestinationPixelBufferAttributes(RNVTV
 
 static rn_vk_video_ctx_t *g_vt_vk_ctx = NULL;
 static rn_vk_video_caps_t g_vt_caps;
+#ifndef RN_VT_STREAM_ENCODER
 static int g_decode_queue_key = 0;
 static int g_xfer_queue_key = 0;
+#endif
 
 #ifndef RN_VT_DECODE_ONLY
 static rn_vk_venc_ctx_t *g_vt_venc_ctx = NULL;
@@ -178,6 +180,7 @@ typedef OSStatus (*pfn_VTCopyVideoEncoderList)(CFDictionaryRef, CFArrayRef *);
 typedef OSStatus (*pfn_VTCopySupportedPropertyDictionaryForEncoder)(
     int32_t, int32_t, CMVideoCodecType, CFDictionaryRef, CFStringRef *, CFDictionaryRef *);
 
+#ifndef RN_VT_STREAM_ENCODER
 static pfn_VTIsHardwareDecodeSupported orig_VTIsHardwareDecodeSupported;
 static pfn_VTDecompressionSessionCreate orig_VTDecompressionSessionCreate;
 static pfn_VTDecompressionSessionDecodeFrame orig_VTDecompressionSessionDecodeFrame;
@@ -186,6 +189,7 @@ static pfn_VTDecompressionSessionInvalidate orig_VTDecompressionSessionInvalidat
 static pfn_VTDecompressionSessionWaitForAsynchronousFrames orig_VTDecompressionSessionWaitForAsynchronousFrames;
 static pfn_VTDecompressionSessionFinishDelayedFrames orig_VTDecompressionSessionFinishDelayedFrames;
 static pfn_VTDecompressionSessionCanAcceptFormatDescription orig_VTDecompressionSessionCanAcceptFormatDescription;
+#endif
 static pfn_VTSessionCopyProperty orig_VTSessionCopyProperty;
 static pfn_VTSessionSetProperty orig_VTSessionSetProperty;
 static pfn_VTSessionSetProperties orig_VTSessionSetProperties;
@@ -200,6 +204,7 @@ static pfn_VTCompressionSessionInvalidate orig_VTCompressionSessionInvalidate;
 static pfn_VTCopyVideoEncoderList orig_VTCopyVideoEncoderList;
 static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPropertyDictionaryForEncoder;
 
+#ifndef RN_VT_STREAM_ENCODER
 // -----------------------------------------------------------------------------
 // Toll-free bridged session class + weak-box registry
 // -----------------------------------------------------------------------------
@@ -216,7 +221,9 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
 @implementation RNVTWeakBox
 @end
 #endif
+#endif
 
+#ifndef RN_VT_STREAM_ENCODER
 // A sample the decoder has seen since the last sync sample. A flush resets the backend's references, and the
 // next non-sync sample can only be decoded after these have been decoded again.
 @interface RNVTRetainedSample : NSObject {
@@ -672,6 +679,7 @@ static BOOL rn_vt_select_decode_pixel_format(CFDictionaryRef attrs, uint32_t bit
     return NO;
 }
 
+#endif
 #ifndef RN_VT_DECODE_ONLY
 // -----------------------------------------------------------------------------
 // Lazy VkDevice context initialization helpers
@@ -744,6 +752,7 @@ static int rn_vt_attach_vk(rn_vk *vk) {
     shared.bridge_shared_surface_v2 = vinfo.bridge_shared_surface_v2;
     shared.bridge_read_only_host_import = vinfo.bridge_read_only_host_import;
 
+#ifndef RN_VT_STREAM_ENCODER
     if (vinfo.decode_queue_family >= 0) {
         rn_vk_video_caps_t caps;
         memset(&caps, 0, sizeof(caps));
@@ -757,6 +766,7 @@ static int rn_vt_attach_vk(rn_vk *vk) {
         }
     }
 
+#endif
     if (vinfo.encode_queue_family >= 0 && !rn_vt_encode_disabled()) {
         rn_vk_venc_caps_t ecaps;
         memset(&ecaps, 0, sizeof(ecaps));
@@ -806,20 +816,24 @@ static int rn_vt_ensure_attached(void) {
     return rn_vt_attach_vk(vk);
 }
 
+#ifndef RN_VT_STREAM_ENCODER
 static rn_vk_video_ctx_t *rn_vt_ensure_ctx(void) {
     return rn_vt_ensure_attached() ? g_vt_vk_ctx : NULL;
 }
 
+#endif
 static rn_vk_venc_ctx_t *rn_vt_ensure_enc_ctx(void) {
     return rn_vt_ensure_attached() ? g_vt_venc_ctx : NULL;
 }
 
+#ifndef RN_VT_STREAM_ENCODER
 static uint32_t rn_vt_current_codec_mask(void) {
     if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_caps.codecs_mask;
     if (atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire)) return 0;
     return atomic_load_explicit(&g_vt_probed_codec_mask, memory_order_acquire);
 }
 
+#endif
 static uint32_t rn_vt_current_enc_codec_mask(void) {
     if (rn_vt_encode_disabled()) return 0;
     if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_venc_caps.codecs_mask;
@@ -831,6 +845,7 @@ static uint32_t rn_vt_current_enc_codec_mask(void) {
 // Hooked public VideoToolbox entry points
 // -----------------------------------------------------------------------------
 
+#ifndef RN_VT_STREAM_ENCODER
 static Boolean hook_VTIsHardwareDecodeSupported(CMVideoCodecType codecType) {
     rn_vk_video_codec_t c;
     if (atomic_load(&g_vt_bridge_on) && rn_cm_codec(codecType, &c) &&
@@ -839,6 +854,7 @@ static Boolean hook_VTIsHardwareDecodeSupported(CMVideoCodecType codecType) {
     }
     return orig_VTIsHardwareDecodeSupported ? orig_VTIsHardwareDecodeSupported(codecType) : false;
 }
+#endif
 #else
 // The standalone decoder has its own Vulkan Video device. It never
 // creates a Metal device or interposes on any VideoToolbox calls.
@@ -852,6 +868,7 @@ static rn_vk_video_ctx_t *rn_vt_ensure_ctx(void) { return g_vt_vk_ctx; }
 static uint32_t rn_vt_current_codec_mask(void) { return g_vt_caps.codecs_mask; }
 #endif
 
+#ifndef RN_VT_STREAM_ENCODER
 // A hardware VCN session for the format, or nil when VCN cannot decode it and a software decoder has to.
 // anyDestination: the decoder session of VideoToolbox converts its decoder's output to what the client asked
 // for, so an instance VideoToolbox created does not have to match the destination attributes itself.
@@ -1663,6 +1680,10 @@ static void rn_vt_schedule_decoder_registration(void) {
     });
 }
 
+#endif // RN_VT_DECODE_ONLY
+#endif // !RN_VT_STREAM_ENCODER
+
+#ifndef RN_VT_DECODE_ONLY
 // -----------------------------------------------------------------------------
 // Hardware Video Encode (VTCompressionSession -> VCN 4.0.4 Vulkan Video Encode)
 // -----------------------------------------------------------------------------
@@ -1719,6 +1740,8 @@ typedef struct {
     uint32_t              _inflightHead;
     uint32_t              _inflightCount;
     BOOL                  _realTime;
+    BOOL                  _requestedLowLatency;
+    BOOL                  _loggedFirstPacket;
     BOOL                  _hasDataRateLimit;
     BOOL                  _allowReordering;
     CMTimeScale           _lastTimeScale;
@@ -1795,9 +1818,15 @@ static void rn_vt_enc_dispatch_deliveries(const rn_vt_enc_delivery_t *deliveries
 }
 
 static BOOL rn_vt_enc_async_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) cached = (getenv("RN_VT_ENC_SYNC") != NULL) ? 0 : 1;
-    return cached != 0;
+#ifdef RN_VT_STREAM_ENCODER
+    // The host can also request a real-time stream without the LL selector.
+    return NO;
+#else
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{ enabled = !getenv("RN_VT_ENC_SYNC"); });
+    return enabled;
+#endif
 }
 
 static void rn_vt_enc_sync(RedNaviVTEncodeSession *s, dispatch_block_t block) {
@@ -1883,6 +1912,7 @@ static NSString *rn_vt_enc_id_for_codec(rn_vk_venc_codec_t codec) {
 
 static NSDictionary *rn_vt_enc_supported_props_dict(void) {
     NSMutableDictionary *d = [@{
+        (__bridge NSString *)kVTCompressionPropertyKey_EncoderID: @{},
         (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: @{},
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @{},
         (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits: @{},
@@ -2149,6 +2179,7 @@ static OSStatus hook_VTCompressionSessionCreate(
             s->_cfg.max_bitrate_bps = 12000000ull;
             s->_cfg.constant_qp = 26;
             s->_cfg.low_latency = lowLatency ? true : false;
+            s->_requestedLowLatency = lowLatency;
             s->_realTime = lowLatency;
             s->_codecType = codecType;
             s->_outputCallback = outputCallback;
@@ -2318,7 +2349,8 @@ static OSStatus rn_vt_encode_common(
             }
         }
     }
-    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    if (CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+        return kVTPixelTransferNotSupportedErr;
     __block OSStatus st = noErr;
     __block BOOL queuedAsync = NO;
     rn_vt_enc_delivery_t deliveries[8];
@@ -2378,7 +2410,10 @@ static OSStatus rn_vt_encode_common(
         fout.bitstream = s->_annexbBuf;
         fout.bitstream_cap = s->_annexbCap;
 
-        const BOOL useAsync = (s->_cfg.max_b_frames == 0u) && rn_vt_enc_async_enabled();
+        // The pipelined path retires packets on a later submission or flush. A
+        // remote client can wait for the first keyframe before sending another
+        // frame, or leave the desktop idle indefinitely after a single change.
+        const BOOL useAsync = !s->_requestedLowLatency && s->_cfg.max_b_frames == 0u && rn_vt_enc_async_enabled();
         int encRc = 0;
         if (isRgb) {
             // Fast path: route packed BGRA8/ARGB8 directly through VCN4 GPU compute CSC
@@ -2515,6 +2550,11 @@ static OSStatus rn_vt_encode_common(
             OSStatus bSt = noErr;
             CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, presentationTimeStamp.timescale, duration, &bSt);
             if (!sb) { st = bSt; return; }
+            if (!s->_loggedFirstPacket) {
+                s->_loggedFirstPacket = YES;
+                rn_log("VCN first packet codec=0x%08x %ux%u low_delay=%d key=%d bytes=%zu",
+                       (unsigned)s->_codecType, fw, fh, s->_cfg.low_latency, fout.is_keyframe, fout.bitstream_size);
+            }
             deliveriesPtr[deliveryCount].sbuf = sb;
             deliveriesPtr[deliveryCount].sourceFrameRefCon = sourceFrameRefCon;
             deliveriesPtr[deliveryCount].outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
@@ -2749,6 +2789,11 @@ static OSStatus hook_VTSessionCopyProperty(VTSessionRef session, CFStringRef pro
             if (propertyValueOut) *(CFTypeRef *)propertyValueOut = CFRetain(kCFBooleanTrue);
             return noErr;
         }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_EncoderID)) {
+            if (propertyValueOut)
+                *(CFTypeRef *)propertyValueOut = (__bridge_retained CFStringRef)rn_vt_enc_id_for_codec(enc->_cfg.codec);
+            return noErr;
+        }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_AverageBitRate)) {
             if (propertyValueOut) {
                 __block int64_t bps = 0;
@@ -2801,6 +2846,7 @@ static OSStatus hook_VTSessionCopyProperty(VTSessionRef session, CFStringRef pro
         }
         return kVTPropertyNotSupportedErr;
     }
+#ifndef RN_VT_STREAM_ENCODER
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
         if (!propertyKey) return paramErr;
@@ -2823,6 +2869,7 @@ static OSStatus hook_VTSessionCopyProperty(VTSessionRef session, CFStringRef pro
         }
         return kVTPropertyNotSupportedErr;
     }
+#endif
     return orig_VTSessionCopyProperty
          ? orig_VTSessionCopyProperty(session, propertyKey, allocator, propertyValueOut)
          : kVTInvalidSessionErr;
@@ -2943,9 +2990,9 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
             CFGetTypeID(propertyValue) == CFBooleanGetTypeID()) {
             BOOL rt = CFBooleanGetValue((CFBooleanRef)propertyValue);
             rn_vt_enc_sync(enc, ^{
-                enc->_realTime = rt;
-                enc->_cfg.low_latency = rt ? true : false;
-                if (rt) {
+                enc->_realTime = rt || enc->_requestedLowLatency;
+                enc->_cfg.low_latency = enc->_realTime;
+                if (enc->_realTime) {
                     enc->_allowReordering = NO;
                     if (!enc->_encSession) {
                         enc->_cfg.allow_frame_reordering = false;
@@ -2976,6 +3023,7 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
         }
         return noErr;
     }
+#ifndef RN_VT_STREAM_ENCODER
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
         if (!propertyKey) return paramErr;
@@ -2990,13 +3038,18 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
         }
         return noErr;
     }
+#endif
     return orig_VTSessionSetProperty
          ? orig_VTSessionSetProperty(session, propertyKey, propertyValue)
          : kVTInvalidSessionErr;
 }
 
 static OSStatus hook_VTSessionSetProperties(VTSessionRef session, CFDictionaryRef propertyDictionary) {
-    if (rn_vt_lookup_enc_session(session) || rn_vt_lookup_session(session)) {
+    BOOL handled = rn_vt_lookup_enc_session(session) != nil;
+#ifndef RN_VT_STREAM_ENCODER
+    handled = handled || rn_vt_lookup_session(session) != nil;
+#endif
+    if (handled) {
         if (!propertyDictionary) return noErr;
         NSDictionary *dict = (__bridge NSDictionary *)propertyDictionary;
         OSStatus firstErr = noErr;
@@ -3021,6 +3074,7 @@ static OSStatus hook_VTSessionCopySupportedPropertyDictionary(
         *supportedPropertyDictionaryOut = (__bridge_retained CFDictionaryRef)rn_vt_enc_supported_props_dict();
         return noErr;
     }
+#ifndef RN_VT_STREAM_ENCODER
     RedNaviVTSession *s = rn_vt_lookup_session(session);
     if (s) {
         if (!supportedPropertyDictionaryOut) return paramErr;
@@ -3032,6 +3086,7 @@ static OSStatus hook_VTSessionCopySupportedPropertyDictionary(
         *supportedPropertyDictionaryOut = (__bridge_retained CFDictionaryRef)props;
         return noErr;
     }
+#endif
     return orig_VTSessionCopySupportedPropertyDictionary
          ? orig_VTSessionCopySupportedPropertyDictionary(session, supportedPropertyDictionaryOut)
          : kVTInvalidSessionErr;
@@ -3053,10 +3108,17 @@ static os_unfair_lock g_got_lock = OS_UNFAIR_LOCK_INIT;
 
 static BOOL rn_should_skip_image(const char *path, const struct mach_header *mh) {
     if (!path || (const void *)mh == g_self_image_hdr) return YES;
+#ifdef RN_VT_STREAM_ENCODER
+    // Only the verified host and its streaming library use this adapter.
+    // Keep unrelated libraries, including Apple's VT clients, on native VT.
+    return mh != _dyld_get_image_header(0) &&
+           strcmp(path, "/Applications/StarDesk.app/Contents/Frameworks/libstreamer.dylib") != 0;
+#else
     if (strncmp(path, "/System/Library/", 16) == 0) return YES;
     if (strncmp(path, "/usr/lib/", 9) == 0) return YES;
     if (strstr(path, "RedNaviMTLDriver.bundle") != NULL) return YES;
     return NO;
+#endif
 }
 
 static void rn_rebind_image(const struct mach_header *mh, intptr_t slide) {
@@ -3205,6 +3267,7 @@ static void rn_install_got_hooks(void) {
         }                                                                            \
     } while (0)
 
+#ifndef RN_VT_STREAM_ENCODER
     RN_ADD_VT_HOOK(VTIsHardwareDecodeSupported);
     RN_ADD_VT_HOOK(VTDecompressionSessionCreate);
     RN_ADD_VT_HOOK(VTDecompressionSessionDecodeFrame);
@@ -3213,6 +3276,7 @@ static void rn_install_got_hooks(void) {
     RN_ADD_VT_HOOK(VTDecompressionSessionWaitForAsynchronousFrames);
     RN_ADD_VT_HOOK(VTDecompressionSessionFinishDelayedFrames);
     RN_ADD_VT_HOOK(VTDecompressionSessionCanAcceptFormatDescription);
+#endif
     RN_ADD_VT_HOOK(VTSessionCopyProperty);
     RN_ADD_VT_HOOK(VTSessionSetProperty);
     RN_ADD_VT_HOOK(VTSessionSetProperties);
@@ -3275,7 +3339,9 @@ int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name,
     const uint32_t encMask = rn_vt_encode_disabled() ? 0u : rn_vt_encode_codec_mask_from_vk_ops(video_codec_ops);
 
     rn_vt_install_hooks_once();
+#ifndef RN_VT_STREAM_ENCODER
     if (decMask) rn_vt_schedule_decoder_registration();
+#endif
 
     static dispatch_once_t log_once;
     dispatch_once(&log_once, ^{
@@ -3297,8 +3363,10 @@ int rn_vt_bridge_active(void) {
     return atomic_load(&g_vt_bridge_on) && !atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire);
 }
 
+#ifndef RN_VT_STREAM_ENCODER
 uint32_t rn_vt_register_decoders(uint32_t video_codec_ops, rn_vt_vk_opener_fn opener) {
     if (!rn_vt_bridge_arm(video_codec_ops, opener)) return 0;
     return rn_vt_register_decoders_now();
 }
+#endif
 #endif // RN_VT_DECODE_ONLY

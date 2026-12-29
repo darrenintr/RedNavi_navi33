@@ -1542,6 +1542,10 @@ static pthread_mutex_t g_vk_lib_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_vk_cached_lib = NULL;
 
 static void rn_vk_prepare_env(void) {
+#ifdef RN_VT_NATIVE_ENCODER
+    // A system codec must not change unrelated clients' shader cache policy.
+    return;
+#endif
     // RADV's on-disk shader cache previously returned stale pipelines for QuartzCore; keep off by
     // default unless explicitly opted in via RN_VK_MESA_SHADER_CACHE=1.
     const char *mesaCache = getenv("RN_VK_MESA_SHADER_CACHE");
@@ -1726,8 +1730,20 @@ static int rn_vk_init_internal(const char *dir, rn_vk_probe_info *probeOut, rn_v
     typedef VkResult (*negotiate_t)(uint32_t *);
     negotiate_t neg = (negotiate_t)dlsym(vk->lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
     if (!gipa) { seterr(err, errlen, "no vk_icdGetInstanceProcAddr", 0); goto probe_or_inst_fail; }
+#if defined(RN_VT_STREAM_ENCODER) || defined(RN_VT_NATIVE_ENCODER)
+    // RADV remembers the lowest negotiated version for the entire process.
+    // Like the standalone decoder, keep v7 for VK_LUNARG_direct_driver_loading
+    // so a Metal device can still be created after the encoder probes RADV.
+    uint32_t ver = 7;
+    if (!neg) neg = (negotiate_t)gipa(NULL, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    if (!neg || neg(&ver) != VK_SUCCESS || ver < 7) {
+        seterr(err, errlen, "streaming requires Vulkan ICD interface 7", (int)ver);
+        goto probe_or_inst_fail;
+    }
+#else
     uint32_t ver = 5;
     if (neg) neg(&ver);
+#endif
     vk->gipa = gipa;
 
     PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");

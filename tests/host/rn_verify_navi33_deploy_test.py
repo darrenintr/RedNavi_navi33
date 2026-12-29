@@ -151,6 +151,39 @@ class VerifyNavi33DeployTest(unittest.TestCase):
             self.assertTrue(any("source manifest SHA256" in e for e in errors()))
             sources.write_bytes(b"{}")
             self.assertEqual(errors(), [])
+            stream = mac / "librn_venc.dylib"
+            stream.write_bytes(b"encoder")
+            self.assertTrue(any("without signed user" in e for e in errors()))
+            for uid in (True, 0, 500, "501"):
+                info["RNStarDeskEncoderUID"] = uid
+                plist.write_bytes(plistlib.dumps(info))
+                self.assertTrue(any("encoder admission" in e for e in errors()))
+            info["RNStarDeskEncoderUID"] = 501
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertEqual(errors(), [])
+            stream.unlink()
+            self.assertTrue(any("librn_venc.dylib" in e for e in errors()))
+            del info["RNStarDeskEncoderUID"]
+            native = contents / "Resources/RedNaviVCNEncoder.bundle/Contents"
+            (native / "MacOS").mkdir(parents=True)
+            metadata = native / "Info.plist"
+            metadata.write_bytes((Path(__file__).resolve().parents[2] / "RedNaviVideo/Encoder-Info.plist").read_bytes())
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertTrue(any("without RNVideoEncoders" in e for e in errors()))
+            info["RNVideoEncoders"] = True
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertTrue(any("MacOS/RedNaviVCNEncoder" in e for e in errors()))
+            (native / "MacOS/RedNaviVCNEncoder").write_bytes(b"native")
+            self.assertEqual(errors(), [])
+            valid = metadata.read_bytes()
+            metadata.write_bytes(valid.replace(b"org.rednavi.vcn.hevc", b"org.rednavi.vcn.bad"))
+            self.assertTrue(any("native encoder metadata" in e for e in errors()))
+            metadata.write_bytes(valid)
+            info["RNVideoEncoders"] = 1
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertTrue(any("invalid native encoder" in e for e in errors()))
+            info["RNVideoEncoders"] = True
+            plist.write_bytes(plistlib.dumps(info))
             transport = mac / "librn_targets.dylib"
             transport.write_bytes(b"transport")
             self.assertTrue(any("display transport" in e for e in errors()))

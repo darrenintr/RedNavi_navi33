@@ -1,16 +1,36 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Independent client of VideoToolbox. No linkage to the RedNavi runtime,
-// capture APIs, recorder, or hooks. Only --direct registers an encoder.
+// capture APIs, recorder, or hooks. Only --direct explicitly registers a
+// provider. RN_VT_FIRST_ONLY is one client object used in two link variants.
 #import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
 #import <VideoToolbox/VideoToolbox.h>
-#include <dlfcn.h>
 #include <unistd.h>
 
+#ifdef RN_VT_FIRST_ONLY
+#include <mach-o/dyld.h>
+#else
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#include <dlfcn.h>
 typedef OSStatus (*Factory)(FourCharCode, CFAllocatorRef, void **);
 typedef OSStatus (*RegisterEncoders)(void);
 extern OSStatus VTRegisterVideoEncoderBundleDirectory(CFURLRef);
-static NSString *const identifier = @"org.rednavi.vcn.h264";
+#endif
+typedef struct {
+    CMVideoCodecType type;
+    CFStringRef identifier;
+    const char *argument;
+    const char *name;
+} Codec;
+static const Codec h264 = {kCMVideoCodecType_H264, CFSTR("org.rednavi.vcn.h264"), "h264", "H.264"};
+static const Codec hevc = {kCMVideoCodecType_HEVC, CFSTR("org.rednavi.vcn.hevc"), "hevc", "HEVC"};
+static const Codec *const codecs[] = {&h264, &hevc};
+
+typedef struct {
+    NSMutableArray *samples;
+    const Codec *codec;
+} EncodeOutput;
+
 enum { width = 1920, height = 1080, frames = 9 };
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define OK(x) do { OSStatus rc_ = (x); if (rc_) { fprintf(stderr, "FAIL line %d: %s returned %d\n", __LINE__, #x, rc_); exit(1); } } while (0)
@@ -18,35 +38,45 @@ enum { width = 1920, height = 1080, frames = 9 };
 static CMTime timestamp(int i) { return CMTimeMake(3000 + 2 * i + (i >= 4 ? 11 : 0), 120); }
 static CMTime duration(int i) { return CMTimeSubtract(timestamp(i + 1), timestamp(i)); }
 
+#ifndef RN_VT_FIRST_ONLY
 // This opt-out affects only the test process. A caller requiring RedNavi
 // must see failure. A caller accepting other encoders must still get one.
 static void checkFallback(void) {
     CHECK(!setenv("RN_VIDEO_DISABLE", "1", 1));
-    NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EncoderID: identifier};
     VTCompressionSessionRef cm = NULL;
-    OSStatus rc = VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
-                                             (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &cm);
-    CHECK(rc != noErr && !cm);
-    OK(VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264, NULL, NULL, NULL, NULL, NULL, &cm));
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+        const Codec *codec = codecs[i];
+        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EncoderID:
+                                   (__bridge NSString *)codec->identifier};
+        OSStatus rc = VTCompressionSessionCreate(NULL, width, height, codec->type,
+                                                 (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &cm);
+        CHECK(rc != noErr && !cm);
+        printf("PASS disabled RedNavi %s rejected explicit encoder ID\n", codec->name);
+    }
+    OK(VTCompressionSessionCreate(NULL, width, height, h264.type, NULL, NULL, NULL, NULL, NULL, &cm));
     CFTypeRef name = NULL;
     OK(VTSessionCopyProperty(cm, kVTCompressionPropertyKey_EncoderID, NULL, &name));
-    CHECK(name && !CFEqual(name, (__bridge CFStringRef)identifier));
+    CHECK(name && !CFEqual(name, h264.identifier));
     printf("PASS disabled RedNavi, default selection fell back to %s\n", [(__bridge NSString *)name UTF8String]);
     CFRelease(name);
     VTCompressionSessionInvalidate(cm);
     CFRelease(cm);
 }
 
+#endif
 static void encoded(void *context, void *source, OSStatus rc, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
-    NSMutableArray *samples = (__bridge NSMutableArray *)context;
+    EncodeOutput *output = context;
+    NSMutableArray *samples = output->samples;
     OK(rc);
     CHECK(sb && !(flags & kVTEncodeInfo_FrameDropped) && CMSampleBufferDataIsReady(sb));
+    CHECK(CMSampleBufferGetNumSamples(sb) == 1 && CMSampleBufferGetTotalSampleSize(sb) > 0);
     @synchronized (samples) {
         int i = (int)samples.count;
-        CHECK((intptr_t)source == i + 1);
+        CHECK(i < frames && (intptr_t)source == i + 1);
         CHECK(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sb), timestamp(i)) == 0);
         CHECK(CMTimeCompare(CMSampleBufferGetDuration(sb), duration(i)) == 0);
-        CHECK(CMFormatDescriptionGetMediaSubType(CMSampleBufferGetFormatDescription(sb)) == kCMVideoCodecType_H264);
+        CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sb);
+        CHECK(format && CMFormatDescriptionGetMediaSubType(format) == output->codec->type);
         NSArray *a = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sb, true);
         BOOL sync = ![a[0][(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
         CHECK(sync == (i == 0 || i == 3 || i == 5));
@@ -73,6 +103,11 @@ static void decoded(void *context, void *source, OSStatus rc, VTDecodeInfoFlags 
     CHECK(!(old & (1u << i)));
 }
 
+static NSDictionary *requireHardware(void) {
+    return @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
+}
+
+#ifndef RN_VT_FIRST_ONLY
 static NSNumber *deviceID(void) {
     io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
     if (!gpu) return nil;
@@ -89,11 +124,11 @@ static NSDictionary *requireGPU(NSNumber *rid) {
 
 // Enumeration and session creation are separate steps. The encoder service
 // may reject a hardware request even if the client advertised a candidate.
-static void reportSelection(NSString *label, NSDictionary *spec) {
+static void reportSelection(const Codec *codec, NSString *label, NSDictionary *spec) {
     VTCompressionSessionRef cm = NULL;
-    OSStatus rc = VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
+    OSStatus rc = VTCompressionSessionCreate(NULL, width, height, codec->type,
                                              (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &cm);
-    printf("AVC %s create %d", label.UTF8String, rc);
+    printf("%s %s create %d", codec->name, label.UTF8String, rc);
     if (cm) {
         for (NSString *key in @[(__bridge NSString *)kVTCompressionPropertyKey_EncoderID,
                                 (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
@@ -109,30 +144,32 @@ static void reportSelection(NSString *label, NSDictionary *spec) {
     puts("");
 }
 
-static void checkMissingGPU(void) {
+static void checkMissingGPU(const Codec *codec) {
     VTCompressionSessionRef cm = NULL;
     NSDictionary *spec = requireGPU(@(UINT64_MAX - 1));
-    OSStatus rc = VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
+    OSStatus rc = VTCompressionSessionCreate(NULL, width, height, codec->type,
                                              (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &cm);
     CHECK(rc == kVTCouldNotFindVideoEncoderErr && !cm);
-    puts("PASS nonexistent GPU rejected");
+    printf("PASS %s nonexistent GPU rejected\n", codec->name);
 }
 
-static void roundTrip(NSString *label, NSDictionary *spec, BOOL bgra) {
-    NSMutableArray *samples = [NSMutableArray array];
+#endif
+static void roundTrip(const Codec *codec, NSString *label, NSDictionary *spec, BOOL bgra) {
+    EncodeOutput output = {[NSMutableArray array], codec};
+    NSMutableArray *samples = output.samples;
     VTCompressionSessionRef cm = NULL;
     OSType pixel = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSDictionary *input = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pixel)};
-    OK(VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
+    OK(VTCompressionSessionCreate(NULL, width, height, codec->type,
                                   (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)input, NULL,
-                                  encoded, (__bridge void *)samples, &cm));
+                                  encoded, &output, &cm));
     CFTypeRef name = NULL, hw = NULL;
     OSStatus n = VTSessionCopyProperty(cm, kVTCompressionPropertyKey_EncoderID, NULL, &name);
     OSStatus h = VTSessionCopyProperty(cm, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &hw);
-    printf("AVC session %s, encoder %s (status %d), hardware %s (status %d)\n",
-           label.UTF8String, name ? [(__bridge NSString *)name UTF8String] : "unknown",
+    printf("%s session %s, encoder %s (status %d), hardware %s (status %d)\n",
+           codec->name, label.UTF8String, name ? [(__bridge NSString *)name UTF8String] : "unknown",
            n, hw == kCFBooleanTrue ? "yes" : "unconfirmed", h);
-    CHECK(!n && name && CFEqual(name, (__bridge CFStringRef)identifier) && !h && hw == kCFBooleanTrue);
+    CHECK(!n && name && CFEqual(name, codec->identifier) && !h && hw == kCFBooleanTrue);
     NSNumber *required = spec[(__bridge NSString *)kVTVideoEncoderSpecification_RequiredEncoderGPURegistryID];
     if (required) {
         CFTypeRef gpu = NULL;
@@ -189,75 +226,197 @@ static void roundTrip(NSString *label, NSDictionary *spec, BOOL bgra) {
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription((__bridge CMSampleBufferRef)samples[0]);
     NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:
                                  @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
-    OK(VTDecompressionSessionCreate(NULL, format, NULL, (__bridge CFDictionaryRef)attrs, &cb, &dec));
+    NSDictionary *decodeSpec = @{
+        (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @NO,
+    };
+    OK(VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)decodeSpec,
+                                    (__bridge CFDictionaryRef)attrs, &cb, &dec));
     for (int i = 0; i < frames; i++)
         OK(VTDecompressionSessionDecodeFrame(dec, (__bridge CMSampleBufferRef)samples[i], 0, (void *)(intptr_t)(i + 1), NULL));
+    OK(VTDecompressionSessionFinishDelayedFrames(dec));
     OK(VTDecompressionSessionWaitForAsynchronousFrames(dec));
     VTDecompressionSessionInvalidate(dec);
     CFRelease(dec);
     CHECK(__atomic_load_n(&seen, __ATOMIC_RELAXED) == (1u << frames) - 1);
-    printf("PASS %s to H.264 %dx%d, %d encoded and decoded, PTS gap and keyframes checked\n",
-           bgra ? "BGRA" : "NV12", width, height, frames);
+    printf("PASS %s to %s %dx%d, %d encoded and decoded, PTS gap and keyframes checked\n",
+           bgra ? "BGRA" : "NV12", codec->name, width, height, frames);
+}
+
+#ifdef RN_VT_FIRST_ONLY
+// Only observe mapped images. Do not open the driver or ask for a list.
+static BOOL mapped(const char *suffix) {
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *file = _dyld_get_image_name(i);
+        if (file && strstr(file, suffix)) return YES;
+    }
+    return NO;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc != 3) return 2;
+        const Codec *codec = NULL;
+        for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++)
+            if (!strcmp(argv[1], codecs[i]->argument)) codec = codecs[i];
+        if (!codec) return 2;
+        alarm(30);
+        setbuf(stdout, NULL);
+        BOOL provider = mapped("/Contents/MacOS/RedNaviVCNEncoder");
+        BOOL driver = mapped("/Contents/MacOS/RedNaviMTLDriver");
+        printf("Before first session: native provider %d, Metal driver %d\n", provider, driver);
+        CHECK(!driver);
+        if (!strcmp(argv[2], "nv12") || !strcmp(argv[2], "bgra")) {
+            roundTrip(codec, @"first hardware request", requireHardware(), !strcmp(argv[2], "bgra"));
+            return 0;
+        }
+        BOOL software = !strcmp(argv[2], "software");
+        if (!software && strcmp(argv[2], "disabled")) return 2;
+        if (!software) CHECK(!provider);
+        NSDictionary *spec = software ? @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO
+        } : nil;
+        VTCompressionSessionRef session = NULL;
+        OK(VTCompressionSessionCreate(NULL, width, height, codec->type, (__bridge CFDictionaryRef)spec,
+                                      NULL, NULL, NULL, NULL, &session));
+        CFTypeRef value = NULL;
+        OK(VTSessionCopyProperty(session, kVTCompressionPropertyKey_EncoderID, NULL, &value));
+        NSString *name = CFBridgingRelease(value);
+        CHECK(name.length && ![name hasPrefix:@"org.rednavi."]);
+        if (!software) CHECK(!mapped("/Contents/MacOS/RedNaviVCNEncoder"));
+        printf("PASS %s %s selected %s\n", codec->name, argv[2], name.UTF8String);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        return 0;
+    }
+}
+#else
+static void registerDirect(const char *path) {
+    NSBundle *bundle = [NSBundle bundleWithURL:[NSURL fileURLWithPath:@(path) isDirectory:YES]];
+    CHECK(bundle && [bundle load]);
+    NSArray *implementations = bundle.infoDictionary[@"CMClassImplementations"];
+    void *lib = dlopen(bundle.executablePath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    CHECK(lib);
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+        const Codec *codec = codecs[i];
+        NSString *factory = nil;
+        for (NSDictionary *implementation in implementations) {
+            if ([implementation[@"CMClassImplementationID"] isEqual:(__bridge NSString *)codec->identifier]) {
+                CHECK(!factory);
+                factory = implementation[@"CMFactoryFunction"];
+            }
+        }
+        CHECK(factory.length > 0);
+        Factory create = (Factory)dlsym(lib, factory.UTF8String);
+        CHECK(create);
+        void *instance = (void *)1;
+        CHECK(create(kCMVideoCodecType_AV1, NULL, &instance) && !instance);
+    }
+    RegisterEncoders registerEncoders = (RegisterEncoders)dlsym(lib, "RedNaviVTRegisterEncoders");
+    CHECK(registerEncoders);
+    OK(registerEncoders());
+    OK(registerEncoders());
+    puts("DIRECT registration in this test process only");
+}
+
+static NSArray *copyEncoders(void) {
+    CFArrayRef list = NULL;
+    OK(VTCopyVideoEncoderList(NULL, &list));
+    return CFBridgingRelease(list);
+}
+
+static unsigned nativeCount(const Codec *codec, NSArray *encoders, BOOL logAvailable) {
+    unsigned visible = 0;
+    for (NSDictionary *row in encoders) {
+        if ([row[(__bridge NSString *)kVTVideoEncoderList_CodecType] unsignedIntValue] != codec->type) continue;
+        NSString *name = row[(__bridge NSString *)kVTVideoEncoderList_EncoderID];
+        BOOL hw = [row[(__bridge NSString *)kVTVideoEncoderList_IsHardwareAccelerated] boolValue];
+        if (logAvailable)
+            printf("%s available %s, hardware %s\n", codec->name, name.UTF8String ?: "(missing)", hw ? "yes" : "no");
+        if (hw && [name isEqual:(__bridge NSString *)codec->identifier]) visible++;
+    }
+    return visible;
+}
+
+static BOOL reportSnapshot(const char *label, NSArray *encoders) {
+    unsigned avc = nativeCount(&h264, encoders, NO), h265 = nativeCount(&hevc, encoders, NO);
+    printf("%s native encoders: H.264 %u, HEVC %u\n", label, avc, h265);
+    return avc != 0 && h265 != 0;
+}
+
+static BOOL checkDiscovery(const Codec *codec, NSArray *encoders, NSNumber *rid, BOOL direct) {
+    unsigned visible = nativeCount(codec, encoders, YES);
+    if (!visible) {
+        reportSelection(codec, @"default", nil);
+        if (rid) reportSelection(codec, @"required GPU", requireGPU(rid));
+        printf("UNAVAILABLE RedNavi %s encoder\n", codec->name);
+        return NO;
+    }
+    CHECK(visible == 1 && rid);
+    roundTrip(codec, @"default", nil, NO);
+    roundTrip(codec, @"required GPU", requireGPU(rid), NO);
+    roundTrip(codec, @"explicit", @{
+        (__bridge NSString *)kVTVideoEncoderSpecification_EncoderID: (__bridge NSString *)codec->identifier,
+        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+    }, NO);
+    roundTrip(codec, @"default", nil, YES);
+    if (direct) checkMissingGPU(codec);
+    return YES;
+}
+
+static int usage(void) {
+    fprintf(stderr, "usage: rn_vt_encoder_test --direct BUNDLE | --directory DIR | --system | --metal-first\n"
+                    "       rn_vt_encoder_test --hardware-first h264|hevc | --list-first h264|hevc\n");
+    return 2;
 }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        alarm(20);
+        alarm(60);
         setbuf(stdout, NULL);
-        if (argc == 3 && !strcmp(argv[1], "--direct")) {
-            NSBundle *bundle = [NSBundle bundleWithURL:[NSURL fileURLWithPath:@(argv[2]) isDirectory:YES]];
-            CHECK(bundle && [bundle load]);
-            NSDictionary *impl = [bundle.infoDictionary[@"CMClassImplementations"] firstObject];
-            CHECK([impl[@"CMClassImplementationID"] isEqual:identifier]);
-            void *lib = dlopen(bundle.executablePath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
-            CHECK(lib);
-            Factory create = (Factory)dlsym(lib, [impl[@"CMFactoryFunction"] UTF8String]);
-            CHECK(create);
-            void *instance = (void *)1;
-            CHECK(create(kCMVideoCodecType_HEVC, NULL, &instance) && !instance);
-            RegisterEncoders registerEncoders = (RegisterEncoders)dlsym(lib, "RedNaviVTRegisterEncoders");
-            CHECK(registerEncoders);
-            OK(registerEncoders());
-            OK(registerEncoders());
-            puts("DIRECT registration in this test process only");
+        BOOL hardwareFirst = argc == 3 && !strcmp(argv[1], "--hardware-first");
+        BOOL listFirst = argc == 3 && !strcmp(argv[1], "--list-first");
+        if (hardwareFirst || listFirst) {
+            for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+                const Codec *codec = codecs[i];
+                if (strcmp(argv[2], codec->argument)) continue;
+                // Only list-first makes a VideoToolbox call before the session create.
+                if (listFirst) reportSnapshot("First list", copyEncoders());
+                roundTrip(codec, listFirst ? @"hardware after one list" : @"hardware first", requireHardware(), NO);
+                return 0;
+            }
+            return usage();
+        }
+        BOOL direct = argc == 3 && !strcmp(argv[1], "--direct");
+        BOOL metalFirst = argc == 2 && !strcmp(argv[1], "--metal-first");
+        BOOL system = argc == 2 && !strcmp(argv[1], "--system");
+        if (direct) {
+            registerDirect(argv[2]);
         } else if (argc == 3 && !strcmp(argv[1], "--directory")) {
             NSURL *dir = [NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];
             OK(VTRegisterVideoEncoderBundleDirectory((__bridge CFURLRef)dir));
             puts("DIRECTORY discovery without factory registration");
-        } else if (argc == 2 && !strcmp(argv[1], "--system")) {
+        } else if (system) {
             puts("SYSTEM discovery without registration or driver loading by this test");
+        } else if (metalFirst) {
+            printf("METAL FIRST enumerated %lu devices before VideoToolbox\n",
+                   (unsigned long)MTLCopyAllDevices().count);
         } else {
-            fprintf(stderr, "usage: rn_vt_encoder_test --direct BUNDLE | --directory DIR | --system\n");
-            return 2;
+            return usage();
         }
-        CFArrayRef encoders = NULL;
-        OK(VTCopyVideoEncoderList(NULL, &encoders));
-        unsigned visible = 0;
-        for (NSDictionary *row in CFBridgingRelease(encoders)) {
-            if ([row[(__bridge NSString *)kVTVideoEncoderList_CodecType] unsignedIntValue] != kCMVideoCodecType_H264) continue;
-            NSString *name = row[(__bridge NSString *)kVTVideoEncoderList_EncoderID];
-            BOOL hw = [row[(__bridge NSString *)kVTVideoEncoderList_IsHardwareAccelerated] boolValue];
-            printf("AVC available %s, hardware %s\n", name.UTF8String, hw ? "yes" : "no");
-            if (hw && [name isEqual:identifier]) visible++;
+        NSArray *encoders = copyEncoders();
+        if ((system || metalFirst) && !reportSnapshot("First list", encoders)) {
+            puts("First list lacked at least one RedNavi encoder. Querying one fresh list.");
+            encoders = copyEncoders();
+            reportSnapshot("Second list", encoders);
         }
         NSNumber *rid = deviceID();
         if (rid) printf("RedNaviAccel2 registry ID 0x%llx\n", rid.unsignedLongLongValue);
-        if (!visible) {
-            reportSelection(@"default", nil);
-            if (rid) reportSelection(@"required GPU", requireGPU(rid));
-            puts("UNAVAILABLE RedNavi H.264 encoder");
-            return 3;
+        BOOL allVisible = YES;
+        for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+            if (!checkDiscovery(codecs[i], encoders, rid, direct)) allVisible = NO;
         }
-        CHECK(visible == 1 && rid);
-        roundTrip(@"default", nil, NO);
-        roundTrip(@"required GPU", requireGPU(rid), NO);
-        roundTrip(@"explicit", @{(__bridge NSString *)kVTVideoEncoderSpecification_EncoderID: identifier,
-                                 (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES}, NO);
-        roundTrip(@"default", nil, YES);
-        if (!strcmp(argv[1], "--direct")) {
-            checkMissingGPU();
-            checkFallback();
-        }
-        return 0;
+        if (direct) checkFallback();
+        return allVisible ? 0 : 3;
     }
 }
+#endif

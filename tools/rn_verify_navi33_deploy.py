@@ -225,6 +225,30 @@ def verify_bundle(
         errors.append(f"unknown Metal backend: {backend!r}")
     m2v = backend == "rn-m2v" or external.is_file()
     required = [vk_dir / "libvulkan_radeon.dylib"]
+    native = vk_dir.parent / "RedNaviVCNEncoder.bundle"
+    native_binary = native / "Contents/MacOS/RedNaviVCNEncoder"
+    if "RNVideoEncoders" in info:
+        if not m2v or info["RNVideoEncoders"] is not True or info.get("RNVideoDecoder") is not True:
+            errors.append("invalid native encoder configuration")
+        metadata = native / "Contents/Info.plist"
+        required += [native_binary, metadata]
+        try:
+            codec_info = plistlib.loads(metadata.read_bytes())
+            codecs = codec_info.get("CMClassImplementations", [])
+            pairs = {(row.get("CMClassImplementationID"), row.get("CMMatchingInfo", {}).get("VTCodecType"))
+                     for row in codecs if row.get("CMFactoryFunction") == "RedNaviVCNEncoderCreate"
+                     and row.get("CMClassID") == "com.apple.videotoolbox.videoencoder"
+                     and row.get("CMMatchingInfo", {}).get("VTIsHardwareAccelerated") is True}
+            if (native.is_symlink() or (native / "Contents").is_symlink()
+                    or (native / "Contents/MacOS").is_symlink()
+                    or codec_info.get("CFBundleIdentifier") != "org.rednavi.RedNaviVCNEncoder"
+                    or codec_info.get("CFBundleExecutable") != native_binary.name
+                    or len(codecs) != 2 or pairs != {("org.rednavi.vcn.h264", "avc1"), ("org.rednavi.vcn.hevc", "hvc1")}):
+                errors.append("unexpected native encoder metadata")
+        except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException) as exc:
+            errors.append(f"unreadable native encoder metadata: {exc}")
+    elif native.exists() or native.is_symlink():
+        errors.append("native encoder present without RNVideoEncoders")
     translator = vk_dir / "librn_air2spirv.dylib"
     air_manifest = vk_dir / "air-manifest.txt"
     if m2v:
@@ -236,6 +260,14 @@ def verify_bundle(
             errors.append("missing or invalid rn-m2v backend or upstream revision")
         required += [external, vk_dir / "libvulkan.1.dylib"]
         decoder = mac / "librn_vcn.dylib"
+        encoder = mac / "librn_venc.dylib"
+        if "RNStarDeskEncoderUID" in info:
+            uid = info["RNStarDeskEncoderUID"]
+            if type(uid) is not int or uid < 501 or info.get("RNVideoDecoder") is not True:
+                errors.append("invalid StarDesk encoder admission")
+            required.append(encoder)
+        elif encoder.exists() or encoder.is_symlink():
+            errors.append("StarDesk encoder without signed user admission")
         transport = mac / "librn_targets.dylib"
         if info.get("RNMetalDCNTargets", False) is not transport.is_file():
             errors.append("rn-m2v display transport does not match the bundle")
@@ -277,7 +309,7 @@ def verify_bundle(
                 errors.append(f"rn-m2v entry points missing or unreadable: {sorted(needed - provided)}")
             if backend and len(provided) != info.get("RNMetalRuntimeExports"):
                 errors.append("rn-m2v export count mismatch")
-        for dylib in [exe] + dylibs:
+        for dylib in [exe] + dylibs + ([native_binary] if native.is_dir() else []):
             res = run_cmd(["otool", "-L", str(dylib)])
             if res.returncode != 0:
                 errors.append(f"otool -L failed for {dylib.name}: {(res.stderr or res.stdout).strip()}")
@@ -300,8 +332,10 @@ def verify_bundle(
         res = run_cmd(["codesign", "--verify", "--deep", "--strict", str(path)])
         if res.returncode != 0:
             errors.append(f"codesign --verify --deep --strict failed: {(res.stderr or res.stdout).strip()}")
+        if native.is_dir() and run_cmd(["codesign", "--verify", "--strict", str(native)]).returncode:
+            errors.append("invalid native encoder signature")
         if require_anchor_ca:
-            targets = [path] + dylibs
+            targets = [path] + dylibs + ([native] if native.is_dir() else [])
             for target in targets:
                 res = run_cmd(["codesign", "-dvvv", str(target)])
                 combined = (res.stdout or "") + "\n" + (res.stderr or "")

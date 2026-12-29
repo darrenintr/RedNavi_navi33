@@ -295,6 +295,27 @@
       "evidence": "E1; host.rn_admission and metalhost.command-lifecycle verify the exact-argument match, the bounded scan, the read of the process's own argv and the precedence of every deny path; no RX 7600 run with an installed bundle yet",
       "match_expected": true,
       "removal_criterion": "Replace with the typed admission policy of ADA-20 once a client role can be established without executable names or arguments."
+    },
+    {
+      "id": "PI-018",
+      "path": "RedNaviVideo/rn_vt_stream_encoder.m",
+      "pattern": "strcmp\\(name, \"StarDeskServer\"\\) && strcmp\\(name, \"rn_stardesk_encoder_test\"\\)",
+      "processes": [
+        "StarDeskServer",
+        "rn_stardesk_encoder_test"
+      ],
+      "decision": "temporary-exception",
+      "classification": "admission-policy",
+      "correctness_impact": true,
+      "owner": "RedNaviVideo",
+      "rationale": "Limit process-local VideoToolbox encoder routing to the streaming host and its standalone test. The opt-in desktop plug-in verifies the host signature, path and user before loading the module. The name check inside the module is an additional scope restriction.",
+      "tests": [
+        "make test-stardesk-encoder",
+        "rn-m2v/tests/stardesk_client.m"
+      ],
+      "evidence": "E3 RX 7600 synthetic low-delay H.264 and HEVC round trips and separate desktop client admission tests. End-to-end client display requires a remote connection.",
+      "match_expected": true,
+      "removal_criterion": "Remove this process-specific bridge once native VideoToolbox selection on Navi 33 supports the low-latency encoder specification used by StarDesk."
     }
   ]
 }

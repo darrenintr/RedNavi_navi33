@@ -19,16 +19,8 @@ bundle="$scratch/RedNaviVCNEncoder.bundle"
 mac="$bundle/Contents/MacOS"
 lib="$bundle/Contents/Resources/vk/libvulkan_radeon.dylib"
 mkdir -p "$mac" "$(dirname "$lib")"
-cp RedNaviVideo/Encoder-Info.plist "$bundle/Contents/Info.plist"
-plutil -lint "$bundle/Contents/Info.plist"
 cp "$icd" "$lib"
-clang -bundle -arch x86_64 -mmacosx-version-min=26.0 -O2 -fobjc-arc -Wall -fvisibility=hidden \
-    -IRedNaviVideo -IRedNaviMTL -I"$vk" RedNaviVideo/rn_vt_encoder.m \
-    RedNaviVideo/rn_vk_video_encode.c RedNaviMTL/rn_vk.c \
-    -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOKit \
-    -Wl,-exported_symbol,_RedNaviVCNEncoderCreate -Wl,-exported_symbol,_RedNaviVTRegisterEncoders \
-    -Wl,-dead_strip -o "$mac/RedNaviVCNEncoder"
-[[ $(nm -gjU "$mac/RedNaviVCNEncoder" | LC_ALL=C sort) == $'_RedNaviVCNEncoderCreate\n_RedNaviVTRegisterEncoders' ]]
+bash tools/rn_compile_vt_encoder.sh "$bundle"
 if [[ ${2:-} == --sign ]]; then
     ca="$HOME/.rednavi-anchor-ca"
     rc="$HOME/rednavi/toolchain/rcodesign-0.29.0/apple-codesign-0.29.0-x86_64-apple-darwin/rcodesign"

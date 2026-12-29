@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Native VideoToolbox H.264 encoder factory. No capture, interposition or
+// Native VideoToolbox H.264 and HEVC encoder factory. No capture, interposition or
 // application-side session emulation. Explicit registration is local to the
 // caller. Loading the bundle alone never changes the client's encoder list.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <os/log.h>
+#include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <sys/stat.h>
 #include <vulkan/vulkan_core.h>
 #include "rn_vk.h"
 #include "rn_vk_video_encode.h"
@@ -56,6 +59,32 @@ extern OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode, CFDictionaryRef,
                                                OSStatus (*)(FourCharCode, CFAllocatorRef, Instance *));
 #define KEY(k) ((__bridge NSString *)kVTCompressionPropertyKey_##k)
 
+typedef struct {
+    CMVideoCodecType type;
+    rn_vk_venc_codec_t backend;
+    VkVideoCodecOperationFlagBitsKHR operation;
+    const char *sampleEntry, *identifier, *name;
+} RNEncoderFormat;
+
+static const RNEncoderFormat formats[] = {
+    {kCMVideoCodecType_H264, RN_VENC_H264, VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
+     "avc1", "org.rednavi.vcn.h264", "H.264"},
+    {kCMVideoCodecType_HEVC, RN_VENC_HEVC, VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR,
+     "hvc1", "org.rednavi.vcn.hevc", "HEVC"},
+};
+
+static const RNEncoderFormat *formatForType(CMVideoCodecType type) {
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        if (formats[i].type == type) return &formats[i];
+    }
+    return NULL;
+}
+
+static CFStringRef profileLevel(const RNEncoderFormat *encoding) {
+    return encoding->backend == RN_VENC_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                            : kVTProfileLevel_H264_Main_AutoLevel;
+}
+
 // RADV opens RedNaviProbe, whereas Metal reports the RedNaviAccel2 entry.
 // Advertise a GPU ID only when both services identify the same PCI device.
 static io_service_t uniqueService(const char *name) {
@@ -99,6 +128,7 @@ static uint64_t acceleratorID(void) {
     rn_vk_venc_config_t cfg;
     rn_vk_venc_frame_out_t packet;
     CMVideoFormatDescriptionRef format;
+    const RNEncoderFormat *encoding;
     uint64_t gpuID;
     BOOL closed, failed, realTime, logged;
 }
@@ -109,8 +139,39 @@ static uint64_t acceleratorID(void) {
 
 static NSString *driverDirectory(void) {
     NSBundle *bundle = [NSBundle bundleForClass:[RNVCNVideoEncoder class]];
-    if (!bundle || bundle == NSBundle.mainBundle) return nil;
-    return [bundle.resourcePath stringByAppendingPathComponent:@"vk"];
+    if (!bundle.resourcePath || bundle == NSBundle.mainBundle) return nil;
+    NSString *local = [bundle.resourcePath stringByAppendingPathComponent:@"vk"];
+    struct stat st;
+    if (!lstat(local.fileSystemRepresentation, &st)) return S_ISDIR(st.st_mode) ? local : nil;
+    if (errno != ENOENT) return nil;
+
+    // The Metal bundle can carry this provider in Contents/Resources
+    // alongside its single copy of the Vulkan resources.
+    NSString *nested = bundle.bundlePath;
+    NSString *resources = nested.stringByDeletingLastPathComponent;
+    NSString *contents = resources.stringByDeletingLastPathComponent;
+    NSString *parent = contents.stringByDeletingLastPathComponent;
+    if (![nested.lastPathComponent isEqualToString:@"RedNaviVCNEncoder.bundle"] ||
+        ![resources.lastPathComponent isEqualToString:@"Resources"] ||
+        ![contents.lastPathComponent isEqualToString:@"Contents"] ||
+        ![parent.lastPathComponent isEqualToString:@"RedNaviMTLDriver.bundle"]) return nil;
+    NSString *shared = [resources stringByAppendingPathComponent:@"vk"];
+    return !lstat(shared.fileSystemRepresentation, &st) && S_ISDIR(st.st_mode) ? shared : nil;
+}
+
+static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_venc_codec_t type,
+                                        CMVideoFormatDescriptionRef *out) {
+    uint8_t headers[4096];
+    size_t length, sizes[8];
+    const uint8_t *sets[8];
+    if (rn_vk_venc_get_headers(encoder, headers, sizeof(headers), &length)) return kVTVideoEncoderMalfunctionErr;
+    int count = rn_vk_venc_extract_param_sets(type, headers, length, sets, sizes, 8);
+    if (type == RN_VENC_HEVC) {
+        if (count < 3) return kVTVideoEncoderMalfunctionErr;
+        return CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, count, sets, sizes, 4, NULL, out);
+    }
+    if (count < 2) return kVTVideoEncoderMalfunctionErr;
+    return CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, count, sets, sizes, 4, out);
 }
 
 @implementation RNVCNVideoEncoder
@@ -127,8 +188,7 @@ static NSString *driverDirectory(void) {
         (d.width & 1) || (d.height & 1) || d.width > 4096 || d.height > 4096 ||
         !rn_vk_video_client_allowed()) return kVTCouldNotFindVideoEncoderErr;
 
-    // Load only the ICD packaged in this bundle. Never use a client's
-    // Vulkan search path, or the Metal plug-in's other runtime libraries.
+    // Use the packaged ICD directory explicitly.
     NSString *directory = driverDirectory();
     if (!directory) return kVTCouldNotFindVideoEncoderErr;
     uint64_t current = acceleratorID();
@@ -137,7 +197,7 @@ static NSString *driverDirectory(void) {
     char error[256] = {0};
     vk = rn_vk_open(directory.fileSystemRepresentation, error, sizeof(error));
     if (!vk) {
-        os_log_error(OS_LOG_DEFAULT, "RedNavi VCN H.264 device unavailable: %{public}s", error);
+        os_log_error(OS_LOG_DEFAULT, "RedNavi VCN %{public}s device unavailable: %{public}s", encoding->name, error);
         return kVTCouldNotFindVideoEncoderErr;
     }
     rn_vk_video_device_info v;
@@ -152,31 +212,27 @@ static NSString *driverDirectory(void) {
     };
     rn_vk_venc_caps_t caps;
     ctx = rn_vk_venc_open_shared(&handles, &caps);
-    if (!ctx || !(caps.codecs_mask & RN_VENC_MASK_H264) || !caps.nv12_supported[RN_VENC_H264] ||
-        (uint32_t)d.width > caps.max_width[RN_VENC_H264] || (uint32_t)d.height > caps.max_height[RN_VENC_H264])
+    rn_vk_venc_codec_t type = encoding->backend;
+    if (!ctx || !(caps.codecs_mask & (1u << type)) || !caps.nv12_supported[type] ||
+        (uint32_t)d.width > caps.max_width[type] || (uint32_t)d.height > caps.max_height[type])
         return kVTCouldNotFindVideoEncoderErr;
     uint64_t bps = MIN(60000000ull, MAX(4000000ull, (uint64_t)d.width * d.height * 60 / 8));
     cfg = (rn_vk_venc_config_t){
-        .codec = RN_VENC_H264, .width = d.width, .height = d.height, .bit_depth = 8,
+        .codec = type, .width = d.width, .height = d.height, .bit_depth = 8,
         .fps_num = 60, .fps_den = 1, .gop_length = 60, .low_latency = true,
         .rc_mode = RN_VENC_RC_VBR, .target_bitrate_bps = bps, .max_bitrate_bps = bps * 3 / 2,
     };
     if (rn_vk_venc_session_create(ctx, &cfg, &encoder)) return kVTCouldNotFindVideoEncoderErr;
-    uint8_t headers[4096];
-    size_t length, sizes[8];
-    const uint8_t *sets[8];
-    if (rn_vk_venc_get_headers(encoder, headers, sizeof(headers), &length)) return kVTVideoEncoderMalfunctionErr;
-    int count = rn_vk_venc_extract_param_sets(RN_VENC_H264, headers, length, sets, sizes, 8);
-    if (count < 2 || CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, count, sets, sizes, 4, &format))
+    if (createFormatDescription(encoder, type, &format) || !format)
         return kVTVideoEncoderMalfunctionErr;
     packet.bitstream_cap = 8u << 20;
     packet.bitstream = malloc(packet.bitstream_cap);
     if (!packet.bitstream) return kVTAllocationFailedErr;
     // Ask VT to negotiate video-range NV12. BGRA is usable only when GPU
     // colour conversion is available on this queue.
-    NSMutableArray *formats = [NSMutableArray arrayWithObject:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
-    if (rn_vk_venc_session_uses_gpu_csc(encoder)) [formats addObject:@(kCVPixelFormatType_32BGRA)];
-    NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: formats,
+    NSMutableArray *pixels = [NSMutableArray arrayWithObject:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
+    if (rn_vk_venc_session_uses_gpu_csc(encoder)) [pixels addObject:@(kCVPixelFormatType_32BGRA)];
+    NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: pixels,
                             (__bridge NSString *)kCVPixelBufferWidthKey: @(d.width),
                             (__bridge NSString *)kCVPixelBufferHeightKey: @(d.height)};
     OSStatus rc = VTEncoderSessionSetPixelBufferAttributes(vt, (__bridge CFDictionaryRef)attrs);
@@ -223,7 +279,7 @@ static NSString *driverDirectory(void) {
     size_t cap = packet.bitstream_size * 2 + 4;
     uint8_t *bytes = malloc(cap);
     if (!bytes) return kVTAllocationFailedErr;
-    int n = rn_vk_venc_annexb_to_length_prefixed_vcl(packet.bitstream, packet.bitstream_size, RN_VENC_H264,
+    int n = rn_vk_venc_annexb_to_length_prefixed_vcl(packet.bitstream, packet.bitstream_size, cfg.codec,
                                                      bytes, cap, NULL);
     CMBlockBufferRef block = NULL;
     if (n <= 0 || CMBlockBufferCreateWithMemoryBlock(NULL, bytes, cap, kCFAllocatorMalloc, NULL, 0, n, 0, &block)) {
@@ -237,6 +293,11 @@ static NSString *driverDirectory(void) {
     if (status) return status;
     if (!packet.is_keyframe) {
         CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(*out, true);
+        if (!a || !CFArrayGetCount(a)) {
+            CFRelease(*out);
+            *out = NULL;
+            return kVTAllocationFailedErr;
+        }
         CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(a, 0);
         CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
     }
@@ -257,7 +318,11 @@ static OSStatus invalidate(Instance instance) {
 
 static void finalize(Instance instance) {
     CFTypeRef *slot = CMBaseObjectGetDerivedStorage(instance);
-    if (slot && *slot) { CFRelease(*slot); *slot = NULL; }
+    if (slot && *slot) {
+        CFTypeRef encoder = *slot;
+        *slot = NULL;
+        CFRelease(encoder);
+    }
 }
 
 static NSDictionary *property(CFStringRef type, BOOL writable) {
@@ -268,15 +333,18 @@ static NSDictionary *property(CFStringRef type, BOOL writable) {
 }
 
 static OSStatus properties(Instance instance, CFDictionaryRef *out) {
-    (void)instance;
     if (!out) return kVTParameterErr;
+    RNVCNVideoEncoder *s = state(instance);
+    if (!s) return kVTInvalidSessionErr;
     NSDictionary *number = property(kVTPropertyType_Number, YES);
+    NSMutableDictionary *profile = [property(kVTPropertyType_Enumeration, YES) mutableCopy];
+    profile[(__bridge NSString *)kVTPropertySupportedValueListKey] = @[(__bridge NSString *)profileLevel(s->encoding)];
     *out = (__bridge_retained CFDictionaryRef)@{
         KEY(UsingHardwareAcceleratedVideoEncoder): property(kVTPropertyType_Boolean, NO),
         KEY(UsingGPURegistryID): property(kVTPropertyType_Number, NO),
         KEY(RealTime): property(kVTPropertyType_Boolean, YES),
         KEY(AllowFrameReordering): property(kVTPropertyType_Boolean, YES),
-        KEY(ProfileLevel): property(kVTPropertyType_Enumeration, YES),
+        KEY(ProfileLevel): profile,
         KEY(AverageBitRate): number, KEY(ExpectedFrameRate): number, KEY(MaxKeyFrameInterval): number,
     };
     return noErr;
@@ -298,7 +366,7 @@ static OSStatus copyProperty(Instance instance, CFStringRef name, CFAllocatorRef
         }
         else if ([key isEqual:KEY(RealTime)]) value = s->realTime ? @YES : @NO;
         else if ([key isEqual:KEY(AllowFrameReordering)]) value = @NO;
-        else if ([key isEqual:KEY(ProfileLevel)]) value = (__bridge NSString *)kVTProfileLevel_H264_Main_AutoLevel;
+        else if ([key isEqual:KEY(ProfileLevel)]) value = (__bridge NSString *)profileLevel(s->encoding);
         else if ([key isEqual:KEY(AverageBitRate)]) value = @(s->cfg.target_bitrate_bps);
         else if ([key isEqual:KEY(ExpectedFrameRate)]) value = @(s->cfg.fps_num);
         else if ([key isEqual:KEY(MaxKeyFrameInterval)]) value = @(s->cfg.gop_length);
@@ -316,7 +384,7 @@ static OSStatus setProperty(Instance instance, CFStringRef name, CFTypeRef value
         if (s->closed || !s->session) return kVTInvalidSessionErr;
         NSString *key = (__bridge NSString *)name;
         if ([key isEqual:KEY(ProfileLevel)])
-            return CFEqual(value, kVTProfileLevel_H264_Main_AutoLevel) ? noErr : kVTPropertyNotSupportedErr;
+            return CFEqual(value, profileLevel(s->encoding)) ? noErr : kVTPropertyNotSupportedErr;
         if ([key isEqual:KEY(RealTime)] || [key isEqual:KEY(AllowFrameReordering)]) {
             if (CFGetTypeID(value) != CFBooleanGetTypeID()) return kVTParameterErr;
             // Allowing reordering does not require the use of B pictures.
@@ -367,8 +435,8 @@ static OSStatus encode(Instance instance, Frame frame, CVPixelBufferRef image, C
                 return rc;
             }
             if (!s->logged) {
-                os_log(OS_LOG_DEFAULT, "RedNavi VCN H.264 first packet, %{public}s, %ux%u queue %d GPU 0x%{public}llx",
-                       rn_vk_device_name(s->vk), s->cfg.width, s->cfg.height,
+                os_log(OS_LOG_DEFAULT, "RedNavi VCN %{public}s first packet, %{public}s, %ux%u queue %d GPU 0x%{public}llx",
+                       s->encoding->name, rn_vk_device_name(s->vk), s->cfg.width, s->cfg.height,
                        rn_vk_venc_caps(s->ctx)->encode_queue_family, s->gpuID);
                 s->logged = YES;
             }
@@ -404,14 +472,21 @@ __attribute__((visibility("default")))
 OSStatus RedNaviVCNEncoderCreate(FourCharCode type, CFAllocatorRef allocator, Instance *out) {
     if (!out) return kVTParameterErr;
     *out = NULL;
-    if (type != kCMVideoCodecType_H264 || !rn_vk_video_client_allowed())
+    const RNEncoderFormat *encoding = formatForType(type);
+    if (!encoding || !rn_vk_video_client_allowed())
         return kVTCouldNotFindVideoEncoderErr;
+    RNVCNVideoEncoder *s = [RNVCNVideoEncoder new];
+    if (!s) return kVTAllocationFailedErr;
+    s->encoding = encoding;
     Instance instance = NULL;
     OSStatus rc = CMDerivedObjectCreate(allocator, &table, VTVideoEncoderGetClassID(), &instance);
-    if (rc || !instance) return rc ?: kVTAllocationFailedErr;
+    if (rc || !instance) {
+        if (instance) CFRelease(instance);
+        return rc ?: kVTAllocationFailedErr;
+    }
     CFTypeRef *slot = CMBaseObjectGetDerivedStorage(instance);
     if (!slot) { CFRelease(instance); return kVTAllocationFailedErr; }
-    *slot = CFBridgingRetain([RNVCNVideoEncoder new]);
+    *slot = CFBridgingRetain(s);
     *out = instance;
     return noErr;
 }
@@ -421,36 +496,74 @@ OSStatus RedNaviVCNEncoderCreate(FourCharCode type, CFAllocatorRef allocator, In
 static _Atomic uint64_t registeredID;
 static OSStatus registeredFactory(FourCharCode type, CFAllocatorRef allocator, Instance *out) {
     OSStatus status = RedNaviVCNEncoderCreate(type, allocator, out);
-    if (!status) state(*out)->gpuID = registeredID;
+    if (!status) state(*out)->gpuID = atomic_load_explicit(&registeredID, memory_order_acquire);
     return status;
 }
 
+// Only the registration caller changes this state. A framework callback can
+// create an encoder while registration is in progress and needs only the ID.
+static atomic_flag registrationInProgress = ATOMIC_FLAG_INIT;
+static unsigned registeredCodecs;
+static BOOL registrationComplete;
+
+static NSDictionary *registrationInfo(const RNEncoderFormat *encoding, NSArray *implementations, uint64_t rid) {
+    for (NSDictionary *impl in implementations) {
+        if (![impl[@"CMClassImplementationID"] isEqual:@(encoding->identifier)]) continue;
+        NSDictionary *matching = impl[@"CMMatchingInfo"];
+        if (![matching[@"VTCodecType"] isEqual:@(encoding->sampleEntry)]) return nil;
+        NSMutableDictionary *info = [impl mutableCopy];
+        [info addEntriesFromDictionary:matching];
+        info[@"VTEncoderMetalRegistryID"] = @(rid);
+        return info;
+    }
+    return nil;
+}
+
+static OSStatus registerEncoders(void) {
+    if (registrationComplete) return noErr;
+    uint64_t rid = acceleratorID();
+    NSString *directory = driverDirectory();
+    if (!rid || !directory ||
+        (registeredCodecs && rid != atomic_load_explicit(&registeredID, memory_order_relaxed)))
+        return kVTCouldNotFindVideoEncoderErr;
+    rn_vk_probe_info probe = {0};
+    char error[256] = {0};
+    if (rn_vk_probe(directory.fileSystemRepresentation, &probe, error, sizeof(error)) || probe.vendor_id != 0x1002)
+        return kVTCouldNotFindVideoEncoderErr;
+
+    NSBundle *bundle = [NSBundle bundleForClass:[RNVCNVideoEncoder class]];
+    NSArray *implementations = bundle.infoDictionary[@"CMClassImplementations"];
+    atomic_store_explicit(&registeredID, rid, memory_order_release);
+    unsigned availableCodecs = 0;
+    OSStatus errorStatus = noErr;
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        const RNEncoderFormat *encoding = &formats[i];
+        if (!(probe.video_codec_ops & encoding->operation)) continue;
+        unsigned bit = 1u << encoding->backend;
+        availableCodecs |= bit;
+        if (registeredCodecs & bit) continue;
+        NSDictionary *info = registrationInfo(encoding, implementations, rid);
+        OSStatus status = info ? VTRegisterVideoEncoderWithInfo(encoding->type, (__bridge CFDictionaryRef)info,
+                                                                registeredFactory)
+                               : kVTCouldNotFindVideoEncoderErr;
+        if (!status) registeredCodecs |= bit;
+        else if (!errorStatus) errorStatus = status;
+    }
+    registrationComplete = availableCodecs && (registeredCodecs & availableCodecs) == availableCodecs;
+    if (registrationComplete) return noErr;
+    return errorStatus ?: kVTCouldNotFindVideoEncoderErr;
+}
+
 // The host keeps this bundle loaded for the lifetime of the process, as VT
-// retains a pointer to the factory. Never cache a registry ID in Info.plist.
+// retains a pointer to the factory. Registration can run inside a Metal loader
+// callback as VT enumerates devices. Do not wait on another registration.
 __attribute__((visibility("default")))
 OSStatus RedNaviVTRegisterEncoders(void) {
     if (!rn_vk_video_client_allowed()) return kVTCouldNotFindVideoEncoderErr;
-    static dispatch_once_t once;
-    static OSStatus result = kVTCouldNotFindVideoEncoderErr;
-    dispatch_once(&once, ^{
-        uint64_t rid = acceleratorID();
-        NSString *directory = driverDirectory();
-        if (!rid || !directory) return;
-        rn_vk_probe_info probe = {0};
-        char error[256] = {0};
-        if (rn_vk_probe(directory.fileSystemRepresentation, &probe, error, sizeof(error)) ||
-            probe.vendor_id != 0x1002 || !(probe.video_codec_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR))
-            return;
-        NSBundle *bundle = [NSBundle bundleForClass:[RNVCNVideoEncoder class]];
-        NSDictionary *impl = [bundle.infoDictionary[@"CMClassImplementations"] firstObject];
-        if (![impl[@"CMClassImplementationID"] isEqual:@"org.rednavi.vcn.h264"] ||
-            ![impl[@"CMMatchingInfo"][@"VTCodecType"] isEqual:@"avc1"]) return;
-        NSMutableDictionary *info = [impl mutableCopy];
-        [info addEntriesFromDictionary:impl[@"CMMatchingInfo"]];
-        info[@"VTEncoderMetalRegistryID"] = @(rid);
-        registeredID = rid;
-        result = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (__bridge CFDictionaryRef)info,
-                                                registeredFactory);
-    });
+    if (atomic_flag_test_and_set_explicit(&registrationInProgress, memory_order_acquire))
+        return kVTVideoEncoderNotAvailableNowErr;
+    OSStatus result;
+    @autoreleasepool { result = registerEncoders(); }
+    atomic_flag_clear_explicit(&registrationInProgress, memory_order_release);
     return result;
 }

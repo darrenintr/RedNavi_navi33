@@ -1270,11 +1270,23 @@ test-vt-decoder: $(MTLBUNDLE) build/rn_vt_decoder_test
 # Native encoder tests. A passing direct test does not imply discovery in
 # another process. None of these recipes installs or changes a system plug-in.
 VT_ENCODER_STAGE := build/vt-native
+# Explicit hardware check of a staged rn-m2v build. The module and its
+# matching RADV dependency stay together under the same bundle.
+STARDESK_BUNDLE ?= $(OUT)/m2v/signed/RedNaviMTLDriver.bundle
+.PHONY: test-stardesk-encoder
+build/rn_stardesk_encoder_test: tests/video/rn_stardesk_encoder_test.m Makefile
+	@mkdir -p build
+	clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework VideoToolbox \
+		-framework CoreMedia -framework CoreVideo $< -o $@
+
+test-stardesk-encoder: build/rn_stardesk_encoder_test
+	$< "$(abspath $(STARDESK_BUNDLE))/Contents/MacOS/librn_venc.dylib"
+
 VT_ENCODER_BIN := $(VT_ENCODER_STAGE)/RedNaviVCNEncoder.bundle/Contents/MacOS/RedNaviVCNEncoder
 .PHONY: vt-encoder vt-encoder-signed test-vt-encoder test-vt-encoder-directory test-vt-encoder-system
 vt-encoder: $(VT_ENCODER_BIN)
 
-$(VT_ENCODER_BIN): tools/rn_build_vt_encoder.sh RedNaviVideo/Encoder-Info.plist RedNaviVideo/rn_vt_encoder.m \
+$(VT_ENCODER_BIN): tools/rn_build_vt_encoder.sh tools/rn_compile_vt_encoder.sh RedNaviVideo/Encoder-Info.plist RedNaviVideo/rn_vt_encoder.m \
 	RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_vk_video.h \
 	RedNaviVideo/rn_venc_csc_spv.h RedNaviMTL/rn_vk.c $(wildcard RedNaviMTL/*.h RedNaviMTL/rn_vk*.inc)
 	tools/rn_build_vt_encoder.sh "$(VT_ENCODER_STAGE)"
@@ -1285,16 +1297,66 @@ vt-encoder-signed:
 build/rn_vt_encoder_test: tests/video/rn_vt_encoder_test.m Makefile
 	@mkdir -p build
 	clang -O2 -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -Wall -Wextra -Werror $< \
-		-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOKit -o $@
+		-framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOKit -framework Metal -o $@
 
 test-vt-encoder: build/rn_vt_encoder_test vt-encoder
-	$< --direct "$(abspath $(VT_ENCODER_STAGE))/RedNaviVCNEncoder.bundle"
+	RN_VT_NATIVE_DISABLE=1 $< --direct "$(abspath $(VT_ENCODER_STAGE))/RedNaviVCNEncoder.bundle"
 
 test-vt-encoder-directory: build/rn_vt_encoder_test vt-encoder
-	$< --directory "$(abspath $(VT_ENCODER_STAGE))"
+	RN_VT_NATIVE_DISABLE=1 $< --directory "$(abspath $(VT_ENCODER_STAGE))"
 
 test-vt-encoder-system: build/rn_vt_encoder_test
 	$< --system
+	$< --metal-first
+	$< --list-first h264
+	$< --list-first hevc
+
+.PHONY: test-vt-encoder-cold
+test-vt-encoder-cold: build/rn_vt_encoder_test
+	@rc=0; for codec in h264 hevc; do $< --hardware-first "$$codec" || rc=1; done; exit $$rc
+
+# Build-time opt-in for client executables. Keep the unmodified system
+# discovery test above independent of this object.
+VT_CLIENT_CFLAGS := -O2 -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -Wall -Wextra -Werror
+VT_CLIENT_LIBS := -framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+.PHONY: vt-encoder-startup test-vt-encoder-linked
+vt-encoder-startup: build/rn_vt_startup.o
+
+build/rn_vt_startup.o: RedNaviVideo/rn_vt_startup.m RedNaviMTL/rn_video_client.h Makefile
+	@mkdir -p build
+	clang $(VT_CLIENT_CFLAGS) -c $< -o $@
+
+build/rn_vt_first.o: tests/video/rn_vt_encoder_test.m Makefile
+	@mkdir -p build
+	clang $(VT_CLIENT_CFLAGS) -DRN_VT_FIRST_ONLY=1 -c $< -o $@
+
+build/rn_vt_first_plain: build/rn_vt_first.o
+	clang $(VT_CLIENT_CFLAGS) -Wl,-dead_strip $^ $(VT_CLIENT_LIBS) -o $@
+
+build/rn_vt_first_linked: build/rn_vt_first.o build/rn_vt_startup.o
+	clang $(VT_CLIENT_CFLAGS) -Wl,-dead_strip $^ $(VT_CLIENT_LIBS) -o $@
+
+test-vt-encoder-linked: build/rn_vt_first_linked build/rn_vt_first_plain
+	@set -e; for bin in $^; do \
+		imports=$$(nm -uj "$$bin"); \
+		if echo "$$imports" | grep -E '^_(MTL(CreateSystemDefaultDevice|CopyAllDevices.*)|VTCopyVideoEncoderList|VTRegister.*)$$'; then exit 1; fi; \
+	done; \
+	for codec in h264 hevc; do \
+		$< "$$codec" nv12; $< "$$codec" bgra; \
+		$< "$$codec" software; RN_VT_NATIVE_DISABLE=1 $< "$$codec" disabled; \
+	done
+
+build/rn_vt_movie_test: tests/video/rn_vt_movie_test.m Makefile
+	@mkdir -p build
+	clang -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations $< \
+		-framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo \
+		-framework VideoToolbox -o $@
+
+.PHONY: test-vt-encoder-movie
+test-vt-encoder-movie: build/rn_vt_movie_test
+	@set -e; work=$$(mktemp -d build/vt-movie.XXXXXXXX); \
+		trap 'rm -f "$$work/h264.mov" "$$work/hevc.mov"; rmdir "$$work"' EXIT; \
+		$< write h264 "$$work/h264.mov"; $< write hevc "$$work/hevc.mov"
 
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
 build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(RN_FFMPEG_LIBS)
