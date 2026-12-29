@@ -7,7 +7,37 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools import rn_catalogue
+from tools import rn_catalogue, rn_catalogue_gen
+
+
+class HostCatalogueTest(unittest.TestCase):
+    def test_host_and_display_recipes(self):
+        recipe = """test-display-host:
+\t$(DISPLAY_OUT)/scanout_test
+other:
+\t./build/unrelated_test
+test: test-display-host
+\t$(call host_cpp,firmware_test,-Itools)
+ifeq ($(HOST_OS),Darwin)
+\t./build/sample_test
+endif
+\tpython3 -I tests/host/smoke_test.py
+\tpython3 tools/rn_repo_lint.py --all
+"""
+        with tempfile.TemporaryDirectory() as root, patch.object(rn_catalogue_gen, "ROOT", root):
+            (Path(root) / "Makefile").write_text(recipe)
+            binaries, commands = rn_catalogue_gen.extract_host_cases()
+        self.assertEqual(binaries, ["scanout_test", "firmware_test", "sample_test"])
+        self.assertEqual(commands, [("smoke_test", "python3 -I tests/host/smoke_test.py"),
+                                    ("invocation44", "python3 tools/rn_repo_lint.py --all")])
+
+    def test_shared_assertions_contribute_to_coverage(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "wrapper.cpp"
+            source.write_text('#include "shared_test.h"\n')
+            (source.parent / "shared_test.h").write_text("reject_invalid(); check_boundary();\n")
+            self.assertEqual(rn_catalogue_gen.kinds_for("wrapper", source),
+                             ["positive", "negative", "boundary"])
 
 
 class ConformanceGateTest(unittest.TestCase):
