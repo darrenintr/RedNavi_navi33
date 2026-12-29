@@ -1074,6 +1074,8 @@ endif
 	$(call host_cpp,navi33_pm_suspend_test)
 	$(CC) -std=c11 -Wall -Wextra -Werror $(HOST_ENCODE_HEADERS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
 	./build/rn_vk_video_encode_test
+	$(CC) -std=c11 -Wall -Wextra -Werror -IRedNaviVideo tests/host/rn_gva_bitstream_test.c -o build/rn_gva_bitstream_test
+	./build/rn_gva_bitstream_test
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(HOST_SHIM_FLAGS) -fvisibility=hidden -Ibuild/toolchain/vulkan-headers/include mesa-bridge/tools/rn_vk_loader_shim.c -o build/libvulkan.1.test.dylib
 	@for sym in vkCreateInstance vkCreateDevice vkQueueSubmit2 vkCmdBeginRendering vkCopyMemoryToImage vkCmdPushDescriptorSet vkCreateMetalSurfaceEXT vkCreateMacOSSurfaceMVK vkCreateSwapchainKHR; do \
 		$(HOST_SHIM_NM) build/libvulkan.1.test.dylib | grep -q " $(HOST_SHIM_PREFIX)$$sym$$" || { echo "missing loader shim export $$sym"; exit 1; }; \
