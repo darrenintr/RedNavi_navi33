@@ -6,6 +6,7 @@
 // (/tmp/rednavi-metal-<uid>.log) shows what it needs; the picture is written as a PNG. Environment of QuartzCore (for instance CA_DISABLE_INPLACE_SHADERS=1) can be set when running it.
 // usage: ca_renderer_test <RedNaviMTLDriver.bundle|system> <out.png>   (RN_METAL_COMPUTE=1, RN_VK_DIR=..., DYLD_LIBRARY_PATH=... as for the harness)
 // RN_COMPOSITE_FRAMES=N measures N changing 1080p frames rendered into an IOSurface after warmup.
+#import "rn_mtl_probe_device.h"
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -270,15 +271,7 @@ int main(int argc, char **argv) {
             const BOOL loaded = [b loadAndReturnError:&e];
             printf("bundle load: %d\n", loaded);
             if (!loaded) { fprintf(stderr, "%s\n", e.description.UTF8String); return 3; }
-            Class k = objc_getClass("RedNaviMTLDevice");
-            io_service_t svc = 0; io_iterator_t it;
-            if (k && IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
-                io_object_t o;
-                while (!svc && (o = IOIteratorNext(it))) { if (IOObjectConformsTo(o, "IOAccelerator")) svc = o; else IOObjectRelease(o); }
-            }
-            if (!k || !svc) { puts("no RedNaviMTLDevice class or accelerator"); return 3; }
-            id d = ((id (*)(id, SEL))objc_msgSend)((id)k, sel_registerName("alloc"));
-            dev = ((id (*)(id, SEL, unsigned))objc_msgSend)(d, sel_registerName("initWithAcceleratorPort:"), svc);
+            if (!rn_probe_loaded_device(&dev)) { puts("no RedNaviMTLDevice class or accelerator"); return 3; }
         }
         if (!dev) { puts("no device"); return 4; }
         printf("device %s (%s)\n", dev.name.UTF8String, class_getName(object_getClass(dev)));

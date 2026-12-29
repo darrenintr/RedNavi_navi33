@@ -22,17 +22,10 @@
 #import <objc/message.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
-#include <execinfo.h>
-#include <signal.h>
-#include <unistd.h>
+#include "rn_probe_crash.h"
 #include <time.h>
 
 enum { W = 512, H = 512 };
-
-static void on_crash(int sig, siginfo_t *si, void *uc) {
-    char b[128]; int n = snprintf(b, sizeof(b), "\nSIGNAL %d at address %p\n", sig, si->si_addr); write(2, b, n);
-    void *bt[30]; int nb = backtrace(bt, 30); backtrace_symbols_fd(bt, nb, 2); _exit(139);
-}
 
 // The input: a colour gradient with a checker over it, opaque. Premultiplied BGRA8, as kCIFormatBGRA8 is read.
 static NSData *make_source(void) {
@@ -302,9 +295,7 @@ static int icon_batch(id<MTLDevice> device, CGColorSpaceRef space) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
-        static char alt[65536]; stack_t ss = {alt, sizeof(alt), 0}; sigaltstack(&ss, NULL);
-        struct sigaction sa = {0}; sa.sa_sigaction = on_crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
+        rn_probe_install_crash_handler();
         if (argc < 2) { puts("usage: rn_coreimage_test <bundle|system> [--icon-startup|--icon-batch|case ...]"); return 2; }
         id<MTLDevice> dev = open_device(argv[1]);
         if (!dev) { puts("no device"); return 4; }
