@@ -193,6 +193,8 @@ struct rn_wsi_metal_swapchain {
     uint64_t vblank_seq;
     uint64_t last_presented_vblank;
     uint64_t last_vblank_ns;
+    uint64_t last_present_ns;
+    uint64_t fallback_tick_ns; // last monotonic pacing deadline, zero when following CoreVideo
     bool vblank_active;
     bool vblank_stopping;
     uint32_t width;
@@ -208,7 +210,6 @@ struct rn_wsi_metal_swapchain {
     uint64_t present_count;
     uint64_t shared_vram_present_count;
     uint64_t dropped_count;
-    uint64_t last_present_ns;
     uint64_t refresh_period_ns;
     bool disable_fifo_pace;
     bool shared_vram_eligible;
@@ -337,7 +338,6 @@ static uint64_t rn_wsi_query_refresh_period_ns(uint32_t display_id, void *displa
 static int32_t rn_wsi_vblank_callback(void *displayLink, const void *inNow, const void *inOutputTime,
                                       uint64_t flagsIn, uint64_t *flagsOut, void *userInfo)
 {
-    (void)displayLink;
     (void)inNow;
     (void)inOutputTime;
     (void)flagsIn;
@@ -346,9 +346,11 @@ static int32_t rn_wsi_vblank_callback(void *displayLink, const void *inNow, cons
     if (!sc)
         return 0;
     pthread_mutex_lock(&sc->vblank_lock);
-    sc->vblank_seq++;
-    sc->last_vblank_ns = rn_wsi_now_ns();
-    pthread_cond_broadcast(&sc->vblank_cond);
+    if (sc->display_link == displayLink && !sc->vblank_stopping) {
+        sc->vblank_seq++;
+        sc->last_vblank_ns = rn_wsi_now_ns();
+        pthread_cond_broadcast(&sc->vblank_cond);
+    }
     pthread_mutex_unlock(&sc->vblank_lock);
     return 0;
 }
@@ -427,6 +429,24 @@ static void rn_wsi_sync_display_link(struct rn_wsi_metal_swapchain *sc, uint32_t
     pthread_mutex_lock(&sc->vblank_lock);
     if (sc->display_link == link && !sc->vblank_stopping)
         sc->vblank_active = true;
+    pthread_mutex_unlock(&sc->vblank_lock);
+}
+
+// Called at creation or under sc->lock, serializing link changes with mode queries.
+// The callback needs only vblank_lock. Never hold it across CoreVideo calls.
+static void rn_wsi_configure_pacing(struct rn_wsi_metal_swapchain *sc, uint32_t did)
+{
+    const bool paced = sc->present_mode != RN_WSI_PRESENT_MODE_IMMEDIATE && !sc->disable_fifo_pace;
+    const uint32_t old_did = sc->display_id;
+    rn_wsi_sync_display_link(sc, did, paced);
+    const uint64_t period = paced ? rn_wsi_query_refresh_period_ns(did, sc->display_link) : 0;
+    pthread_mutex_lock(&sc->vblank_lock);
+    if (period != sc->refresh_period_ns || old_did != sc->display_id) {
+        sc->refresh_period_ns = period;
+        sc->last_presented_vblank = sc->vblank_seq;
+        sc->fallback_tick_ns = 0;
+        pthread_cond_broadcast(&sc->vblank_cond);
+    }
     pthread_mutex_unlock(&sc->vblank_lock);
 }
 
@@ -898,12 +918,7 @@ int rn_wsi_metal_swapchain_create(struct rn_wsi_metal_surface *surface,
     pthread_mutex_lock(&surface->lock);
     sc->display_id = rn_wsi_resolve_display_id(surface->root_layer);
     pthread_mutex_unlock(&surface->lock);
-    const bool want_vsync =
-        (desc->present_mode == RN_WSI_PRESENT_MODE_FIFO || desc->present_mode == RN_WSI_PRESENT_MODE_MAILBOX);
-    rn_wsi_sync_display_link(sc, sc->display_id, want_vsync);
-    sc->refresh_period_ns = desc->disable_fifo_pace
-                                ? 0ull
-                                : rn_wsi_query_refresh_period_ns(sc->display_id, sc->display_link);
+    rn_wsi_configure_pacing(sc, sc->display_id);
 
     @autoreleasepool {
         bool wants_edr = false;
@@ -1188,94 +1203,94 @@ int rn_wsi_metal_swapchain_set_present_mode(struct rn_wsi_metal_swapchain *swapc
         did = rn_wsi_resolve_display_id(swapchain->surface->root_layer);
         pthread_mutex_unlock(&swapchain->surface->lock);
     }
-    const bool want_vsync =
-        (present_mode == RN_WSI_PRESENT_MODE_FIFO || present_mode == RN_WSI_PRESENT_MODE_MAILBOX);
+    rn_wsi_configure_pacing(swapchain, did ? did : swapchain->display_id);
     pthread_mutex_unlock(&swapchain->lock);
-
-    rn_wsi_sync_display_link(swapchain, did ? did : swapchain->display_id, want_vsync);
-    if (want_vsync && !swapchain->disable_fifo_pace) {
-        uint64_t period = rn_wsi_query_refresh_period_ns(did ? did : swapchain->display_id,
-                                                         swapchain->display_link);
-        pthread_mutex_lock(&swapchain->lock);
-        swapchain->refresh_period_ns = period;
-        pthread_mutex_unlock(&swapchain->lock);
-    }
     return RN_WSI_SUCCESS;
+}
+
+// The first FIFO present and the first MAILBOX dequeue are unpaced. Consume
+// all callbacks through the actual flush, including any during fence/CA work.
+static void rn_wsi_note_present(struct rn_wsi_metal_swapchain *sc)
+{
+    pthread_mutex_lock(&sc->vblank_lock);
+    sc->last_present_ns = rn_wsi_now_ns();
+    if (sc->last_presented_vblank != sc->vblank_seq)
+        sc->fallback_tick_ns = 0;
+    sc->last_presented_vblank = sc->vblank_seq;
+    pthread_mutex_unlock(&sc->vblank_lock);
+}
+
+// Called with vblank_lock only. A live link gets half a period of jitter
+// tolerance. If callbacks stop, pace subsequent frames on absolute monotonic
+// deadlines until the link resumes. Do not charge publication time each frame.
+static void rn_wsi_wait_refresh_locked(struct rn_wsi_metal_swapchain *sc)
+{
+    const uint64_t period = sc->refresh_period_ns;
+    const bool active = sc->vblank_active && !sc->vblank_stopping;
+    if (!period || (!active && !sc->last_present_ns))
+        return;
+
+    const uint64_t start = rn_wsi_now_ns();
+    const bool recovering = sc->fallback_tick_ns != 0;
+    const uint64_t base = recovering ? sc->fallback_tick_ns :
+                          (sc->last_present_ns ? sc->last_present_ns : start);
+    uint64_t deadline = base + period;
+    if (active && !recovering)
+        deadline += period / 2;
+
+    while (sc->refresh_period_ns == period) {
+        if (active && (!sc->vblank_active || sc->vblank_stopping))
+            return;
+        if (active && sc->vblank_seq != sc->last_presented_vblank) {
+            sc->last_presented_vblank = sc->vblank_seq;
+            if (!recovering || sc->last_vblank_ns >= sc->last_present_ns + period / 2) {
+                sc->fallback_tick_ns = 0;
+                return;
+            }
+            // A delayed callback just after a fallback present belongs to
+            // that frame. Let the next callback take over without a burst.
+            deadline = sc->last_present_ns + period + period / 2;
+        }
+        const uint64_t now = rn_wsi_now_ns();
+        if (now >= deadline) {
+            // Discard missed ticks after an idle window or scheduler stall.
+            sc->fallback_tick_ns = (start >= deadline || now - deadline >= period / 2) ? now : deadline;
+            return;
+        }
+        const uint64_t remaining = deadline - now;
+        struct timespec rel = {
+            .tv_sec = (time_t)(remaining / 1000000000ull),
+            .tv_nsec = (long)(remaining % 1000000000ull),
+        };
+        const int rc = pthread_cond_timedwait_relative_np(&sc->vblank_cond, &sc->vblank_lock, &rel);
+        if (rc && rc != ETIMEDOUT && rc != EINTR)
+            return;
+    }
 }
 
 int rn_wsi_metal_swapchain_wait_vsync(struct rn_wsi_metal_swapchain *swapchain)
 {
     if (!swapchain)
         return RN_WSI_ERROR_INVALID_ARG;
-    if (swapchain->disable_fifo_pace || swapchain->refresh_period_ns == 0ull)
+    pthread_mutex_lock(&swapchain->lock);
+    if (!swapchain->refresh_period_ns) {
+        pthread_mutex_unlock(&swapchain->lock);
         return RN_WSI_SUCCESS;
+    }
 
     // Periodically check whether the window migrated to another display (e.g. 60Hz -> 144Hz).
     if (swapchain->surface && (swapchain->present_count % 30ull) == 0ull) {
         pthread_mutex_lock(&swapchain->surface->lock);
         const uint32_t new_did = rn_wsi_resolve_display_id(swapchain->surface->root_layer);
         pthread_mutex_unlock(&swapchain->surface->lock);
-        if (new_did != 0u && new_did != swapchain->display_id) {
-            rn_wsi_sync_display_link(swapchain, new_did, true);
-            const uint64_t new_period = rn_wsi_query_refresh_period_ns(new_did, swapchain->display_link);
-            pthread_mutex_lock(&swapchain->lock);
-            swapchain->refresh_period_ns = new_period;
-            pthread_mutex_unlock(&swapchain->lock);
-        }
+        if (new_did != 0u && new_did != swapchain->display_id)
+            rn_wsi_configure_pacing(swapchain, new_did);
     }
 
-    const uint64_t period = swapchain->refresh_period_ns;
-    // Prefer true CoreVideo CVDisplayLink VBlank synchronization with bounded timeout.
     pthread_mutex_lock(&swapchain->vblank_lock);
-    if (swapchain->vblank_active && !swapchain->vblank_stopping) {
-        const uint64_t target_seq = swapchain->last_presented_vblank;
-        if (swapchain->vblank_seq <= target_seq) {
-            uint64_t bound_ns = period * 2ull;
-            if (bound_ns < 40000000ull)
-                bound_ns = 40000000ull;
-            if (bound_ns > 100000000ull)
-                bound_ns = 100000000ull;
-            const uint64_t start_ns = rn_wsi_now_ns();
-            while (swapchain->vblank_seq <= target_seq &&
-                   swapchain->vblank_active && !swapchain->vblank_stopping) {
-                const uint64_t elapsed_ns = rn_wsi_now_ns() - start_ns;
-                if (elapsed_ns >= bound_ns)
-                    break;
-                const uint64_t rem_ns = bound_ns - elapsed_ns;
-                struct timespec rel = {
-                    .tv_sec = (time_t)(rem_ns / 1000000000ull),
-                    .tv_nsec = (long)(rem_ns % 1000000000ull),
-                };
-                if (pthread_cond_timedwait_relative_np(&swapchain->vblank_cond, &swapchain->vblank_lock, &rel) == ETIMEDOUT)
-                    break;
-            }
-        }
-        const bool got_vblank = (swapchain->vblank_seq > target_seq);
-        if (got_vblank)
-            swapchain->last_presented_vblank = swapchain->vblank_seq;
-        pthread_mutex_unlock(&swapchain->vblank_lock);
-        if (got_vblank)
-            return RN_WSI_SUCCESS;
-    } else {
-        pthread_mutex_unlock(&swapchain->vblank_lock);
-    }
-
-    // Fallback: monotonic refresh-interval pacing when display is headless/asleep.
-    const uint64_t last_ns = swapchain->last_present_ns;
-    if (period > 0ull && last_ns > 0ull) {
-        const uint64_t now = rn_wsi_now_ns();
-        const uint64_t target = last_ns + period;
-        if (target > now) {
-            uint64_t delta = target - now;
-            if (delta > period)
-                delta = period;
-            struct timespec ts = {
-                .tv_sec = (time_t)(delta / 1000000000ull),
-                .tv_nsec = (long)(delta % 1000000000ull),
-            };
-            nanosleep(&ts, NULL);
-        }
-    }
+    pthread_mutex_unlock(&swapchain->lock);
+    rn_wsi_wait_refresh_locked(swapchain);
+    pthread_mutex_unlock(&swapchain->vblank_lock);
     return RN_WSI_SUCCESS;
 }
 
@@ -1370,7 +1385,7 @@ int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
         if (swapchain->present_mode == RN_WSI_PRESENT_MODE_FIFO &&
             !swapchain->disable_fifo_pace &&
             swapchain->refresh_period_ns > 0ull &&
-            swapchain->last_present_ns > 0ull) {
+            swapchain->present_count > 0ull) {
             pthread_mutex_unlock(&swapchain->lock);
             (void)rn_wsi_metal_swapchain_wait_vsync(swapchain);
             pthread_mutex_lock(&swapchain->lock);
@@ -1492,6 +1507,7 @@ int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
         if (!surface_lost) {
             // Flush this thread's CATransaction outside both locks.
             [CATransaction flush];
+            rn_wsi_note_present(swapchain);
         }
 
         // For non-shared presents, relock with kIOSurfaceLockAvoidSync outside both locks
@@ -1515,7 +1531,6 @@ int rn_wsi_metal_swapchain_present_ex(struct rn_wsi_metal_swapchain *swapchain,
             swapchain->present_count++;
             if (shared_published)
                 swapchain->shared_vram_present_count++;
-            swapchain->last_present_ns = rn_wsi_now_ns();
         }
         swapchain->presenting_count--;
         pthread_cond_broadcast(&swapchain->avail_cond);

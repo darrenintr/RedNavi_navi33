@@ -7382,10 +7382,18 @@ static void test_no_copy_textures(id<MTLCommandQueue> queue) {
     memset(pages, 0x63, bytes);
     [client syncFromBuffer];
     assert(!memcmp(rn_vk_image_staging(client->img), pages, bytes));
-    // Revoke a sampled row inside a cached mapping. No worker may dereference
+    // A cursor-sized update can be a single changed byte outside the former
+    // rotating sample. Observe it immediately, even on a stripe boundary.
+    const size_t changedRows[] = {1023, 0, 255, 256, 513, 768};
+    for (unsigned i = 0; i < sizeof(changedRows) / sizeof(changedRows[0]); i++) {
+        pages[changedRows[i] * 4096 + 4095] ^= 0x5a;
+        assert([client syncFromBuffer]);
+        assert(!memcmp(rn_vk_image_staging(client->img), pages, bytes));
+    }
+    // Revoke a row inside a cached mapping. No worker may dereference
     // it directly, and a failed scan must leave the old plane intact.
     assert(rn_range_live(pages, bytes, true));
-    const size_t bad = (client->srcPhase % RN_CLIENT_SAMPLE_STEP * 4096) & ~(page - 1);
+    const size_t bad = bytes / 2;
     assert(!mprotect(pages + bad, page, PROT_NONE));
     [client syncFromBuffer];
     assert(!client->srcRaw && !mprotect(pages + bad, page, PROT_READ | PROT_WRITE));
@@ -7395,7 +7403,7 @@ static void test_no_copy_textures(id<MTLCommandQueue> queue) {
     assert(!rn_texture_over_bytes(device, desc, pages, bytes, 0, 4096, nil));
     assert(!mprotect(pages, page, PROT_READ | PROT_WRITE));
 
-    // Even a page outside this frame's rotating sample must be live.
+    // Check an inaccessible page near the beginning as well.
     desc.width = page / 4;
     desc.height = bytes / page;
     client = rn_texture_over_bytes(device, desc, pages, bytes, 0, page, nil);
@@ -7713,7 +7721,7 @@ static void test_surface_seed_validation(RedNaviMTLTexture *t) {
     const uint32_t prior = IOSurfaceGetSeed(s);
     assert(!IOSurfaceLock(s, 0, NULL) && !IOSurfaceUnlock(s, 0, NULL));
     assert(IOSurfaceGetSeed(s) != prior);
-    atomic_store(&g_seed_sample, 1);
+    atomic_store(&t->seedSample, 1);
     for (unsigned i = 0; i < 9; i++) assert([t syncFromSurface]);
     rn_seed_audit_take(&audit);
     assert(audit.compared == 1 && audit.seed_moved == 1 && !audit.changed_wo_seed);
@@ -7726,7 +7734,7 @@ static void test_surface_seed_validation(RedNaviMTLTexture *t) {
     for (unsigned i = 0; i < 2; i++) {
         for (unsigned j = 0; j < RN_SEED_WARMUP; j++) assert([t syncFromSurface]);
         base[0] ^= 1;
-        atomic_store(&g_seed_sample, 0);
+        atomic_store(&t->seedSample, 0);
         failSurfaceLock = s;
         if (i) {
             RNDispatch *read = [RNDispatch new];
@@ -7838,7 +7846,7 @@ static void test_surface_patch_reader(RedNaviMTLTexture *t) {
 
     rn_seed_audit audit;
     rn_seed_audit_take(&audit);
-    atomic_store(&g_seed_sample, 1);
+    atomic_store(&t->seedSample, 1);
     for (unsigned batch = 0; batch < 8; batch++) {
         assert(!IOSurfaceLock(s, 0, NULL));
         *(uint32_t *)IOSurfaceGetBaseAddress(s) = 110 + batch;
@@ -8185,7 +8193,7 @@ static void test_surface_patch_rewrap(void) {
     // Deliberately emulate a producer modifying pixels without a seed bump.
     for (unsigned i = 0; i < RN_SEED_WARMUP; i++) assert([next syncFromSurface]);
     const uint32_t seed = IOSurfaceGetSeed(s);
-    atomic_store(&g_seed_sample, 0);
+    atomic_store(&next->seedSample, 0);
     for (unsigned i = 0; i < 3; i++) {
         base[0] = 43 + i;
         assert(IOSurfaceGetSeed(s) == seed && [next syncFromSurface]);
@@ -8345,11 +8353,13 @@ static void pipe_wait(dispatch_semaphore_t sem) {
 }
 static kern_return_t pipe_test_io(io_connect_t port, uint32_t selector, const void *in, size_t size,
                                   void *out, size_t *outSize) {
-    if (!pipeSlot) return IOConnectCallStructMethod(port, selector, in, size, out, outSize);
+    if (!pipeSlot && !(pipeID && port == MACH_PORT_DEAD))
+        return IOConnectCallStructMethod(port, selector, in, size, out, outSize);
     assert(port == MACH_PORT_DEAD);
     if (selector == RN_UC_DCN_ACQUIRE) {
         const struct rn_uc_dcn_acquire *req = in;
         assert(size == sizeof(*req) && req->iosurface_id == pipeID && *outSize == sizeof(struct rn_uc_dcn_lease));
+        assert(req->width == pipeWidth && req->height == pipeHeight);
         *(struct rn_uc_dcn_lease *)out = (struct rn_uc_dcn_lease){.token = ++pipeAcquires, .surface = 1};
         return KERN_SUCCESS;
     }
@@ -8364,6 +8374,40 @@ static kern_return_t pipe_test_io(io_connect_t port, uint32_t selector, const vo
     }
     return pipeReject ? kIOReturnNotReady : KERN_SUCCESS;
 }
+
+// A different display size was accepted earlier. Two misses delay a probe,
+// but the first retry after backoff must reach the simulated DCN connection.
+static void test_scanout_mode_change(void) {
+    RNMockSurfaceTexture *t = [RNMockSurfaceTexture new];
+    t->surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(pipeWidth), (id)kIOSurfaceHeight: @(pipeHeight),
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+    assert(t->surf && !pipeSlot && !pipeID);
+    t->w = pipeWidth;
+    t->h = pipeHeight;
+    t->d = 1;
+    pipeID = t->surfId = IOSurfaceGetID(t->surf);
+    assert(pipeID);
+    const uint64_t prior = atomic_exchange(&g_scanoutDims, ((uint64_t)1280 << 32) | 720u);
+    rn_note_scanout_probe_result(t, kIOReturnNotFound);
+    rn_note_scanout_probe_result(t, kIOReturnNotFound);
+    const unsigned delay = t->scanoutSkipRemaining;
+    assert(delay && delay <= 1024);
+    for (unsigned i = 0; i < delay; i++) assert(rn_stage_scanout(NULL, MACH_PORT_DEAD, t, NO));
+    assert(!pipeAcquires && !t->scanoutSkipRemaining && t->scanoutMissStreak == 2);
+    struct rn_uc_dcn_lease lease = {0};
+    const kern_return_t rc = rn_scanout_acquire(MACH_PORT_DEAD, t, &lease);
+    assert(rc == kIOReturnSuccess && pipeAcquires == 1);
+    rn_note_scanout_probe_result(t, rc);
+    assert(!t->scanoutMissStreak && !t->scanoutSkipRemaining);
+    assert(atomic_load(&g_scanoutDims) == (((uint64_t)pipeWidth << 32) | pipeHeight));
+    pipeAbort = YES;
+    assert(rn_scanout_finish(MACH_PORT_DEAD, lease, 0, NO) == kIOReturnSuccess && pipeFinishes == 1);
+    pipeAbort = NO;
+    pipeID = pipeAcquires = pipeFinishes = 0;
+    atomic_store(&g_scanoutDims, prior);
+}
+
 static void pipe_restore(void *ctx) { (void)ctx; assert(0 && "unexpected abort"); }
 static void pipe_recycle(void *ctx) {
     assert(ctx == pipeSlot);
@@ -8695,7 +8739,7 @@ static int surface_dma_seed_main(const char *dir) {
         dispatch->pso->kind[0] = RN_VK_SAMPLED_IMAGE;
         dispatch->texs[0] = texture;
         NSArray *records = @[dispatch];
-        atomic_store(&g_seed_sample, 1);
+        atomic_store(&texture->seedSample, 1);
         for (unsigned i = 0; i <= RN_SEED_WARMUP; i++) {
             if (!rn_import_segment(records, 0, nil) || !rn_vk_image_host_imported(texture->img)) {
                 fprintf(stderr, "surface-dma-seed: host DMA was not used; enable RN_MTL_IOSURFACE_HOST_IMPORT=1\n");
@@ -10865,6 +10909,7 @@ int main(int argc, char **argv, char **envp) {
         test_surface_dma_storage();
         test_surface_dma_fallback();
         test_scanout_finish_result();
+        test_scanout_mode_change();
         test_iosurface_rows();
         test_swizzle_and_encoder_fixes();
         test_tier1_metal_features();

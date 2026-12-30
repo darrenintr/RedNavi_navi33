@@ -10,6 +10,7 @@
 #include <cstdio>
 
 #include "navi33_dcn_vbl_irq.h"
+#include "rn_dcn_scanout.h"
 
 int main() {
     using namespace rn_navi33::dcn_vbl_irq;
@@ -316,6 +317,70 @@ int main() {
         assert(wd.onHardwareVBlank(149000000ull, period) != HwAction::Deliver);
         assert(wd.state() == WatchdogState::WaitingForFirstHw);
         assert(wd.onHardwareVBlank(158000000ull, period) == HwAction::Deliver);
+    }
+
+    // A late wake still reports the fired edge. Neither a correction to the
+    // next deadline nor a timer rearm can backdate or predict the last edge.
+    {
+        TimestampSlot slot;
+        uint64_t time = 0, delta = 0;
+        constexpr uint64_t p = 10000000ull;
+        auto checkTick = [&](uint64_t now, uint64_t fired, uint64_t expected) {
+            slot.storeTimer(now, fired, p);
+            assert(slot.load(&time, &delta) && time == expected && delta == p);
+        };
+        checkTick(100100000, 100000000, 100000000);
+        checkTick(111500000, 110000000, 110000000);
+        checkTick(120100000, 120000000, 120000000);
+        checkTick(130000000, 130100000, 130000000); // rearm in the future
+        checkTick(150000000, 140000000, 150000000); // missed a period
+        checkTick(151000000, 150000000, 151000000); // old deadline
+        checkTick(149000000, 149000000, 151000000); // stale wake
+    }
+
+    // The IRQ workloop may drain several delayed edges during recovery.
+    // Neither an equal timestamp nor a second nearby edge ends the guard.
+    {
+        Watchdog wd;
+        constexpr uint64_t p = 10000000ull;
+        wd.arm(100000000ull, p);
+        assert(wd.onTimerTick(110000000ull, p).action == TimerAction::DeliverFallback);
+        const uint64_t edges[] = {112000000, 112000000, 111000000, 113000000};
+        for (uint64_t edge : edges)
+            assert(wd.onHardwareVBlank(edge, p) == HwAction::SuppressOverlap);
+        assert(wd.telemetry().hwVblDeliveries == 0 && wd.telemetry().hwSuppressedOverlaps == 4);
+        assert(wd.telemetry().lastVblNs == 113000000ull);
+        assert(wd.onHardwareVBlank(120000000ull, p) == HwAction::Deliver);
+        assert(wd.telemetry().hwVblDeliveries == 1);
+        wd.onModeChange(120001000ull, p, true);
+        assert(wd.onTimerTick(120050000ull, p).action == TimerAction::DeferWatchdog);
+        assert(wd.onHardwareVBlank(120100000ull, p) == HwAction::SuppressOverlap);
+        assert(wd.onHardwareVBlank(130100000ull, p) == HwAction::Deliver);
+    }
+
+    // Recover from a lost IRQ 100 us before the next measured edge. Keep the
+    // fired watchdog deadline as the phase reference, even at high refresh.
+    const uint64_t periods[] = {41666667, 16683294, 16666667, 10000000, 6944444, 4166667};
+    for (uint64_t p : periods) {
+        Watchdog wd;
+        constexpr uint64_t start = 100000000ull;
+        wd.arm(start, p);
+        assert(wd.onHardwareVBlank(start + p, p) == HwAction::Deliver);
+        const auto defer = wd.onTimerTick(start + p + 1, p);
+        const uint64_t fired = defer.nextWatchdogNs;
+        assert(defer.action == TimerAction::DeferWatchdog && fired == start + p + watchdogTimeoutNs(p));
+        assert(wd.onTimerTick(fired, p).action == TimerAction::DeliverFallback);
+        const uint64_t next = rn_dcn_scanout::nextVBlankDeadline(fired, fired, p, 100000, 2000000);
+        assert(next == fired + p + 100000);
+        assert(wd.onTimerTick(fired + 100000, p).action == TimerAction::DeferWatchdog);
+        assert(wd.onHardwareVBlank(fired + 200000, p) == HwAction::SuppressOverlap);
+        assert(wd.onHardwareVBlank(next, p) == HwAction::Deliver);
+        assert(wd.telemetry().timerFallbacks == 1 && wd.telemetry().hwRecoveries == 1);
+
+        wd.onModeChange(next, p, false);
+        const auto early = wd.onTimerTick(next + 1, p);
+        assert(early.action == TimerAction::DeferWatchdog && early.nextWatchdogNs == next + p);
+        assert(wd.onTimerTick(next + p, p).action == TimerAction::DeliverTimer);
     }
 
     std::puts("navi33_dcn_vbl_irq_test: PASS");

@@ -303,6 +303,7 @@ def software_vulkan_cases():
     if not os.path.exists(path):
         return cases
     area_map = [
+        (r"^(composite|display-pipe|caret-field|caret-damage)$", "display"),
         (r"^metal-(?:archive|native-dynamic|icb|io)$", "metal-api"),
         (r"visibility|heap-requirements", "memory"), (r"hazard-graph|buffer-blits|texture-dependency", "sync"),
         (r"surface-cache-owner|shared-publish-failure|atlas-updates|surface-writeback", "resource-lifetime"),

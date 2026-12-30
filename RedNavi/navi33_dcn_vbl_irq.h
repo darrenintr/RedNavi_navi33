@@ -253,6 +253,16 @@ struct TimestampSlot {
         __atomic_store_n(&seq, s + 2u, __ATOMIC_RELEASE);
     }
 
+    // Preserve the phase of the fired timer across normal workloop jitter.
+    // After a long stall or rearm, use the actual wake instead of a stale or
+    // future deadline. The caller holds the same writer lock as store().
+    void storeTimer(uint64_t now, uint64_t fired, uint64_t period) {
+        const uint64_t last = __atomic_load_n(&lastAbs, __ATOMIC_RELAXED);
+        if (now <= last) return;
+        const bool onTime = fired > last && fired <= now && now - fired < period / 2;
+        store(onTime ? fired : now, period);
+    }
+
     // Lock-free reader safe from any context including nested VBL callbacks.
     bool load(uint64_t *outLast, uint64_t *outPeriod) const {
         for (unsigned tries = 0; tries < 16u; ++tries) {
@@ -367,7 +377,7 @@ class Watchdog {
     WatchdogState state_ = WatchdogState::TimerOnly;
     bool hwArmed_ = false;
     bool havePrevHwEdge_ = false;
-    bool lastDeliveryWasTimer_ = false;
+    bool guardFirstHw_ = false;
     uint64_t armedAtNs_ = 0;
     uint64_t lastHwVblNs_ = 0;
     uint64_t lastDeliveredNs_ = 0;
@@ -391,6 +401,7 @@ public:
     // Arm hardware VBL monitoring (startup, mode change completion, or wake).
     void arm(uint64_t nowNs, uint64_t periodNs) {
         hwArmed_ = true;
+        guardFirstHw_ = true;
         armedAtNs_ = nowNs;
         state_ = WatchdogState::WaitingForFirstHw;
         tel_.state = state_;
@@ -423,7 +434,8 @@ public:
         // IRQ arrival and timer delivery run on different workloops. Do not
         // recover the watchdog or publish a timestamp older than its last tick.
         if (nowNs < armedAtNs_) return HwAction::Ignore;
-        if (lastDeliveredNs_ && nowNs <= lastDeliveredNs_) {
+        if ((lastDeliveredNs_ && nowNs <= lastDeliveredNs_) ||
+            (havePrevHwEdge_ && nowNs <= lastHwVblNs_)) {
             tel_.hwSuppressedOverlaps++;
             return HwAction::SuppressOverlap;
         }
@@ -449,17 +461,16 @@ public:
         state_ = WatchdogState::HwActive;
         tel_.state = state_;
 
-        // Guard against double-delivering within half a frame of a timer tick
-        // when transitioning from WaitingForFirstHw or TimerFallback to HwActive.
-        if (lastDeliveryWasTimer_ && lastDeliveredNs_ != 0ull && nowNs >= lastDeliveredNs_ &&
-            (nowNs - lastDeliveredNs_) < (normPeriod / 2ull)) {
+        // Keep the guard across a rearm or timer handoff until an edge
+        // actually delivers, even on a burst of IRQs.
+        if (guardFirstHw_ && lastDeliveredNs_ != 0ull &&
+            nowNs - lastDeliveredNs_ < normPeriod / 2ull) {
             tel_.hwSuppressedOverlaps++;
-            lastDeliveryWasTimer_ = false;
             return HwAction::SuppressOverlap;
         }
 
         lastDeliveredNs_ = nowNs;
-        lastDeliveryWasTimer_ = false;
+        guardFirstHw_ = false;
         tel_.hwVblDeliveries++;
         return HwAction::Deliver;
     }
@@ -470,43 +481,26 @@ public:
         tel_.periodNs = normPeriod;
         const uint64_t timeout = watchdogTimeoutNs(normPeriod);
 
-        if (!hwArmed_ || state_ == WatchdogState::TimerOnly) {
-            lastDeliveredNs_ = nowNs;
-            lastDeliveryWasTimer_ = true;
-            return {TimerAction::DeliverTimer, 0ull};
-        }
+        // Rearming after wake or a modeset can put the first phase sample
+        // right next to a tick already delivered on either workloop.
+        if (!isHardwareActive() && lastDeliveredNs_ &&
+            (nowNs <= lastDeliveredNs_ || nowNs - lastDeliveredNs_ < normPeriod / 2ull))
+            return {TimerAction::DeferWatchdog, lastDeliveredNs_ + normPeriod};
 
-        if (state_ == WatchdogState::HwActive) {
-            const uint64_t deadline = lastHwVblNs_ + timeout;
-            if (nowNs < deadline) {
-                return {TimerAction::DeferWatchdog, deadline};
-            }
-            // Hardware VBL deadline expired: seamlessly fall back to timer.
+        if (isHardwareActive() && nowNs < lastHwVblNs_ + timeout)
+            return {TimerAction::DeferWatchdog, lastHwVblNs_ + timeout};
+
+        if (isHardwareActive() ||
+            (state_ == WatchdogState::WaitingForFirstHw && nowNs >= armedAtNs_ + timeout)) {
             state_ = WatchdogState::TimerFallback;
             tel_.state = state_;
             havePrevHwEdge_ = false;
             tel_.timerFallbacks++;
-            lastDeliveredNs_ = nowNs;
-            lastDeliveryWasTimer_ = true;
-            return {TimerAction::DeliverFallback, 0ull};
         }
 
-        if (state_ == WatchdogState::WaitingForFirstHw) {
-            if (nowNs >= armedAtNs_ + timeout) {
-                state_ = WatchdogState::TimerFallback;
-                tel_.state = state_;
-                havePrevHwEdge_ = false;
-                tel_.timerFallbacks++;
-            }
-            lastDeliveredNs_ = nowNs;
-            lastDeliveryWasTimer_ = true;
-            return {TimerAction::DeliverFallback, 0ull};
-        }
-
-        // TimerFallback: keep delivering at phase-locked cadence until HW resumes.
         lastDeliveredNs_ = nowNs;
-        lastDeliveryWasTimer_ = true;
-        return {TimerAction::DeliverFallback, 0ull};
+        guardFirstHw_ = true;
+        return {hwArmed_ ? TimerAction::DeliverFallback : TimerAction::DeliverTimer, 0ull};
     }
 };
 

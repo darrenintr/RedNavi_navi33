@@ -15332,34 +15332,34 @@ static void fill_clear_color(int format, const float color[4], VkClearColorValue
 // only [0..AW, 0..AH), zero-clear any target that was uninitialized (no prior
 // GPU content, no dirty host upload, not hostmem) so stale VRAM never leaks
 // outside the renderArea.
-static int zero_init_uninitialized_targets(rn_vk *vk, VkCommandBuffer cb,
-    const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *depth,
-    uint8_t colorMask, int clearDepth) {
-    int cleared = 0;
-    for (unsigned i = 0; i < nt; i++) {
-        if (!(colorMask & (1u << i))) continue;
-        rn_vk_image *im = targets[i].image;
-        if (!im) continue;
-        rn_vk_image *root = im->base ? im->base : im;
-        if (root->hostmem || root->samples != VK_SAMPLE_COUNT_1_BIT ||
-            !root->img || !vk->CmdClearColorImage) continue;
+static int zero_init_target(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *im) {
+    rn_vk_image *root = im->base ? im->base : im;
+    if (root->hostmem || !root->img) return 0;
+    const VkImageSubresourceRange rg = image_range(root);
+    if (root->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (!vk->CmdClearColorImage) return 0;
         image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
         const VkClearColorValue zero = {0};
-        const VkImageSubresourceRange rg = image_range(root);
         vk->CmdClearColorImage(cb, root->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rg);
-        cleared = 1;
+    } else {
+        if (!vk->CmdClearDepthStencilImage) return 0;
+        image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
+        const VkClearDepthStencilValue zero = {0.0f, 0u};
+        vk->CmdClearDepthStencilImage(cb, root->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rg);
     }
-    if (clearDepth && depth && depth->image) {
-        rn_vk_image *root = depth->image->base ? depth->image->base : depth->image;
-        if (!root->hostmem && root->samples == VK_SAMPLE_COUNT_1_BIT &&
-            root->img && vk->CmdClearDepthStencilImage) {
-            image_transition(vk, cb, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
-            const VkClearDepthStencilValue zero = {0.0f, 0u};
-            const VkImageSubresourceRange rg = image_range(root);
-            vk->CmdClearDepthStencilImage(cb, root->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rg);
-            cleared = 1;
-        }
+    return 1;
+}
+
+static int zero_init_uninitialized_targets(rn_vk *vk, VkCommandBuffer cb,
+    const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *depth,
+    uint8_t colorMask, int clearDepth, unsigned resolveMask) {
+    int cleared = 0;
+    for (unsigned i = 0; i < nt; i++) {
+        if (colorMask & (1u << i)) cleared |= zero_init_target(vk, cb, targets[i].image);
+        if (resolveMask & (1u << i)) cleared |= zero_init_target(vk, cb, targets[i].resolve);
     }
+    if (clearDepth) cleared |= zero_init_target(vk, cb, depth->image);
+    if (resolveMask & (1u << 8)) cleared |= zero_init_target(vk, cb, depth->resolve);
     return cleared;
 }
 
@@ -15427,15 +15427,20 @@ static void clear_attachments(rn_vk_render_batch *batch, const rn_vk_target *tar
     }
 }
 
-static void resolve_attachments(rn_vk *vk, VkCommandBuffer cb, const rn_vk_target *targets, unsigned nt) {
+static void resolve_attachments(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt,
+                                uint32_t areaW, uint32_t areaH) {
+    rn_vk *vk = batch->vk;
+    VkCommandBuffer cb = batch->cb;
     int resolves = 0;
     for (unsigned i = 0; i < nt; i++) {
         rn_vk_image *dst = targets[i].resolve, *src = targets[i].image;
         if (!dst || !src) continue;
-        image_transition(vk, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0);
-        image_transition(vk, cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
+        // Layout tracking spans the whole root, even for a single mip or layer.
+        const int whole = !dst->base && areaW == dst->w && areaH == dst->h;
+        batch_image_transition(batch, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0);
+        batch_image_transition(batch, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, whole);
         VkImageResolve copy = {.srcSubresource = image_subresource(src),
-            .dstSubresource = image_subresource(dst), .extent = {src->w, src->h, 1}};
+            .dstSubresource = image_subresource(dst), .extent = {areaW, areaH, 1}};
         vk->CmdResolveImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         resolves = 1;
     }
@@ -15472,7 +15477,8 @@ static int depth_resolve_modes(const rn_vk *vk, const rn_vk_depth_target *depth,
     return 1;
 }
 
-static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_target *depth) {
+static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_target *depth,
+                                 uint32_t areaW, uint32_t areaH) {
     if (!depth || !depth->image || !depth->resolve) return 1;
     rn_vk *vk = batch->vk;
     const int useDyn = rn_vk_supports_dynamic_rendering(vk);
@@ -15515,7 +15521,7 @@ static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_ta
         };
         VkRenderingInfo ri = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = {{0, 0}, {src->w, src->h}},
+            .renderArea = {{0, 0}, {areaW, areaH}},
             .layerCount = src->layers ? src->layers : 1u,
             .pDepthAttachment = fmt_has_depth(src->fmt) ? &dAtt : NULL,
             .pStencilAttachment = fmt_has_stencil(src->fmt) ? &sAtt : NULL,
@@ -15579,7 +15585,7 @@ static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_ta
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 0);
     VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
-        .framebuffer = fb, .renderArea = {{0, 0}, {src->w, src->h}}};
+        .framebuffer = fb, .renderArea = {{0, 0}, {areaW, areaH}}};
     VkSubpassBeginInfo sbi = {.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, .contents = VK_SUBPASS_CONTENTS_INLINE};
     VkSubpassEndInfo sei = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
     vk->CmdBeginRenderPass2(batch->cb, &rbi, &sbi);
@@ -15602,7 +15608,7 @@ static int resolve_depth_stencil(rn_vk_render_batch *batch, const rn_vk_depth_ta
 
 // A pass without draws still clears and resolves attachments.
 static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets, unsigned nt,
-    const rn_vk_depth_target *depth, uint32_t areaW, uint32_t areaH) {
+    const rn_vk_depth_target *depth, uint32_t areaW, uint32_t areaH, unsigned resolveMask) {
     batch_flush_compute_stream(batch);
     batch_flush_transfer_stream(batch);
     rn_vk *vk = batch->vk;
@@ -15662,8 +15668,8 @@ static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets,
 #endif
         return 2;
     }
-    if (uninitColorMask || uninitDepth)
-        zero_init_uninitialized_targets(vk, cb, targets, nt, depth, uninitColorMask, uninitDepth);
+    if (uninitColorMask || uninitDepth || resolveMask)
+        zero_init_uninitialized_targets(vk, cb, targets, nt, depth, uninitColorMask, uninitDepth, resolveMask);
     clear_attachments(batch, targets, nt, depth, areaW, areaH);
     VkMemoryBarrier fromClear = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -15671,8 +15677,8 @@ static int clear_targets(rn_vk_render_batch *batch, const rn_vk_target *targets,
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &fromClear, 0, NULL, 0, NULL);
-    resolve_attachments(vk, cb, targets, nt);
-    const int resolved = !depth || !depth->resolve || resolve_depth_stencil(batch, depth);
+    resolve_attachments(batch, targets, nt, areaW, areaH);
+    const int resolved = !depth || !depth->resolve || resolve_depth_stencil(batch, depth, areaW, areaH);
 #ifdef RN_VK_CARET_TRACE
     if (tracePass) caret_emit(tracePass, "end rc=%d", resolved ? 0 : 2);
 #endif
@@ -16179,23 +16185,13 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             if (targets[i].area_h && targets[i].area_h < AH) AH = targets[i].area_h;
         }
     }
-    int partialArea = (AW < W || AH < H);
+    const int partialArea = (AW < W || AH < H);
     const VkSampleCountFlagBits passSamples = first ? first->samples :
         (extra->attachmentless_samples ? (VkSampleCountFlagBits)extra->attachmentless_samples : VK_SAMPLE_COUNT_1_BIT);
-    if (partialArea && passSamples != VK_SAMPLE_COUNT_1_BIT) {
-        int uninitMsaa = 0;
-        for (unsigned i = 0; i < nt && !uninitMsaa; i++) {
-            const rn_vk_image *im = targets[i].image;
-            if (!im) continue;
-            const rn_vk_image *root = im->base ? im->base : im;
-            if (!root->initialized && !root->dirty && !root->hostmem) uninitMsaa = 1;
-        }
-        if (!uninitMsaa && depth && depth->image) {
-            const rn_vk_image *root = depth->image->base ? depth->image->base : depth->image;
-            if (!root->initialized && !root->dirty && !root->hostmem) uninitMsaa = 1;
-        }
-        if (uninitMsaa) { AW = W; AH = H; partialArea = 0; }
-    }
+    // Capture resolve state before images_in marks new allocations initialized.
+    // Zero new MSAA sources and destinations instead of widening a partial pass.
+    // Bits 0..7 are color resolves, bit 8 is the depth/stencil resolve.
+    unsigned resolveMask = 0;
     for (unsigned i = 0; i < nt; i++) {
         const rn_vk_image *im = targets[i].image, *resolve = targets[i].resolve;
         if (!im) {
@@ -16217,6 +16213,10 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 resolve->layers, layers, resolve->levels);
             return 6;
         }
+        if (resolve && partialArea) {
+            const rn_vk_image *root = resolve->base ? resolve->base : resolve;
+            if (!root->initialized && !root->dirty && !root->hostmem) resolveMask |= 1u << i;
+        }
     }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     if (depth) {
@@ -16237,17 +16237,21 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
                 dres->w, dres->h, W, H, (unsigned)dres->samples, (unsigned)im->samples, dres->layers, layers, dres->levels);
             return 6;
         }
+        if (dres && partialArea) {
+            const rn_vk_image *root = dres->base ? dres->base : dres;
+            if (!root->initialized && !root->dirty && !root->hostmem) resolveMask |= 1u << 8;
+        }
         depthFormat = im->fmt;
     }
     const rn_vk_render_timestamp *timestamps = extra ? extra->timestamps : NULL;
     const uint32_t timestampCount = extra ? extra->timestamp_count : 0;
     if (!valid_render_timestamps(vk, timestamps, timestampCount, nd)) return 6;
     if (!nd) {
-        if (!timestampCount) return attachmentless ? 0 : clear_targets(batch, targets, nt, depth, AW, AH);
+        if (!timestampCount) return attachmentless ? 0 : clear_targets(batch, targets, nt, depth, AW, AH, resolveMask);
         const unsigned slot = batch->count;
         VkQueryPool pool = render_timestamp_pool(vk, timestampCount);
         if (!pool) return 2;
-        const int rc = attachmentless ? 0 : clear_targets(batch, targets, nt, depth, AW, AH);
+        const int rc = attachmentless ? 0 : clear_targets(batch, targets, nt, depth, AW, AH, resolveMask);
         if (rc) { vk->DestroyQueryPool(vk->dev, pool, NULL); return rc; }
         if (attachmentless) batch->count++;
         batch->passes[slot].timestampPool = pool;
@@ -16887,7 +16891,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         if (!im) continue;
         const rn_vk_image *root = im->base ? im->base : im;
         if (!root->initialized && !root->dirty && !root->hostmem) {
-            if (passSamples != VK_SAMPLE_COUNT_1_BIT) {
+            if (!partialArea && passSamples != VK_SAMPLE_COUNT_1_BIT) {
                 if (!passTargets[i].clear && !passTargets[i].load_dont_care) {
                     passTargets[i].clear = 1;
                     memset(passTargets[i].color, 0, sizeof(passTargets[i].color));
@@ -16902,7 +16906,7 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         const int needD = (depth->image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && !depth->clear_depth && !depth->load_dont_care_depth;
         const int needS = (depth->image->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) && !depth->clear_stencil && !depth->load_dont_care_stencil;
         if (!root->initialized && !root->dirty && !root->hostmem &&
-            passSamples == VK_SAMPLE_COUNT_1_BIT && (partialArea || needD || needS))
+            (partialArea || (passSamples == VK_SAMPLE_COUNT_1_BIT && (needD || needS))))
             uninitDepth = 1;
     }
     if (p0->useDynamicRendering) {
@@ -17160,8 +17164,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
         goto done;
     }
     int didPreWork = 0;
-    if ((uninitColorMask || uninitDepth) &&
-        zero_init_uninitialized_targets(vk, cb, targets, nt, depth, uninitColorMask, uninitDepth))
+    if ((uninitColorMask || uninitDepth || resolveMask) &&
+        zero_init_uninitialized_targets(vk, cb, targets, nt, depth, uninitColorMask, uninitDepth, resolveMask))
         didPreWork = 1;
     for (unsigned i = 0; i < nUninitInputs; i++) {
         rn_vk_image *root = uninitInputs[i];
@@ -18412,8 +18416,8 @@ int rn_vk_render_pass_ex(rn_vk_render_batch *batch, const rn_vk_target *targets,
             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
             postDst2, postDstAccess2, 0);
     }
-    if (anyColorResolve) resolve_attachments(vk, cb, passTargets, nt);
-    if (needDepthResolve && !resolve_depth_stencil(batch, depth)) goto done;
+    if (anyColorResolve) resolve_attachments(batch, passTargets, nt, AW, AH);
+    if (needDepthResolve && !resolve_depth_stencil(batch, depth, AW, AH)) goto done;
     if (timestampPool) resolve_render_timestamps(vk, cb, timestampPool, timestamps, timestampCount);
     batch->dirtyGfx = 1;
     int passWritesStorage = (useGeneralAttach || passHasFeedback || anyColorResolve || needDepthResolve ||

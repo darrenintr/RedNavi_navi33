@@ -346,9 +346,38 @@ static inline int rn_surface_writeback_compare(const uint8_t *dst, size_t dst_pi
     return eq >= 2;
 }
 
-// Every step-th row is compared (phase picks the residue class this check covers) and the first
-// difference ends it. step 0 compares every row. Returns 1 when all sampled rows are equal.
-#define RN_CLIENT_SAMPLE_STEP 4u
+// Find the first changed row against a packed mirror. The caller validates
+// both spans. Client pages can disappear, so only the checked reader touches
+// them. Return rows if identical, SIZE_MAX on a failed read. Sparse padding
+// may be unmapped. For dense rows, group short reads into one Mach call.
+static inline size_t rn_client_first_changed_row(const uint8_t *mirror, const uint8_t *client,
+                                                 size_t row, size_t pitch, size_t rows, int sparse,
+                                                 int (*read_bytes)(void *, const void *, size_t)) {
+    uint8_t scratch[16u << 10];
+    if (!rows) return 0;
+    if (!row || pitch < row) return SIZE_MAX;
+    const size_t batch = !sparse && pitch <= sizeof(scratch) ? sizeof(scratch) / pitch : 1;
+    for (size_t y = 0; y < rows;) {
+        const size_t count = rows - y < batch ? rows - y : batch;
+        const size_t span = (count - 1) * pitch + row;
+        if (span <= sizeof(scratch)) {
+            if (!read_bytes(scratch, client + y * pitch, span)) return SIZE_MAX;
+            for (size_t i = 0; i < count; i++)
+                if (rn_surface_bytes_differ(mirror + (y + i) * row, scratch + i * pitch, row)) return y + i;
+        } else {
+            for (size_t off = 0; off < row;) {
+                const size_t n = row - off < sizeof(scratch) ? row - off : sizeof(scratch);
+                if (!read_bytes(scratch, client + y * pitch + off, n)) return SIZE_MAX;
+                if (rn_surface_bytes_differ(mirror + y * row + off, scratch, n)) return y;
+                off += n;
+            }
+        }
+        y += count;
+    }
+    return rows;
+}
+
+// Sampling may guide a copy strategy, but cannot prove that every row matches.
 static inline int rn_rows_sample_equal(const uint8_t *dst, size_t dst_pitch, const uint8_t *src,
                                        size_t src_pitch, size_t row, size_t rows, unsigned step, unsigned phase) {
     if (!step) step = 1;

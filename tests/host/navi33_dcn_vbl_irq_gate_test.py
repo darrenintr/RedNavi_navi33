@@ -134,6 +134,18 @@ class DcnVblIrqGateSourceTests(unittest.TestCase):
         self.assertIn("vblTimeSlot.load(", get_vbl)
         self.assertNotIn("IOLockLock", get_vbl)
 
+    def test_timer_publishes_a_fired_tick_and_retains_watchdog_deadline(self):
+        schedule = self.slice_between(self.fb, "void scheduleVBlank()", "IOMemoryMap *diagMap")
+        self.assertIn("nominalVBlankPeriodNs()", schedule)
+        self.assertNotIn("vblTimeSlot.store", schedule)
+        timer = self.slice_between(self.fb, "vblTimer = IOTimerEventSource::timerEventSource(",
+                                   "if (vblTimer && wl->addEventSource")
+        publish = timer.index("vblTimeSlot.storeTimer(")
+        self.assertLess(timer.index("onTimerTick("), publish)
+        self.assertLess(publish, timer.index("IOLockUnlock(self->vblStateLock)"))
+        self.assertLess(timer.index("&self->vblDeadline, nextAbs"), timer.index("t->wakeAtTime(nextAbs)"))
+        self.assertLess(timer.index("self->scheduleVBlank()"), timer.index("self->deliverVBlankCallbacks()"))
+
     def test_fb_publishes_vbl_irq_and_jitter_telemetry(self):
         pub = self.slice_between(
             self.fb,

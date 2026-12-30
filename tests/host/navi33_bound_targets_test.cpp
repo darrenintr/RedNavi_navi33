@@ -397,9 +397,9 @@ static void planeEligibility() {
         return full && nativePlane(src, width, height, pitch, depth);
     };
     assert(plane(1920,1080,0,0,1920,1080));
-    // General same-size updates can have damage. A real source crop
-    // passed to the native predicate below must still fail.
-    assert(isFullSurfaceDirectEligible(1920,1080,23,7,64,64,1920,1080));
+    // VisibleShape handles damage before transactionPlane. An explicit
+    // source crop cannot be sent to a whole-surface copy, even at 1:1.
+    assert(!isFullSurfaceDirectEligible(1920,1080,23,7,64,64,1920,1080));
     assert(!plane(1920,1080,23,7,64,64));
     // A padded row can pass the upstream pitch >= sw*4 check. Both
     // directions of whole-surface scaling are still valid for general GPU copies.
@@ -433,6 +433,7 @@ static void planeEligibility() {
     };
     const PlaneSource exact {1920,1080,7680,bgra,0,0,1920,1080,false};
     check(exact,true,true,true);
+    check({1920,1200,7680,bgra,0,0,1920,1200,false},true,true,false);
     check(exact,true,true,false,0,false); // no initial depth proof
     check(exact,true,true,false,0,true,8192);
     check(exact,false,false,false,0,true,7676);
@@ -440,7 +441,7 @@ static void planeEligibility() {
     check({1280,720,7680,bgra,0,0,1280,720,false},true,true,false);
     check({1280,720,5116,bgra,0,0,1280,720,false},false,false,false);
     check({1280,720,5137,bgra,0,0,1280,720,false},false,false,false);
-    check({1920,1080,7680,bgra,8,0,1912,1080,false},true,true,false);
+    check({1920,1080,7680,bgra,8,0,1912,1080,false},true,false,false);
     check({1920,1080,7680,bgra,8,0,1920,1080,false},false,false,false);
     check({8192,4320,32768,bgra,512,8,1920,1080,false},true,false,false);
     check({8192,4320,32768,bgra,UINT64_MAX,8,1,1,false},false,false,false);

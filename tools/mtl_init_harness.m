@@ -319,8 +319,6 @@ static int clientTextureTest(id<MTLDevice> device) {
     if (!queue) return 3;
     clientCaptureStderr();
     const BOOL noReuse = getenv("RN_DISABLE_ASSET_REUSE") != NULL;
-    const char *sampleEnv = getenv("RN_MTL_CLIENT_TEXTURE_SAMPLE");
-    const BOOL sampled = !noReuse && (!sampleEnv || strcmp(sampleEnv, "0") != 0);
     SEL tiled = sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:");
     int fails = 0;
     const struct { NSUInteger w, h; } sizes[] = {{1280, 1024}, {64, 64}};
@@ -342,64 +340,23 @@ static int clientTextureTest(id<MTLDevice> device) {
                    (unsigned long)w, (unsigned long)h, (__bridge void *)tex, (__bridge void *)dst);
             fails++;
         } else {
-            const unsigned base = clientUploadCount();
-            unsigned last = base;
-            // RN_CLIENT_SAMPLE_STEP of rn_surface_rows.h: the sampled check covers one residue class of rows.
-            enum { kSampleStep = 4 };
-            if (sampled && w * texel * h >= (4u << 20)) {
-                // An unchanged big texture costs one residue class of rows per command buffer: nothing uploads
-                // after the first sync; a change as tall as the step is seen by the next check; any other change
-                // within RN_CLIENT_SAMPLE_STEP command buffers.
-                for (unsigned step = 0; step < 10; step++) {
-                    if (step == 9) {
-                        const NSUInteger y0 = h / 3;
-                        for (unsigned r = 0; r < kSampleStep; r++) client[(y0 + r) * bpr + 8 * texel] ^= 0x5a;
-                    }
-                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
-                    const unsigned uploads = clientUploadCount();
-                    const unsigned want = last + (step == 0 || step == 9 ? 1 : 0);
-                    const int bad = st != MTLCommandBufferStatusCompleted || memcmp(out, client, len) != 0;
-                    printf("  %lux%lu cb%u: uploads %u -> %u (want %u), pixels %s\n",
-                           (unsigned long)w, (unsigned long)h, step + 1, last, uploads, want, bad ? "WRONG" : "match");
-                    if (bad || uploads != want) fails++;
-                    last = uploads;
+            unsigned last = clientUploadCount();
+            // Both serial and parallel comparisons must observe a one-byte
+            // edit on the next submission. Check unchanged frames as well.
+            for (unsigned step = 0; step < 9; step++) {
+                const BOOL changed = step == 2 || (step >= 4 && step < 8);
+                if (changed) {
+                    const NSUInteger y = step == 2 ? h - 1 : h / 2 + step - 4;
+                    client[y * bpr + (w - 1) * texel + 1] ^= 0x5a;
                 }
-                // One byte in the middle of the texture: the check whose residue class covers its row uploads.
-                client[(h / 2) * bpr + (w / 2) * texel + 2] ^= 0x33;
-                int detected = 0;
-                for (unsigned attempt = 0; attempt < kSampleStep && !detected; attempt++) {
-                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
-                    const unsigned uploads = clientUploadCount();
-                    const int bad = st != MTLCommandBufferStatusCompleted;
-                    printf("  %lux%lu change cb%u: uploads %u -> %u%s\n", (unsigned long)w, (unsigned long)h,
-                           attempt + 1, last, uploads, uploads > last ? " (uploaded)" : "");
-                    if (uploads > last) {
-                        detected = 1;
-                        if (bad || memcmp(out, client, len) != 0) {
-                            printf("  %lux%lu change cb%u: pixels WRONG\n", (unsigned long)w, (unsigned long)h, attempt + 1);
-                            fails++;
-                        }
-                    }
-                    last = uploads;
-                }
-                if (!detected) {
-                    printf("  %lux%lu: the one-byte change was not uploaded within %u command buffers\n",
-                           (unsigned long)w, (unsigned long)h, kSampleStep);
-                    fails++;
-                }
-            } else {
-                for (unsigned step = 0; step < 4; step++) {
-                    // step 2 changes one byte of the last row before the command buffer.
-                    if (step == 2) client[(h - 1) * bpr + (w - 1) * texel + 1] ^= 0x5a;
-                    const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
-                    const unsigned uploads = clientUploadCount();
-                    const unsigned want = last + ((step == 0 || step == 2 || noReuse) ? 1 : 0);
-                    const int bad = st != MTLCommandBufferStatusCompleted || memcmp(out, client, len) != 0;
-                    printf("  %lux%lu cb%u: uploads %u -> %u (want %u), pixels %s\n",
-                           (unsigned long)w, (unsigned long)h, step + 1, last, uploads, want, bad ? "WRONG" : "match");
-                    if (bad || uploads != want) fails++;
-                    last = uploads;
-                }
+                const MTLCommandBufferStatus st = clientRunCb(queue, pso, tex, dst, w, h, bpr, out);
+                const unsigned uploads = clientUploadCount();
+                const unsigned want = last + ((step == 0 || changed || noReuse) ? 1 : 0);
+                const int bad = st != MTLCommandBufferStatusCompleted || memcmp(out, client, len) != 0;
+                printf("  %lux%lu cb%u: uploads %u -> %u (want %u), pixels %s\n",
+                       (unsigned long)w, (unsigned long)h, step + 1, last, uploads, want, bad ? "WRONG" : "match");
+                if (bad || uploads != want) fails++;
+                last = uploads;
             }
         }
         free(client); free(out);

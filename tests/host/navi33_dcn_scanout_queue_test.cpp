@@ -245,6 +245,112 @@ static void modeChangeBeforeFinish() {
     assert(q.quarantinedSlots() == 1 && q.retireFences(done) == busyMask(2,0));
 }
 
+static void retiredFrameWriters() {
+    rn_dcn_scanout::Queue queue;
+    queue.setCount(3);
+    queue.observe(42);
+    uint64_t a = 0, b = 0, next = 0;
+    assert(queue.acquire(42, 0, a) == 1);
+    assert(queue.finishPending(1, a, 7, 3, 0x80000005u));
+    assert(queue.acquire(42, 0, b) == 2);
+    assert(queue.finishPending(2, b, 8, 4, 0x80000006u));
+
+    // Taking the newest seed retires both records. A framebuffer restore
+    // can now drop the armed flip, but neither slot is safe to write.
+    uint32_t owner = 0, seq = 0;
+    assert(queue.take(42, 8, &owner, &seq) == 2);
+    assert(owner == 4 && seq == 0x80000006u);
+    assert(!queue.take(42, 7) && queue.reservedMask() == busyMask(1, 2));
+    queue.retireFences([](uint32_t, uint32_t) { return false; });
+    assert(!queue.acquire(42, busyMask(3, 0), next));
+    assert(queue.acquire(42, 0, next) == 3);
+    assert(queue.finish(3, next, 9, false));
+
+    // A mode change removes old destinations without certifying GPU work.
+    queue.clear();
+    assert(!queue.knows(42));
+    queue.observe(43);
+    queue.retireFences([](uint32_t id, uint32_t fence) { return id == 4 && fence == 0x80000006u; });
+    assert(!queue.acquire(43, busyMask(2, 3), next));
+    assert(queue.acquire(43, busyMask(3, 0), next) == 2);
+    queue.retireFences([](uint32_t id, uint32_t fence) { return id == 3 && fence == 0x80000005u; });
+    assert(queue.acquire(43, busyMask(3, 0), next) == 1);
+    assert(queue.finishPending(1, next, 10, 5, 0x80000007u));
+    queue.retireFences([](uint32_t, uint32_t) { return true; });
+    assert(queue.take(43, 10, &owner, &seq) == 1 && !owner && !seq);
+
+    // Temporarily hiding a slot cannot stop a write into the same VRAM.
+    const uint32_t busy = busyMask(1, 2);
+    assert(queue.acquire(43, busy, next) == 3);
+    assert(queue.finishPending(3, next, 11, 6, 0x80000008u));
+    queue.setCount(2);
+    queue.setCount(3);
+    assert(!queue.take(43, 11) && !queue.acquire(43, busy, next));
+    queue.retireFences([](uint32_t id, uint32_t fence) { return id == 6 && fence == 0x80000008u; });
+    assert(queue.acquire(43, busy, next) == 3);
+    assert(queue.finishPending(3, next, 12, 7, 0x80000009u));
+    queue.clear(); // Even a reset does not prove completion of a GPU write.
+    queue.observe(44);
+    assert(!queue.acquire(44, busy, next));
+    queue.retireFences([](uint32_t id, uint32_t fence) { return id == 7 && fence == 0x80000009u; });
+    assert(queue.acquire(44, busy, next) == 3);
+}
+
+static void cpuScanoutWait() {
+    using rn_dcn_scanout::CpuSlotWait;
+    constexpr uint64_t start = 123456789ull;
+    auto checkBudget = [](uint64_t period, uint64_t budget) {
+        CpuSlotWait wait;
+        assert(wait.retry(start, period));
+        assert(wait.retry(start + budget - 1, period));
+        // Another pending flip or a new mode cannot extend the wait.
+        assert(!wait.retry(start + budget, 50000000ull));
+    };
+    checkBudget(0, 20000000ull);
+    checkBudget(10000000ull, 20000000ull);   // 100 Hz
+    checkBudget(16666667ull, 20000000ull);   // 60 Hz
+    checkBudget(33333333ull, 35333333ull);   // 30 Hz
+    checkBudget(41666667ull, 43666667ull);   // 24 Hz
+    checkBudget(UINT64_MAX, 50000000ull);    // no overflow or unbounded wait
+
+    // The old twenty-poll loop fell back before this 30 Hz flip latched.
+    CpuSlotWait wait;
+    for (unsigned ms = 0; ms <= 32; ++ms) {
+        const uint32_t busy = ms < 32 ? busyMask(1, 3, 2) : busyMask(3, 0);
+        const uint32_t slot = rn_dcn_scanout::pickCpuSlot(3, busy, 3);
+        if (ms == 32) assert(slot == 1);
+        else assert(!slot && wait.retry(start + ms * 1000000ull, 33333333ull));
+    }
+}
+
+static void supersededPendingFence() {
+    rn_dcn_scanout::Queue queue;
+    queue.observe(42);
+    uint64_t first = 0, second = 0, next = 0;
+    assert(queue.acquire(42, 0, first) == 1);
+    assert(queue.acquire(42, 0, second) == 2);
+    assert(queue.finishPending(1, first, 7, 3, 5));
+    assert(queue.finishPending(2, second, 8, 4, 9));
+
+    // Presenting a newer seed transfers only its fence to the display.
+    // The old seed is no longer presentable, but its GPU copy is still live.
+    uint32_t owner = 0, seq = 0;
+    assert(queue.take(42, 8, &owner, &seq) == 2 && owner == 4 && seq == 9);
+    assert(!queue.slotFence(2, owner, seq));
+    assert(queue.take(42, 7) == 0);
+    assert(!queue.slotFence(1, owner, seq));
+    assert(queue.reservedMask() == busyMask(1, 2));
+    queue.didPresent(42, 8, 2);
+    assert(queue.alreadyPresented(42, 8, 2));
+    // acquireDirectScanout marks unfinished slot fences busy until the EOP.
+    assert(!queue.acquire(42, busyMask(2, 1), next));
+    assert(!queue.acquire(42, busyMask(2, 0), next));
+    assert(queue.retireFences([](uint32_t o, uint32_t f) { return o == 3 && f == 5; }) == busyMask(2, 0));
+    assert(queue.acquire(42, busyMask(2, 0), next) == 1);
+    assert(!queue.slotFence(1, owner, seq));
+    assert(queue.finish(1, next, 9, true) && queue.take(42, 9) == 1);
+}
+
 static void cpuScanoutSlotSelection() {
     using rn_dcn_scanout::pickCpuSlot;
     // Count == 0 returns 0 regardless of mask/lastSlot.
@@ -392,6 +498,9 @@ int main() {
     interleavedDestinations();
     asyncPendingFenceSlots();
     modeChangeBeforeFinish();
+    retiredFrameWriters();
+    cpuScanoutWait();
+    supersededPendingFence();
     cpuScanoutSlotSelection();
     cpuWriterHandoff();
     confirmedCpuRepeats();
@@ -425,6 +534,8 @@ int main() {
     using rn_dcn_scanout::isFullSurfaceDirectEligible;
     using rn_dcn_scanout::validAcquireDims;
     assert(isFullSurfaceDirectEligible(1920, 1080, 0, 0, 1920, 1080, 1920, 1080));
+    assert(!isFullSurfaceDirectEligible(1920, 1080, 1, 0, 1919, 1080, 1920, 1080));
+    assert(!isFullSurfaceDirectEligible(1920, 1080, 0, 0, 1920, 720, 1920, 1080));
     assert(isFullSurfaceDirectEligible(3200, 1800, 0, 0, 3200, 1800, 1920, 1080));
     assert(!isFullSurfaceDirectEligible(8192, 4320, 0, 0, 1920, 1080, 1920, 1080));
     assert(!isFullSurfaceDirectEligible(3840, 2160, 100, 0, 3740, 2160, 1920, 1080));

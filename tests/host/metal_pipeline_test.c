@@ -971,6 +971,14 @@ static void *audit_thread(void *arg) {
 }
 
 static void test_surface_seed_audit(void) {
+    // Fixed order A, B. Both start due, but only one large audit fits per
+    // segment. A global modulo counter used to check A and never check B.
+    atomic_uint a = 0, b = 0;
+    for (unsigned frame = 0; frame < 3 * RN_SEED_SAMPLE; ++frame) {
+        const int first = rn_seed_audit_due(&a, 1);
+        assert(first == (frame % RN_SEED_SAMPLE == 0));
+        assert(rn_seed_audit_due(&b, !first) == (frame % RN_SEED_SAMPLE == 1));
+    }
     rn_seed_audit audit;
     rn_seed_audit_take(&audit);
     assert(audit.compared == 0 && audit.seed_moved == 0 && audit.changed_wo_seed == 0);
@@ -7350,6 +7358,8 @@ static void test_phase2a_eds3_and_patch_cp_dynamic_state(void) {
 static struct {
     unsigned createRpCalls, createRp2Calls, createFbCalls, createGpCalls;
     unsigned beginRpCalls, endRpCalls, beginDynCalls, endDynCalls, resolveImgCalls;
+    VkExtent3D resolveExtent;
+    VkExtent2D resolveDepthExtent;
     unsigned setLocCalls;
     uint32_t lastLocCount;
     uint32_t lastLocs[8];
@@ -7407,6 +7417,11 @@ static VkResult p2b_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const V
 }
 static void p2b_begin_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *i, VkSubpassContents c) { (void)cb; (void)i; (void)c; p2bMock.beginRpCalls++; }
 static void p2b_end_rp(VkCommandBuffer cb) { (void)cb; p2bMock.endRpCalls++; }
+static void p2b_begin_rp2(VkCommandBuffer cb, const VkRenderPassBeginInfo *i, const VkSubpassBeginInfo *si) {
+    (void)cb; (void)si;
+    p2bMock.resolveDepthExtent = i->renderArea.extent;
+}
+static void p2b_end_rp2(VkCommandBuffer cb, const VkSubpassEndInfo *si) { (void)cb; (void)si; }
 static void p2b_begin_dyn(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     (void)cb;
     p2bMock.beginDynCalls++;
@@ -7420,7 +7435,9 @@ static void p2b_begin_dyn(VkCommandBuffer cb, const VkRenderingInfo *ri) {
 }
 static void p2b_end_dyn(VkCommandBuffer cb) { (void)cb; p2bMock.endDynCalls++; }
 static void p2b_resolve_img(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t rc, const VkImageResolve *r) {
-    (void)cb; (void)s; (void)sl; (void)d; (void)dl; (void)rc; (void)r;
+    (void)cb; (void)s; (void)sl; (void)d; (void)dl;
+    assert(rc == 1 && r);
+    p2bMock.resolveExtent = r->extent;
     p2bMock.resolveImgCalls++;
 }
 static void p2b_set_locs(VkCommandBuffer cb, const VkRenderingAttachmentLocationInfo *li) {
@@ -7506,7 +7523,6 @@ static void test_phase2b_dynamic_rendering_resolve_and_local_read(void) {
     assert(p2bMock.lastHasStencil && p2bMock.lastStencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && p2bMock.lastStencil.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE);
     assert(p2bMock.lastStencil.resolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT && p2bMock.lastStencil.resolveImageView == resDepth.view);
     rn_vk_render_batch_abort(batch);
-    rn_vk_render_destroy(&svk, msPipe);
 
     // 2. Vulkan 1.4 dynamicRenderingLocalRead color attachment remapping (skips SPIR-V rewrite!).
     // Deliberately pass non-SPIR-V bytes in fs so remap_fragment_locations would fail if called.
@@ -7553,6 +7569,48 @@ static void test_phase2b_dynamic_rendering_resolve_and_local_read(void) {
     rn_vk_render_batch_abort(batch);
     rn_vk_render_destroy(&svk, mappedPipe);
     rn_vk_render_destroy(&svk, idPipe);
+
+    // A partial resolve must preserve pixels outside the render area, whether
+    // the pass only clears or also draws. A new source must not widen the
+    // resolve. A new destination must have zeroes in its untouched border.
+    const rn_vk_pass_extra partial = {.render_area_w = 17, .render_area_h = 11};
+    svk.CmdPipelineBarrier = ra_barrier;
+    svk.CmdClearColorImage = ra_clear_color;
+    svk.CmdClearDepthStencilImage = ra_clear_depth;
+    svk.CmdClearAttachments = ra_clear_attachments;
+    for (unsigned cold = 0; cold < 4; cold++) for (unsigned draws = 0; draws <= 1; draws++) {
+        const int coldSource = !!(cold & 1), coldDest = !!(cold & 2);
+        msColor.initialized = msDepth.initialized = !coldSource;
+        resColor.initialized = resDepth.initialized = !coldDest;
+        msColor.layout = coldSource ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        msDepth.layout = coldSource ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        resColor.layout = resDepth.layout = coldDest ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        memset(&raMock, 0, sizeof(raMock));
+        raMock.trackedTargetImg = resColor.img;
+        p2bMock.resolveImgCalls = 0;
+        batch = rn_vk_render_batch_begin(&svk);
+        assert(batch && !rn_vk_render_pass_ex(batch, &tg, 1, &dt, &partial, draws ? &dr : NULL, draws));
+        assert(p2bMock.resolveImgCalls == 1 && p2bMock.resolveExtent.width == 17 &&
+               p2bMock.resolveExtent.height == 11 && p2bMock.resolveExtent.depth == 1);
+        assert(p2bMock.lastRi.renderArea.extent.width == 17 && p2bMock.lastRi.renderArea.extent.height == 11);
+        assert(p2bMock.lastDepth.resolveImageView == resDepth.view && p2bMock.lastStencil.resolveImageView == resDepth.view);
+        assert(coldDest || !raMock.undefDiscardTargets);
+        assert(raMock.clearColorCalls == (unsigned)(coldSource + coldDest));
+        assert(raMock.clearDepthCalls == (unsigned)(coldSource + coldDest));
+        rn_vk_render_batch_abort(batch);
+        assert(resColor.initialized == !coldDest && resDepth.initialized == !coldDest);
+        assert(resColor.layout == (coldDest ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+    }
+    rn_vk_render_destroy(&svk, msPipe);
+
+    // The separate depth/stencil render pass must honor the same bounds.
+    svk.dynamicRendering = 0;
+    svk.CmdBeginRenderPass2 = p2b_begin_rp2;
+    svk.CmdEndRenderPass2 = p2b_end_rp2;
+    batch = rn_vk_render_batch_begin(&svk);
+    assert(batch && !rn_vk_render_pass_ex(batch, NULL, 0, &dt, &partial, NULL, 0));
+    assert(p2bMock.resolveDepthExtent.width == 17 && p2bMock.resolveDepthExtent.height == 11);
+    rn_vk_render_batch_abort(batch);
 
     pthread_mutex_destroy(&svk.slabLock);
     pthread_mutex_destroy(&svk.retireLock);

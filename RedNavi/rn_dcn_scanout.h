@@ -497,6 +497,25 @@ struct ExtraCpuStores {
     }
 };
 
+constexpr uint64_t kAsyncFlipStallNs = 50000000ull;
+
+// Only wait if every slot is busy and the display still has a pending flip.
+// Slow modes need a full refresh plus polling slack. Never renew the budget
+// on a superseding flip. The caller rechecks the slots after every wakeup.
+class CpuSlotWait {
+    uint64_t startNs = 0, budgetNs = 0;
+public:
+    bool retry(uint64_t nowNs, uint64_t periodNs) {
+        if (!budgetNs) {
+            startNs = nowNs;
+            constexpr uint64_t kSlackNs = 2000000ull;
+            budgetNs = periodNs >= kAsyncFlipStallNs - kSlackNs ? kAsyncFlipStallNs : periodNs + kSlackNs;
+            if (budgetNs < 20000000ull) budgetNs = 20000000ull;
+        }
+        return nowNs - startNs < budgetNs;
+    }
+};
+
 // Pick an inactive scanout slot in 1..count whose bit is not set in `busy`
 // (bit s corresponds to surface s). Rotates round-robin after `lastSlot`.
 // Returns 0 when all slots are busy or count == 0.
@@ -523,7 +542,6 @@ inline bool isFullSurfaceDirectEligible(uint32_t sw, uint32_t sh,
                                         uint64_t sx, uint64_t sy, uint64_t rw, uint64_t rh,
                                         uint64_t dstW, uint64_t dstH) {
     if (!sw || !sh || !dstW || !dstH) return false;
-    if (sw == dstW && sh == dstH) return true;
     return sx == 0 && sy == 0 && rw == sw && rh == sh;
 }
 

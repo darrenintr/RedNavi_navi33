@@ -934,7 +934,6 @@ class RedNaviProbe : public IOService {
     bool asyncFlipConfigured {false};
     bool asyncFlipEnabled {false};
     rn_dcn_scanout::AsyncHealth asyncScanoutHealth {};
-    static constexpr uint64_t kAsyncFlipStallNs = 50000000ull;   // three frames at 60 Hz
     static constexpr uint64_t kScanPublishNs = 250000000ull;     // the registry is not written on every frame
     uint32_t navi33SurfaceAt(uint64_t mc) const;   // which of our surfaces has this address (0: none)
     int refreshNavi33Flip(uint32_t base);          // caller holds modeLock
@@ -11348,7 +11347,7 @@ int RedNaviProbe::refreshNavi33Flip(uint32_t base) {
         frontSurface = inUse;
         return kScanOk;
     }
-    if (rn_now_ns() - navi33Scan.pendingSinceNs < kAsyncFlipStallNs) return kScanPending;
+    if (rn_now_ns() - navi33Scan.pendingSinceNs < rn_dcn_scanout::kAsyncFlipStallNs) return kScanPending;
 
     // Quarantine the direct path until a synchronous restore confirms surface 0.
     directFlipFailed = true;
@@ -11888,8 +11887,9 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
     if (layout) layout->exclusive = false;
     if (options) options->confirmed = false;
     if (!modeLock) return kIOReturnUnsupported;
-    constexpr int attempts = 20;
-    for (int attempt = 0; attempt < attempts; attempt++) {
+    rn_dcn_scanout::CpuSlotWait wait;
+    bool waited = false;
+    for (;;) {
         {
             RNLockGuard guard(modeLock);
             if (options && options->croppedId && renderEnabled &&
@@ -11945,15 +11945,16 @@ IOReturn RedNaviProbe::acquireCpuScanoutSlot(rn_dcn_scanout::CpuScanoutSlot *out
                 cpuLastSlot = slot;
                 return kIOReturnSuccess;
             }
-            if ((st != kScanPending && !navi33Scan.pendingSurface) || attempt + 1 == attempts) {
-                if (attempt) publishNavi33ScanMaybe(false);
+            if ((st != kScanPending && !navi33Scan.pendingSurface) ||
+                !wait.retry(rn_now_ns(), liveTiming.framePeriodNs)) {
+                if (waited) publishNavi33ScanMaybe(false);
                 return kIOReturnBusy;
             }
+            waited = true;
             ++navi33Scan.submits.cpuWaits;
         }
         IOSleep(1);
     }
-    return kIOReturnBusy;
 }
 
 IOReturn RedNaviProbe::flipCpuScanoutSlot(const rn_dcn_scanout::CpuScanoutSlot *in, uint64_t skipped,

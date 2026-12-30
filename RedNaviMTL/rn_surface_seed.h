@@ -9,17 +9,27 @@
 //
 // The fast path is on. It was off while the audit counted the cases where the
 // content of a surface moved without the seed; the audit keeps running on a
-// sample of the surfaces (one comparison in RN_SEED_SAMPLE), so a writer that
-// breaks the rule is still caught. A caught surface is compared again from
-// then on, and the seed is not trusted any more at all: the audit looks at one
-// surface in RN_SEED_SAMPLE, so another surface may be in the same case and
-// would keep a stale frame on the screen. A stale frame is worse than a slow
-// one.
+// separate interval for each texture, so a fixed order of compositor inputs
+// cannot keep one texture out of every audit. A caught surface is compared
+// on subsequent reads even if the seed stays the same.
 #pragma once
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Audit one in 128 eligible reads per wrapper. If this segment has already
+// spent its large-surface budget, keep a due audit pending for the next read.
+#define RN_SEED_SAMPLE 128u
+static inline int rn_seed_audit_due(atomic_uint *phase, int available) {
+    unsigned old = atomic_load_explicit(phase, memory_order_relaxed);
+    for (;;) {
+        if (!old && !available) return 0;
+        const unsigned next = (old + 1u) % RN_SEED_SAMPLE;
+        if (atomic_compare_exchange_weak_explicit(phase, &old, next, memory_order_relaxed, memory_order_relaxed))
+            return !old;
+    }
+}
 
 // The fast path skips the comparison of the surfaces whose seed did not move.
 // RN_MTL_SURFACE_SEED=0 asks for the comparison of every surface, which is the

@@ -87,6 +87,18 @@ inline bool wireTiming(const void *raw, size_t len, const Mode &mode, rn_mode &o
     return true;
 }
 
+// Use the validated wire clock when the probe cannot measure a period.
+// The integer refresh in Mode cannot distinguish 59.94 from 60 Hz.
+inline uint64_t modePeriodNs(const Mode &mode, const void *raw, size_t len, uint32_t refresh) {
+    rn_mode timing{};
+    if (wireTiming(raw, len, mode, timing)) {
+        const uint64_t pixels = static_cast<uint64_t>(timing.htotal) * timing.vtotal;
+        return (pixels * 1000000ull + timing.pclk_khz / 2u) / timing.pclk_khz;
+    }
+    const uint32_t hz = refresh ? refresh : 60u;
+    return (1000000000ull + hz / 2u) / hz;
+}
+
 // Both 8-bit and 10-bit scanouts use four bytes per pixel. A padded GOP
 // surface can have a larger stride than the driver's allocation alignment.
 inline uint32_t queryPitch(const Mode &mode, bool current, uint32_t width, uint32_t height,

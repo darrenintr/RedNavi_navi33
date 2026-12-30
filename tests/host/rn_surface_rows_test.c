@@ -86,6 +86,46 @@ static void test_packed_single_copy_and_damage(void) {
     assert(rn_rows_sample_equal(dst, row, src, row, row, rows, 4, 2) == 0);
 }
 
+static const uint8_t *clientBase;
+static size_t clientLength, clientReadLimit, clientFault;
+static int read_client(void *dst, const void *src, size_t len) {
+    const size_t off = (const uint8_t *)src - clientBase;
+    assert(off <= clientLength && len <= clientLength - off && len <= clientReadLimit);
+    if (off <= clientFault && clientFault - off < len) return 0;
+    memcpy(dst, src, len);
+    return 1;
+}
+
+static void test_client_changes(void) {
+    // Packed, padded, inaccessible inter-row gaps and a >16 KiB row.
+    static const struct { size_t row, pitch, rows; int sparse; } cases[] = {
+        {4096, 4096, 1024, 0}, {513, 576, 39, 0}, {63, 8192, 9, 1}, {16389, 16448, 3, 0}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t row = cases[i].row, pitch = cases[i].pitch, rows = cases[i].rows;
+        const int sparse = cases[i].sparse;
+        clientLength = (rows - 1) * pitch + row;
+        clientReadLimit = sparse ? row : (16u << 10);
+        clientFault = SIZE_MAX;
+        uint8_t *mirror = calloc(rows, row), *src = malloc(clientLength);
+        assert(mirror && src);
+        clientBase = src;
+        memset(src, 0xa5, clientLength);
+        for (size_t y = 0; y < rows; y++) memset(src + y * pitch, 0, row);
+        assert(rn_client_first_changed_row(mirror, src, row, pitch, rows, sparse, read_client) == rows);
+        // Exercise all four residues and the end of the last partial chunk.
+        for (size_t y = rows > 4 ? rows - 4 : 0; y < rows; y++) {
+            src[y * pitch + row - 1] ^= 1;
+            assert(rn_client_first_changed_row(mirror, src, row, pitch, rows, sparse, read_client) == y);
+            src[y * pitch + row - 1] ^= 1;
+        }
+        clientFault = clientLength - 1;
+        assert(rn_client_first_changed_row(mirror, src, row, pitch, rows, sparse, read_client) == SIZE_MAX);
+        free(mirror);
+        free(src);
+    }
+}
+
 static void test_sparse_external_damage(void) {
     enum { rows = RN_ROW_DAMAGE_LIMIT * 2 + 9, pitch = 1040 };
     uint8_t src[rows][pitch], dst[rows][pitch], replay[rows][pitch];
@@ -133,6 +173,7 @@ static void test_sparse_external_damage(void) {
 int main(void) {
     test_bytes_differ_exhaustive();
     test_packed_single_copy_and_damage();
+    test_client_changes();
     test_sparse_external_damage();
     puts("rn_surface_rows_test: PASS");
     return 0;

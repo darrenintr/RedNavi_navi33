@@ -644,14 +644,12 @@ static _Atomic long g_cap_queries;   // the capability questions of the composit
 static _Atomic long g_tex_live, g_tex_made; static _Atomic unsigned long g_tex_bytes;      // live textures and their bytes (the host copy and the image each take that much), for the log
 static _Atomic unsigned long g_buf_bytes, g_heap_bytes;                                    // live non-heap buffers and heaps for currentAllocatedSize
 static _Atomic long g_nocopy_copied, g_nocopy_gone, g_nocopy_ro, g_clientgone;   // the copies of the caller's memory that were made, the ones that were not (the memory was gone), and the ones that could not be written back
-static _Atomic long g_client_sampled, g_client_sample_changed;   // sampled checks of big client-memory textures and the ones that found a difference
+static _Atomic long g_client_sampled, g_client_sample_changed;   // large client-memory scans and the ones that found a difference
 static _Atomic long g_late_candidates, g_late_rewrapped; static _Atomic unsigned long g_late_candidate_bytes;   // surfaces whose writeback could leave the critical path
 
 // The seed of the surfaces. The comparison of every surface against its host copy is the largest cost of the plug-in, and the seed says
 // whether the content of a surface moved. One comparison in RN_SEED_SAMPLE is done even when the fast path would skip it: the audit of the
 // seed keeps running, and a writer that changes the pixels without moving the seed is caught.
-#define RN_SEED_SAMPLE 128
-static _Atomic unsigned long g_seed_sample;
 #define RN_SEED_WARMUP 8                              // the comparisons of a surface that prove its seed: the fast path waits for them, per surface
 #define RN_DMA_HASH_ALWAYS_BYTES (256u << 10)         // small host-DMA surfaces are cheap to content-hash on every same-seed read
 #define RN_MTL_MAX_BUFFERS 32
@@ -1456,7 +1454,7 @@ static void rn_nocopy_dealloc_release(const void *raw) {
 }
 // A cached VM region is not a lifetime guarantee. A caller can unmap
 // pages or change protections between recording, submission and retirement.
-static BOOL rn_copy_from_caller(void *dst, const void *src, size_t n) {
+static int rn_copy_from_caller(void *dst, const void *src, size_t n) {
     vm_size_t got = 0;
     return vm_read_overwrite(mach_task_self(), (vm_address_t)src, n, (vm_address_t)dst, &got) == KERN_SUCCESS && got == n;
 }
@@ -1552,8 +1550,7 @@ static void rn_caller_transfer_failed(RedNaviMTLBuffer *buffer, void *user, size
     else if (!in) atomic_fetch_add(&g_nocopy_ro, 1);
 }
 
-// Pixel rows must be live even outside a rotating sample. A sufficiently
-// large pitch may contain inaccessible pages which are not part of the data.
+// A large pitch may contain inaccessible pages between active pixel rows.
 static BOOL rn_caller_rows_live(uint8_t *base, size_t row, size_t pitch, size_t rows, RedNaviMTLBuffer *writer) {
     const size_t span = (rows - 1) * pitch + row;
     if (pitch - row < vm_page_size) {
@@ -1911,7 +1908,6 @@ static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil
     void *srcBase; NSUInteger srcLen; void (^srcDealloc)(void *, NSUInteger);
     BOOL srcSynced;                                  // the host copy has been filled from the client memory at least once
     BOOL linearGpuWritten;                           // GPU wrote img after last sync with srcBuf; must flush img -> srcBuf before reading srcBuf
-    unsigned srcPhase;                               // residue class of the rows the sampled check covers next
     rn_vk_image *img;
     id<MTLDevice> dev;
     MTLPixelFormat pf;
@@ -1940,6 +1936,7 @@ static int rn_pipeline_depth_format(MTLPixelFormat depth, MTLPixelFormat stencil
     size_t surfAllocSize;
     BOOL seedUntrusted;                          // the content of this surface moved without the seed: it is compared again from now on
     unsigned seedClean;                           // the comparisons of this surface that found no violation: the seed of the surface is trusted after enough of them
+    atomic_uint seedSample;
     BOOL shareable_;
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
     BOOL zeroCopy;                                // the image is the IOSurface's own memory (rn_vk_image_from_host): no copy in either direction
@@ -2442,6 +2439,7 @@ static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) 
         }
         surfPlane = planes ? plane : 0;
         surfId = sid;
+        atomic_init(&seedSample, (sid + (uint32_t)plane) % RN_SEED_SAMPLE);
         surfPlanar = planes > 0;
         surfPitch = pitch;
         surfAllocSize = IOSurfaceGetAllocSize(io);
@@ -2669,7 +2667,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     const BOOL alwaysCheckSmall = (size_t)w * h * texel <= RN_DMA_HASH_ALWAYS_BYTES;
     const BOOL fast = readable && compare && seedStayed && !untrusted && !alwaysCheckSmall && clean >= RN_SEED_WARMUP &&
         !needPixelCheck && rn_surface_seed_fast_path_enabled();
-    const BOOL sampled = forceAudit || (fast && (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0);
+    const BOOL sampled = forceAudit || (fast && rn_seed_audit_due(&seedSample, YES));
     if (fast && !sampled) {
         const BOOL unlocked = rn_unlock_surface_read(self);
         rn_profile_end("import", "seed_unchanged", start, 0, unlocked ? 0 : -1);
@@ -2746,7 +2744,7 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
         if (reuse && !alwaysCheckSmall && surfPitch >= w * texel && rn_vk_image_mirror_valid(img) && !untrusted && clean >= RN_SEED_WARMUP &&
             rn_surface_seed_fast_path_enabled() &&
             rn_surface_seed_wrapper_unchanged(surfSeedValid, surfSeed, seedValid, lastSeed, quickSeed)) {
-            if ((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) {
+            if (!rn_seed_audit_due(&seedSample, YES)) {
                 surfSeed = quickSeed;
                 surfSeedValid = YES;
                 rn_profile_end("import", "seed_unchanged", start, 0, 0);
@@ -2887,17 +2885,25 @@ static BOOL rn_surface_uses_gpu_writeback(const RedNaviMTLTexture *t, const RNEn
     rn_profile_end("export", surfSeedValid ? "scanout_seed" : "seed_unlock_failed", start, 0, surfSeedValid ? 0 : -1);
     return surfSeedValid;
 }
-// Never compare a live client pointer directly, even on a VM-cache hit.
-// Read only the rotating sample unless it changed. A failed read leaves the
-// last complete mirror, not a prefix of a new image with an old suffix.
-static int rn_compare_client_row(const uint8_t *mirror, const uint8_t *user, size_t row) {
-    uint8_t scratch[16u << 10];
-    for (size_t off = 0; off < row; off += sizeof(scratch)) {
-        const size_t n = MIN(row - off, sizeof(scratch));
-        if (!rn_copy_from_caller(scratch, user + off, n)) return -1;
-        if (rn_surface_bytes_differ(mirror + off, scratch, n)) return 1;
+// Check every row before reusing a snapshot. Each worker may stop at its
+// first difference. Only the verified prefix survives the next snapshot.
+static size_t rn_compare_client_stripes(const uint8_t *mirror, const uint8_t *client,
+                                        size_t row, size_t pitch, size_t rows, BOOL sparse, size_t stripes) {
+    if (stripes == 1)
+        return rn_client_first_changed_row(mirror, client, row, pitch, rows, sparse, rn_copy_from_caller);
+    size_t results[RN_SURFACE_STRIPES], *part = results;
+    dispatch_apply(stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const size_t first = rows * i / stripes, count = rows * (i + 1) / stripes - first;
+        const size_t diff = rn_client_first_changed_row(mirror + first * row, client + first * pitch,
+                                                        row, pitch, count, sparse, rn_copy_from_caller);
+        part[i] = diff == SIZE_MAX ? SIZE_MAX : (diff == count ? rows : first + diff);
+    });
+    size_t first = rows;
+    for (size_t i = 0; i < stripes; i++) {
+        if (results[i] == SIZE_MAX) return SIZE_MAX;
+        if (results[i] < first) first = results[i];
     }
-    return 0;
+    return first;
 }
 
 - (void)loseClientStorage {
@@ -2947,35 +2953,6 @@ static int rn_compare_client_row(const uint8_t *mirror, const uint8_t *user, siz
             rn_vk_image_host_copy_current(img) && !rn_env_flags()->disableAssetReuse
         : srcSynced && levels == 1 && !(usage_ & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
             rn_vk_image_host_copy_current(img) && !rn_env_flags()->disableAssetReuse;
-    // A big client-memory texture is usually a window backing store that does not change: every step-th row is
-    // compared first and the full pass runs only when the sample finds a difference. srcPhase rotates the residue
-    // class, so every row is sampled once in RN_CLIENT_SAMPLE_STEP command buffers.
-    if (srcRaw && row * h >= (4u << 20) && reuse && rn_env_flags()->clientTextureSample) {
-        if (!rn_caller_rows_live(src, row, srcBpr, h, nil)) { [self loseClientStorage]; return NO; }
-        const uint64_t sampleStart = rn_profile_start();
-        const unsigned p = srcPhase++ % RN_CLIENT_SAMPLE_STEP;
-        const size_t rows = p < h ? (h - 1 - p) / RN_CLIENT_SAMPLE_STEP + 1 : 0;
-        const size_t stripes = rows >= RN_SURFACE_STRIPES && !rn_env_flags()->serialSurfaceCopy ? RN_SURFACE_STRIPES : 1;
-        int results[RN_SURFACE_STRIPES] = {0}, *part = results;
-        void (^sample)(size_t) = ^(size_t i) {
-            for (size_t j = rows * i / stripes; j < rows * (i + 1) / stripes; j++) {
-                const size_t y = p + j * RN_CLIENT_SAMPLE_STEP;
-                part[i] = rn_compare_client_row(dst + y * row, src + y * srcBpr, row);
-                if (part[i]) break;
-            }
-        };
-        if (stripes == 1) sample(0);
-        else dispatch_apply(stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), sample);
-        BOOL same = YES;
-        for (size_t i = 0; i < stripes; i++) {
-            if (results[i] < 0) { [self loseClientStorage]; return NO; }
-            if (results[i]) same = NO;
-        }
-        atomic_fetch_add(&g_client_sampled, 1);
-        if (sampleStart) rn_profile_emit("compare", "client_sample", rn_profile_now() - sampleStart, rows * row, 0, -1);
-        if (same) return YES;
-        atomic_fetch_add(&g_client_sample_changed, 1);
-    }
     uint8_t *snapshot = NULL;
     size_t pitch = srcBpr;
     size_t startRow = 0;
@@ -3018,38 +2995,24 @@ static int rn_compare_client_row(const uint8_t *mirror, const uint8_t *user, siz
             return YES;
         }
         if (reuse) {
-            // Stream-compare in a 64 KiB stack chunk: unchanged textures do zero malloc and zero writes to dst.
-            size_t firstDiff = h;
-            BOOL ok = YES;
-            if (!sparse && srcBpr <= (64u << 10)) {
-                uint8_t chunkBuf[64u << 10];
-                const size_t batchRows = sizeof(chunkBuf) / srcBpr;
-                for (size_t y = 0; y < h && ok && firstDiff == h; y += batchRows) {
-                    const size_t nRows = MIN(batchRows, h - y);
-                    const size_t span = (nRows - 1) * srcBpr + row;
-                    ok = rn_copy_user_chunks(chunkBuf, src + y * srcBpr, span, YES);
-                    if (!ok) break;
-                    for (size_t r = 0; r < nRows; r++) {
-                        if (rn_surface_bytes_differ(dst + (y + r) * row, chunkBuf + r * srcBpr, row)) {
-                            firstDiff = y + r;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (size_t y = 0; y < h; y++) {
-                    const int cmp = rn_compare_client_row(dst + y * row, src + y * srcBpr, row);
-                    if (cmp < 0) { ok = NO; break; }
-                    if (cmp > 0) { firstDiff = y; break; }
-                }
-            }
-            if (!ok) {
+            // The historical sampling flag now enables exact parallel checks.
+            // Keep its profile label for existing tools.
+            const BOOL large = srcRaw && row * h >= (4u << 20) && rn_env_flags()->clientTextureSample;
+            if (large && !rn_caller_rows_live(src, row, pitch, h, nil)) { [self loseClientStorage]; return NO; }
+            const uint64_t start = large ? rn_profile_start() : 0;
+            const size_t stripes = large ? rn_surface_copy_stripes(row, h) : 1;
+            startRow = rn_compare_client_stripes(dst, src, row, pitch, h, sparse, stripes);
+            if (startRow == SIZE_MAX) {
                 if (srcRaw) [self loseClientStorage];
                 else [srcBuf markCallerMemoryGone];
                 return NO;
             }
-            if (firstDiff == h) return YES;
-            startRow = firstDiff;
+            if (large) {
+                atomic_fetch_add(&g_client_sampled, 1);
+                if (startRow < h) atomic_fetch_add(&g_client_sample_changed, 1);
+                if (start) rn_profile_emit("compare", "client_sample", rn_profile_now() - start, h * row, 0, -1);
+            }
+            if (startRow == h) return YES;
         }
         const size_t remRows = h - startRow;
         const size_t remNeed = (remRows - 1) * srcBpr + row;
@@ -4154,10 +4117,8 @@ static kern_return_t rn_scanout_acquire(io_connect_t connection, RedNaviMTLTextu
     if (texture->parent || texture->d != 1 || texture->surfPlane || IOSurfaceGetPlaneCount(texture->surf) ||
         (surfFmt != 0x42475241u && surfFmt != 0x6c313072u) ||
         texture->w != IOSurfaceGetWidth(texture->surf) || texture->h != IOSurfaceGetHeight(texture->surf)) return kIOReturnUnsupported;
-    const uint64_t dims = atomic_load_explicit(&g_scanoutDims, memory_order_relaxed);
-    if (dims && texture->scanoutMissStreak >= 2u &&
-        (((uint64_t)texture->w << 32) | (uint32_t)texture->h) != dims)
-        return kIOReturnNotFound;
+    // The last lease size is diagnostic only. Once a texture's bounded
+    // backoff expires, let DCN decide again after a mode or display change.
     const struct rn_uc_dcn_acquire request = {
         .iosurface_id = IOSurfaceGetID(texture->surf), .width = (uint32_t)texture->w, .height = (uint32_t)texture->h
     };
@@ -10952,7 +10913,8 @@ static BOOL rn_check_no_copy_spans(RNNoCopySpans *list, BOOL write, BOOL allowUn
         // A shader binding scan includes read-only inputs. Only an
         // unchanged input may be omitted without losing a result.
         if (!allowUnchanged || rn_buf_user_gone(b) || b->userZeroCopy ||
-            rn_compare_client_row((const uint8_t *)rn_vk_buffer_contents(b->b) + s->lo, user, size) != 0) return NO;
+            rn_client_first_changed_row((const uint8_t *)rn_vk_buffer_contents(b->b) + s->lo, user,
+                                        size, size, 1, 0, rn_copy_from_caller) != 1) return NO;
         s->buffer = nil;
     }
     return YES;
@@ -11664,7 +11626,8 @@ static BOOL rn_record_uses_surface_alias(id rec, RNSurfaceWriters *written) {
         RNRenderPass *rp = rec;
         for (unsigned i = 0; i < rp->nt; i++)
             if (rn_surface_alias_of(rp->tex[i], written) || rn_surface_alias_of(rp->resolve[i], written)) return YES;
-        if (rn_surface_alias_of(rp->depthTexture, written)) return YES;
+        if (rn_surface_alias_of(rp->depthTexture, written) ||
+            rn_surface_alias_of(rp->depthResolveTexture, written)) return YES;
         __block BOOL meshAlias = NO;
         for (uint32_t di = 0; di < rp->drawCount; di++) {
             const RNDraw *draw = &rp->draws[di];
@@ -11836,12 +11799,15 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
             for (unsigned i = 0; i < rp->nt; i++) {
                 const BOOL loaded = partialArea || (!rp->clear[i] && !rp->dontCare[i]);
                 note(rp->tex[i], loaded, rp->store[i]);
-                note(rp->resolve[i], NO, YES);
+                // A partial resolve publishes the full plane. Import its border first.
+                note(rp->resolve[i], partialArea, YES);
                 disallowDirect(rp->tex[i]);
                 disallowDirect(rp->resolve[i]);
             }
             note(rp->depthTexture, rp->depthLoad || partialArea, !rp->depth.discard);
+            note(rp->depthResolveTexture, partialArea, YES);
             disallowDirect(rp->depthTexture);
+            disallowDirect(rp->depthResolveTexture);
             for (uint32_t di = 0; di < rp->drawCount; di++) {
                 const RNDraw *draw = &rp->draws[di];
                 RedNaviMTLRenderPipelineState *pipeline = draw->pso;
@@ -12170,8 +12136,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                 if (useDMA && !rn_env_flags()->disableAssetReuse && !alwaysHashDma &&
                     rn_vk_image_host_imported(texture->img) && rn_vk_image_is_initialized(texture->img) &&
                     rn_vk_image_host_digest(texture->img, NULL, NULL) && fastSeed) {
-                    const BOOL dueAudit = (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
-                    if (!dueAudit || largeAuditsThisSeg > 0) {
+                    if (!rn_seed_audit_due(&texture->seedSample, largeAuditsThisSeg == 0)) {
                         uint64_t importStart = rn_profile_start();
                         texture->surfSeed = quickSeed;
                         texture->surfSeedValid = YES;
@@ -12182,8 +12147,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                     largeAuditsThisSeg++;
                     forceAudit = YES;
                 } else if (!useDMA && !rn_env_flags()->disableAssetReuse && !alwaysHashDma && rn_vk_image_mirror_valid(texture->img) && fastSeed) {
-                    const BOOL dueAudit = (atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) == 0;
-                    if (!dueAudit || (!alwaysHashDma && largeAuditsThisSeg > 0)) {
+                    if (!rn_seed_audit_due(&texture->seedSample, largeAuditsThisSeg == 0)) {
                         uint64_t importStart = rn_profile_start();
                         texture->surfSeed = quickSeed;
                         texture->surfSeedValid = YES;
@@ -12191,7 +12155,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                         [texture syncFromBuffer];
                         continue;
                     }
-                    if (!alwaysHashDma) largeAuditsThisSeg++;
+                    largeAuditsThisSeg++;
                     forceAudit = YES;
                 }
             }
@@ -12320,7 +12284,7 @@ static BOOL rn_import_segment_dma_frame(NSArray *records, NSUInteger first, NSMu
                 }
                 const BOOL hostFast = hostReady && !alwaysHashDma && !forceAudit &&
                     wrapperStayed && clean >= RN_SEED_WARMUP && rn_surface_seed_fast_path_enabled();
-                if (hostFast && (((atomic_fetch_add(&g_seed_sample, 1) % RN_SEED_SAMPLE) != 0) || largeAuditsThisSeg > 0)) {
+                if (hostFast && !rn_seed_audit_due(&texture->seedSample, largeAuditsThisSeg == 0)) {
                     if (!rn_unlock_surface_read(texture)) { ok = NO; break; }
                     texture->surfSeed = seed;
                     texture->surfSeedValid = YES;
@@ -13004,6 +12968,7 @@ static BOOL rn_texture_has_external_surface(RedNaviMTLTexture *t) {
                 if (rp->store[i] && rn_texture_has_external_surface(rp->tex[i])) return YES;
                 if (rn_texture_has_external_surface(rp->resolve[i])) return YES;
             }
+            if (rn_texture_has_external_surface(rp->depthResolveTexture)) return YES;
         } else if ([rec isKindOfClass:[RNBlit class]]) {
             RNBlit *bl = rec;
             if (bl->kind != 1 && rn_texture_has_external_surface(bl->dt)) return YES;
@@ -14157,6 +14122,7 @@ static inline void rn_note_linear_backing_if_nocopy(NSMutableSet **out, RedNaviM
                 if (rp->resolve[i]) rn_note_linear_backing_if_nocopy(&out, rp->resolve[i], callerOnly);
             }
             if (rp->depthTexture && !rp->depth.discard) rn_note_linear_backing_if_nocopy(&out, rp->depthTexture, callerOnly);
+            if (rp->depthResolveTexture) rn_note_linear_backing_if_nocopy(&out, rp->depthResolveTexture, callerOnly);
             for (uint32_t di = 0; di < rp->drawCount; di++) {
                 const RNDraw *dw = &rp->draws[di];
                 for (unsigned stage = 0; stage < 2; stage++) {

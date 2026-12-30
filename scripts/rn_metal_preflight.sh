@@ -58,10 +58,10 @@ run asset-reuse-damage env RN_MTL_SURFACE_DAMAGE=1 RN_ASSET_REUSE_TEST=1 "$HARNE
 # The audit run of the seed: every surface is compared, so a producer that changes the pixels without moving the seed is seen at once.
 run asset-reuse-audit env RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 "$HARNESS" "$BUNDLE"
 # Textures over the caller's memory: uploaded once, again only when the rows changed, and every time with the comparison off.
-# The sampled run (default) checks the residue-class check of big client textures; the other two pin the exact
-# expectations with it off.
+# Both paths check every active row. The default can compare large textures
+# in parallel, 0 selects the serial check, and no-reuse forces an upload.
 run client-texture env RN_CLIENT_TEXTURE_TEST=1 RN_MTL_CLIENT_TEXTURE_SAMPLE=0 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
-run client-texture-sampled env RN_CLIENT_TEXTURE_TEST=1 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
+run client-texture-sampled env RN_CLIENT_TEXTURE_TEST=1 RN_MTL_CLIENT_TEXTURE_SAMPLE=1 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
 run client-texture-noreuse env RN_DISABLE_ASSET_REUSE=1 RN_MTL_CLIENT_TEXTURE_SAMPLE=0 RN_CLIENT_TEXTURE_TEST=1 RN_PROFILE_PIPELINE=1 "$HARNESS" "$BUNDLE"
 run iosurface-cpu-blit env RN_MTL_IOSURFACE_HOST_IMPORT=1 RN_MTL_IOSURFACE_HOST_IMPORT_TEST=1 \
     RN_MTL_SURFACE_SEED=0 RN_ASSET_REUSE_TEST=1 RN_PROFILE_PIPELINE=1 RN_PROFILE_TRACE_FILE= "$HARNESS" "$BUNDLE"

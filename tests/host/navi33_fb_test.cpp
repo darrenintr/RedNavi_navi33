@@ -92,6 +92,16 @@ int main() {
           "a front porch and sync past the blanking is refused");
 
     const Mode active {1920, 1080, 60, 0};
+    using rn_navi33::fb::modePeriodNs;
+    check(modePeriodNs(active, &timings[0], sizeof(rn_mode), 60) == 16666667ull,
+          "60 Hz rounds to the nearest ns");
+    check(modePeriodNs(active, &timings[1], sizeof(rn_mode), 60) == 16683294ull,
+          "59.94 Hz timer uses the fractional wire rate");
+    check(modePeriodNs({1920, 1080, 100, 0}, &timings[1], sizeof(rn_mode), 100) == 10000000ull,
+          "100 Hz modeset cannot inherit an old 59.94 Hz clock");
+    check(modePeriodNs(active, nullptr, 0, 0) == 16666667ull &&
+          modePeriodNs(active, &timings[0], sizeof(rn_mode) - 1, 144) == 6944444ull,
+          "no valid wire clock uses the live integer rate or the 60 Hz default");
     rn_mode wire {};
     check(rn_navi33::fb::wireTiming(wireTiming, sizeof(wireTiming), active, wire) &&
           wire.pclk_khz == 148496, "the GOP timing works without a per-mode table");
