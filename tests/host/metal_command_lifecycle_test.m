@@ -1167,6 +1167,12 @@ static void test_handoff_diagnostics(void) {
         const BOOL expected = !rn_pipe_handoff_enabled() && (value && *value ? strcmp(value, "1") == 0 :
             stat("/Users/Shared/rednavi-scanout-handoff", &marker) == 0);
         assert(rn_scanout_handoff_enabled() == expected && rn_scanout_handoff_enabled() == expected);
+        // A lease must still preserve host pixels if export is unavailable
+        // and the seed-only handoff was not requested.
+        RNEnvFlags env = {.skipScanoutReadback = YES};
+        assert(rn_scanout_skip_writeback(&env) == expected);
+        env.skipScanoutReadback = NO;
+        assert(!rn_scanout_skip_writeback(&env));
     }
     // A deferred read keeps the original writer, even if the same slot is reused before retirement.
     {

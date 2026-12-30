@@ -4017,6 +4017,13 @@ typedef struct {
     BOOL skipWriteback;
 } RNScanoutCopy;
 
+// A lease can skip host pixels only with explicit seed-only handoff.
+// Without GPU export, the same decision controls the CPU readback and
+// whether the command may signal PENDING_GPU before it retires.
+static BOOL rn_scanout_skip_writeback(const RNEnvFlags *_Nonnull env) {
+    return env->skipScanoutReadback && rn_scanout_handoff_enabled();
+}
+
 // Whether `target` is one of the leased surfaces whose export to host memory is skipped (rn_scanout_handoff_enabled).
 static BOOL rn_scanout_lease_skips_export(const RNScanoutCopy *copies, unsigned count, RedNaviMTLTexture *target, BOOL enabled) {
     if (!enabled) return NO;
@@ -4198,9 +4205,7 @@ static unsigned rn_encode_scanout_copies(rn_vk_render_batch *batch, io_connect_t
     NSOrderedSet<RedNaviMTLTexture *> *written, RNScanoutCopy copies[2], NSMutableSet<RedNaviMTLTexture *> *unobserved,
     BOOL *abortFailed) {
     unsigned count = 0;
-    // If GPU writeback cannot be encoded, preserve the ordinary readback and
-    // syncToSurface fallback. A lease alone cannot make host memory current.
-    const BOOL skip = rn_env_flags()->skipScanoutReadback && !rn_pipe_handoff_enabled();
+    const BOOL skip = rn_scanout_skip_writeback(rn_env_flags());
     for (RedNaviMTLTexture *texture in written) {
         if (!texture->surf || !rn_vk_render_batch_writes_image(batch, texture->img)) continue;
         if (texture->scanoutSkipRemaining > 0u) {
