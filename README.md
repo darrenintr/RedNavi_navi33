@@ -22,6 +22,10 @@ Download the `RedNavi-Tahoe-RX7600-*.zip` release asset and check its SHA-256. L
 sh scripts/bootstrap.sh && make && make navi33-p4 && make test
 ```
 
+[RedNavi Monitor](https://github.com/rednavi-devs/RedNavi-Monitor) is the standalone
+macOS app for GPU clocks, temperatures, power and fan speed. Its source, build
+instructions and tests live in that repository.
+
 ## Metal builds
 
 On macOS, `make mtl` selects the external LGPL adapter when
