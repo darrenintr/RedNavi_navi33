@@ -215,6 +215,22 @@ int rn_vk_video_decode_submit(rn_vk_video_session_t *session,
                               rn_vk_video_emit_fn emit_cb,
                               void *user_ctx);
 
+// Allocate aligned, padded compressed storage from the device's FFmpeg runtime.
+// Fill exactly size bytes before publishing. A queue or replay cache may own the
+// packet independently of a decoder session. Release it before closing ctx.
+typedef struct AVBufferRef rn_vk_video_packet_t;
+int rn_vk_video_packet_alloc(rn_vk_video_ctx_t *ctx, size_t size,
+                             rn_vk_video_packet_t **out, uint8_t **bytes);
+void rn_vk_video_packet_release(rn_vk_video_ctx_t *ctx, rn_vk_video_packet_t *packet);
+
+// Borrows an immutable packet allocated above. Each submission has its own
+// timestamps and opaque token. opaque_release is consumed even on failure.
+int rn_vk_video_decode_submit_packet(rn_vk_video_session_t *session,
+                                      rn_vk_video_packet_t *packet,
+                                      bool is_keyframe, int64_t pts, int64_t dts,
+                                      void *frame_opaque, rn_vk_video_opaque_release_fn opaque_release,
+                                      rn_vk_video_emit_fn emit_cb, void *user_ctx);
+
 // PTS and DTS share a time base. INT64_MIN represents an unknown timestamp.
 int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
                               const uint8_t *sample_data, size_t sample_size,

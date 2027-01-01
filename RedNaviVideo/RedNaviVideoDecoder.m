@@ -7,6 +7,7 @@
 #import "RedNaviVideoDecoder.h"
 #import "rn_cv_video.h"
 #import "rn_cm_video_format.h"
+#import "rn_cm_video_packet.h"
 #import <IOSurface/IOSurface.h>
 #import <os/log.h>
 #include <errno.h>
@@ -72,6 +73,7 @@ static uint32_t rnDetectBitDepth(CMVideoFormatDescriptionRef fmtDesc, rn_vk_vide
 }
 
 @interface RedNaviVideoDecoderCore ()
+@property (nonatomic, readonly) rn_vk_video_ctx_t *vkContext;
 @property (nonatomic, readonly) rn_vk_video_session_t * _Nullable vkSession;
 - (nullable instancetype)initWithCodecType:(CMVideoCodecType)codecType
                          formatDescription:(CMVideoFormatDescriptionRef)formatDescription
@@ -93,6 +95,7 @@ static uint32_t rnDetectBitDepth(CMVideoFormatDescriptionRef fmtDesc, rn_vk_vide
     NSDictionary<NSString *, id> *_colorAttachments;
 }
 
+@synthesize vkContext = _vkCtx;
 @synthesize bitDepth = _bitDepth;
 @synthesize fullRange = _fullRange;
 @synthesize colorAttachments = _colorAttachments;
@@ -332,9 +335,9 @@ static int rnSyncEmitPicture(void *userCtx, void *frameOpaque,
         return NO;
     }
 
-    NSMutableData *packet = [NSMutableData dataWithLength:totalLen];
-    if (!packet || CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, packet.mutableBytes) != kCMBlockBufferNoErr) {
-        if (error) *error = rnVideoMakeError(-19323 /* MEErrorParsingFailure */, @"CMBlockBufferCopyDataBytes failed");
+    rn_vk_video_packet_t *packet;
+    if (rn_cm_video_packet(_vkCtx, blockBuf, totalLen, &packet, NULL) < 0) {
+        if (error) *error = rnVideoMakeError(-19323 /* MEErrorParsingFailure */, @"Cannot read compressed packet");
         return NO;
     }
 
@@ -351,8 +354,9 @@ static int rnSyncEmitPicture(void *userCtx, void *frameOpaque,
 
     RNSyncDecodeCtx syncCtx = { .targetPb = pixelBuffer, .gotFrame = 0, .xferRc = 0 };
     rn_vk_video_set_picture_output(_vkSession, rnSyncEmitPicture, &syncCtx);
-    int rc = rn_vk_video_decode_submit_timed(_vkSession, packet.bytes, packet.length,
-                                             isSync, ptsUs, dtsUs, NULL, NULL, NULL, NULL);
+    int rc = rn_vk_video_decode_submit_packet(_vkSession, packet, isSync, ptsUs, dtsUs,
+                                              NULL, NULL, NULL, NULL);
+    rn_vk_video_packet_release(_vkCtx, packet);
     rn_vk_video_set_picture_output(_vkSession, NULL, NULL);
 
     if (rc != 0 || !syncCtx.gotFrame || syncCtx.xferRc != 0) {
@@ -644,16 +648,13 @@ static int rnMEEmitPicture(void *userCtx, void *frameOpaque,
 
 - (void)dealloc {
     atomic_store(&_invalidated, 1);
-    if (_decodeQueue) {
-        dispatch_sync(_decodeQueue, ^{
-            if (_core.vkSession) {
-                (void)rn_vk_video_decode_flush(_core.vkSession, NULL, NULL);
-                rn_vk_video_set_picture_output(_core.vkSession, NULL, NULL);
-            }
-        });
-    }
-    if (_xferGroup) {
-        dispatch_group_wait(_xferGroup, DISPATCH_TIME_FOREVER);
+    // Decode and transfer blocks retain this decoder until they finish. The
+    // final release can run on either queue, so never wait on our own block.
+    // Discard delayed pictures without calling back into a deallocating owner.
+    if (_core.vkSession) {
+        rn_vk_video_set_picture_output(_core.vkSession, rnMEEmitPicture, NULL);
+        (void)rn_vk_video_decode_flush(_core.vkSession, NULL, NULL);
+        rn_vk_video_set_picture_output(_core.vkSession, NULL, NULL);
     }
 }
 
@@ -711,10 +712,13 @@ static int rnMEEmitPicture(void *userCtx, void *frameOpaque,
         return;
     }
 
-    NSMutableData *packet = [NSMutableData dataWithLength:totalLen];
-    if (!packet || CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, packet.mutableBytes) != kCMBlockBufferNoErr) {
+    rn_vk_video_ctx_t *ctx = _core.vkContext;
+    rn_vk_video_packet_t *packet;
+    int ingest = rn_cm_video_packet(ctx, blockBuf, totalLen, &packet, NULL);
+    if (ingest < 0) {
         completionHandler(NULL, MEDecodeFrameNoStatus,
-                          rnVideoMakeError(MEErrorParsingFailure, @"CMBlockBufferCopyDataBytes failed"));
+                          rnVideoMakeError(ingest == -ENOMEM ? MEErrorAllocationFailure : MEErrorParsingFailure,
+                                           @"Cannot read compressed packet"));
         return;
     }
 
@@ -734,6 +738,7 @@ static int rnMEEmitPicture(void *userCtx, void *frameOpaque,
                                                   doNotOutput:doNotOutput
                                                    completion:completionHandler];
     if (!req) {
+        rn_vk_video_packet_release(ctx, packet);
         completionHandler(NULL, MEDecodeFrameNoStatus,
                           rnVideoMakeError(MEErrorAllocationFailure, @"Frame request allocation failed"));
         return;
@@ -749,20 +754,20 @@ static int rnMEEmitPicture(void *userCtx, void *frameOpaque,
     dispatch_async(_decodeQueue, ^{
         @autoreleasepool {
             if (atomic_load(&self->_invalidated)) {
+                rn_vk_video_packet_release(ctx, packet);
                 [req completeWithImage:NULL status:MEDecodeFrameFrameDropped error:nil];
                 return;
             }
             void *opaque = (void *)CFBridgingRetain(req);
-            int rc = rn_vk_video_decode_submit_timed(self->_core.vkSession,
-                                                     packet.bytes, packet.length,
-                                                     isSync, ptsUs, dtsUs,
-                                                     opaque, rnMEFrameRelease,
-                                                     NULL, NULL);
+            int rc = rn_vk_video_decode_submit_packet(self->_core.vkSession, packet,
+                                                      isSync, ptsUs, dtsUs, opaque, rnMEFrameRelease,
+                                                      NULL, NULL);
+            rn_vk_video_packet_release(ctx, packet);
             if (rc != 0) {
                 [req completeWithImage:NULL
                                 status:MEDecodeFrameNoStatus
                                  error:rnVideoMakeError(MEErrorInternalFailure,
-                                                        [NSString stringWithFormat:@"rn_vk_video_decode_submit_timed failed (%d)", rc])];
+                                                        [NSString stringWithFormat:@"rn_vk_video_decode_submit_packet failed (%d)", rc])];
             }
         }
     });

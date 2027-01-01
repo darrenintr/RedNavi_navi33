@@ -3,6 +3,7 @@
 // NV12/P010 to stdout in display order for comparison with a software decoder.
 #import <AVFoundation/AVFoundation.h>
 #include "rn_cv_video.h"
+#include "rn_cm_video_packet.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -101,17 +102,23 @@ int main(int argc, const char **argv) {
                 CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
                 size_t len = data ? CMBlockBufferGetDataLength(data) : 0;
                 if (!len || CMSampleBufferGetNumSamples(sample) != 1) fprintf(stderr, "buffer length %zu samples %ld\n", len, (long)CMSampleBufferGetNumSamples(sample));
-                NSMutableData *packet = [NSMutableData dataWithLength:len];
-                if (!rc && (!len || CMSampleBufferGetNumSamples(sample) != 1 ||
-                            CMBlockBufferCopyDataBytes(data, 0, len, packet.mutableBytes))) rc = -1;
+                rn_vk_video_packet_t *packet = NULL;
+                if (!rc && (!len || CMSampleBufferGetNumSamples(sample) != 1)) rc = -1;
+                if (!rc) rc = rn_cm_video_packet(vk, data, len, &packet, NULL);
                 if (!rc) {
                     CMTime *pts = malloc(sizeof(*pts));
-                    if (!pts) return 1;
+                    if (!pts) {
+                        rn_vk_video_packet_release(vk, packet);
+                        CFRelease(sample);
+                        rc = -ENOMEM;
+                        break;
+                    }
                     *pts = CMSampleBufferGetPresentationTimeStamp(sample);
                     NSArray *attrs = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
                     BOOL key = ![attrs.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
-                    rc = rn_vk_video_decode_submit_timed(decoder, packet.bytes, len, key, stamp(*pts),
+                    rc = rn_vk_video_decode_submit_packet(decoder, packet, key, stamp(*pts),
                             stamp(CMSampleBufferGetDecodeTimeStamp(sample)), pts, free, emit, &out);
+                    rn_vk_video_packet_release(vk, packet);
                 }
             }
             CFRelease(sample);

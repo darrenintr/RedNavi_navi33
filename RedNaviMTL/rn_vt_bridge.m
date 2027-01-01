@@ -8,6 +8,7 @@
 
 #import "rn_cv_video.h"
 #import "rn_cm_video_format.h"
+#import "rn_cm_video_packet.h"
 #ifdef RN_VT_DECODE_ONLY
 #import "rn_vt_standalone.h"
 #import "rn_video_client.h"
@@ -221,7 +222,8 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
 // next non-sync sample can only be decoded after these have been decoded again.
 @interface RNVTRetainedSample : NSObject {
 @public
-    NSData  *data;
+    rn_vk_video_ctx_t *ctx;    // process-wide FFmpeg runtime, independent of session teardown
+    rn_vk_video_packet_t *packet;
     int64_t  pts;
     int64_t  dts;
     BOOL     sync;
@@ -229,10 +231,14 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
 @end
 
 @implementation RNVTRetainedSample
+- (void)dealloc {
+    rn_vk_video_packet_release(ctx, packet);
+}
 @end
 
 @interface RedNaviVTSession : NSObject {
 @public
+    rn_vk_video_ctx_t     *_vkCtx;
     rn_vk_video_session_t *_vkSession;
     rn_vk_video_codec_t    _rnCodec;
     CMVideoCodecType       _codecType;
@@ -264,7 +270,7 @@ static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPrope
     BOOL                   _vtPoolUnusable;
     NSMutableArray<RNVTRetainedSample *> *_sinceSync;
     size_t                 _sinceSyncBytes;
-    BOOL                   _sinceSyncLost;      // more than the limit: a reset backend waits for the next sync sample
+    BOOL                   _sinceSyncLost;      // incomplete history: a reset backend waits for the next sync sample
     BOOL                   _needsReplay;        // a flush reset the backend; _sinceSync goes in again before a non-sync sample
     uint8_t                _nalLengthSize;
     uint64_t               _drainGeneration;    // accessed only on _decodeQueue
@@ -541,8 +547,9 @@ static int rn_vt_emit_picture(void *user_ctx, void *frame_opaque, rn_vk_video_pi
 
     // Overlap VCN hardware decode of frame N+1 with GPU->IOSurface DMA transfer
     // of frame N on the dedicated serial transfer queue for async decodes.
-    static int sync_xfer = -1;
-    if (sync_xfer < 0) sync_xfer = getenv("RN_VT_SYNC_TRANSFER") != NULL ? 1 : 0;
+    static dispatch_once_t once;
+    static BOOL sync_xfer;
+    dispatch_once(&once, ^{ sync_xfer = getenv("RN_VT_SYNC_TRANSFER") != NULL; });
     const BOOL asyncDecode = (meta->baseInfoFlags & kVTDecodeInfo_Asynchronous) != 0;
     if (asyncDecode && !sync_xfer && s->_xferQueue && s->_xferGroup && s->_xferInFlight) {
         // Flush any earlier dropped/error outputs onto _xferQueue first to preserve display order.
@@ -965,6 +972,7 @@ static RedNaviVTSession *rn_vt_session_new(CMVideoFormatDescriptionRef videoForm
 
     RedNaviVTSession *s = [[RedNaviVTSession alloc] init];
     rn_vk_video_set_picture_output(vkSess, rn_vt_emit_picture, NULL);
+    s->_vkCtx = vctx;
     s->_vkSession = vkSess;
     s->_rnCodec = rnCodec;
     s->_nalLengthSize = nalLen;
@@ -1047,24 +1055,19 @@ static OSStatus hook_VTDecompressionSessionCreate(
 #define RN_VT_RETAIN_MAX_BYTES ((size_t)128 << 20)
 
 // Runs on the session's serial decode queue.
-static void rn_vt_retain_sample(RedNaviVTSession *s, const void *data, size_t len, BOOL sync, int64_t pts, int64_t dts) {
-    if (sync) {
-        [s->_sinceSync removeAllObjects];
-        s->_sinceSyncBytes = 0;
-        s->_sinceSyncLost = NO;
-    }
+static void rn_vt_reset_history(RedNaviVTSession *s, BOOL lost) {
+    [s->_sinceSync removeAllObjects];
+    s->_sinceSyncBytes = 0;
+    s->_sinceSyncLost = lost;
+    s->_needsReplay = NO;
+}
+
+static void rn_vt_retain_sample(RedNaviVTSession *s, RNVTRetainedSample *r, size_t len) {
     if (s->_sinceSyncLost) return;
-    if (s->_sinceSync.count >= RN_VT_RETAIN_MAX_SAMPLES || s->_sinceSyncBytes + len > RN_VT_RETAIN_MAX_BYTES) {
-        [s->_sinceSync removeAllObjects];
-        s->_sinceSyncBytes = 0;
-        s->_sinceSyncLost = YES;
+    if (s->_sinceSync.count >= RN_VT_RETAIN_MAX_SAMPLES || len > RN_VT_RETAIN_MAX_BYTES - s->_sinceSyncBytes) {
+        rn_vt_reset_history(s, YES);
         return;
     }
-    RNVTRetainedSample *r = [[RNVTRetainedSample alloc] init];
-    r->data = [NSData dataWithBytes:data length:len];
-    r->pts = pts;
-    r->dts = dts;
-    r->sync = sync;
     [s->_sinceSync addObject:r];
     s->_sinceSyncBytes += len;
 }
@@ -1072,14 +1075,17 @@ static void rn_vt_retain_sample(RedNaviVTSession *s, const void *data, size_t le
 // Runs on the session's serial decode queue before a sample is decoded. Only a non-sync sample after a flush needs
 // the references back; a sync sample (a seek, the re-enqueue of a browser) starts over without the replay. The
 // replayed pictures carry no frame of the client and are not transferred.
-static void rn_vt_replay_if_needed(RedNaviVTSession *s, BOOL sync) {
-    if (!s->_needsReplay) return;
+static int rn_vt_replay_if_needed(RedNaviVTSession *s, BOOL sync) {
+    if (sync) rn_vt_reset_history(s, NO);
+    if (!s->_needsReplay) return 0;
     s->_needsReplay = NO;
-    if (sync || s->_sinceSyncLost) return;
+    if (s->_sinceSyncLost) return 0;
     for (RNVTRetainedSample *r in s->_sinceSync) {
-        rn_vk_video_decode_submit_timed(s->_vkSession, (const uint8_t *)r->data.bytes, r->data.length, r->sync,
-                                        r->pts, r->dts, NULL, NULL, NULL, NULL);
+        int rc = rn_vk_video_decode_submit_packet(s->_vkSession, r->packet, r->sync, r->pts, r->dts,
+                                                  NULL, NULL, NULL, NULL);
+        if (rc < 0) return rc;
     }
+    return 0;
 }
 
 // Some VT clients pass length-prefixed access units without a NotSync
@@ -1148,7 +1154,8 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
                                     BOOL *outQueued) {
     if (outQueued) *outQueued = NO;
     if (!s || !sampleBuffer) return paramErr;
-    if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
+    if (infoFlagsOut) *infoFlagsOut = 0;
+    if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
 
     CMBlockBufferRef blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer);
     if (!blockBuf) return kVTVideoDecoderBadDataErr;
@@ -1176,7 +1183,18 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     BOOL async = (decodeFlags & kVTDecodeFrame_EnableAsynchronousDecompression) != 0;
     BOOL doNotOutput = (decodeFlags & kVTDecodeFrame_DoNotOutputFrame) != 0;
     VTDecodeInfoFlags baseFlags = async ? kVTDecodeInfo_Asynchronous : 0;
-    if (infoFlagsOut) *infoFlagsOut = baseFlags;
+
+    // Never touch _vkSession off the decode queue. The queue block and the
+    // bounded replay history share this owner, without retaining callback state.
+    RNVTRetainedSample *sample = [[RNVTRetainedSample alloc] init];
+    if (!sample) return memFullErr;
+    sample->ctx = s->_vkCtx;
+    const uint8_t *data = NULL;
+    int ingest = rn_cm_video_packet(sample->ctx, blockBuf, totalLen, &sample->packet, &data);
+    if (ingest < 0) return ingest == -ENOMEM ? memFullErr : kVTVideoDecoderBadDataErr;
+    if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
+    sample->pts = ptsUs;
+    sample->dts = dtsUs;
 
     rn_vt_frame_meta_t *meta = (rn_vt_frame_meta_t *)calloc(1, sizeof(*meta));
     if (!meta) return memFullErr;
@@ -1190,6 +1208,7 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     meta->emitted = NO;
     meta->outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
     atomic_fetch_add_explicit(&s->_undelivered, 1, memory_order_acq_rel);
+    if (infoFlagsOut) *infoFlagsOut = baseFlags;
     if (outQueued) *outQueued = YES;
 
     __block OSStatus status = noErr;
@@ -1199,27 +1218,22 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
             rn_vt_meta_release(meta);
             return;
         }
-        char *data = NULL;
-        size_t contiguous = 0;
-        __attribute__((objc_precise_lifetime)) NSMutableData *copy = nil;
-        if (CMBlockBufferGetDataPointer(blockBuf, 0, &contiguous, NULL, &data) || contiguous != totalLen) {
-            copy = [NSMutableData dataWithLength:totalLen];
-            if (copy && CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, copy.mutableBytes) == noErr)
-                data = copy.mutableBytes;
-            else data = NULL;
-        }
         s->_pendingOutputs = [NSMutableArray array];
-        if (data) {
-            BOOL sync = !hasSyncFlag && s->_vtDecoderSession && s->_nalLengthSize
-                ? rn_vt_random_access(s, (const uint8_t *)data, totalLen) : isSync;
-            rn_vt_replay_if_needed(s, sync);
-            rn_vt_retain_sample(s, data, totalLen, sync, ptsUs, dtsUs);
+        sample->sync = !hasSyncFlag && s->_vtDecoderSession && s->_nalLengthSize
+            ? rn_vt_random_access(s, data, totalLen) : isSync;
+        int rc = rn_vt_replay_if_needed(s, sample->sync);
+        if (rc == 0) {
             atomic_fetch_add(&meta->refs, 1);
-            int rc = rn_vk_video_decode_submit_timed(s->_vkSession, (const uint8_t *)data, totalLen,
-                                                     sync, ptsUs, dtsUs, meta, rn_vt_meta_release,
-                                                     NULL, NULL);
-            if (rc < 0) status = kVTVideoDecoderBadDataErr;
-        } else status = kVTVideoDecoderBadDataErr;
+            rc = rn_vk_video_decode_submit_packet(s->_vkSession, sample->packet, sample->sync,
+                                                  sample->pts, sample->dts, meta, rn_vt_meta_release,
+                                                  NULL, NULL);
+        }
+        if (rc < 0) {
+            rn_vt_reset_history(s, YES);
+            status = kVTVideoDecoderBadDataErr;
+        } else {
+            rn_vt_retain_sample(s, sample, totalLen);
+        }
         if (status && !meta->emitted) {
             rn_vt_meta_emitted(meta);
             rn_vt_deliver(s, meta, status, meta->baseInfoFlags, NULL);
@@ -1230,11 +1244,7 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     };
 
     if (async) {
-        CFRetain(sampleBuffer);
-        dispatch_async(s->_decodeQueue, ^{
-            work();
-            CFRelease(sampleBuffer);
-        });
+        dispatch_async(s->_decodeQueue, work);
         return noErr;
     }
 
@@ -1284,6 +1294,13 @@ static OSStatus hook_VTDecompressionSessionDecodeFrameWithOutputHandler(
 }
 #endif
 
+// Only on _decodeQueue, after all detached pictures have been released.
+static void rn_vt_destroy_backend(RedNaviVTSession *s) {
+    rn_vt_reset_history(s, NO);
+    rn_vk_video_session_destroy(s->_vkSession);
+    s->_vkSession = NULL;
+}
+
 static void rn_vt_session_invalidate(RedNaviVTSession *s) {
     if (atomic_exchange(&s->_invalidated, 1) == 0 && s->_decodeQueue) {
         if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) {
@@ -1291,25 +1308,16 @@ static void rn_vt_session_invalidate(RedNaviVTSession *s) {
             // session destruction onto _decodeQueue after all in-flight transfers finish.
             dispatch_group_notify(s->_xferGroup, s->_decodeQueue, ^{
                 if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
-                if (s->_vkSession) {
-                    rn_vk_video_session_destroy(s->_vkSession);
-                    s->_vkSession = NULL;
-                }
+                rn_vt_destroy_backend(s);
             });
         } else if (dispatch_get_specific(&g_decode_queue_key) == (__bridge void *)s) {
             if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
-            if (s->_vkSession) {
-                rn_vk_video_session_destroy(s->_vkSession);
-                s->_vkSession = NULL;
-            }
+            rn_vt_destroy_backend(s);
         } else {
             dispatch_sync(s->_decodeQueue, ^{});
             if (s->_xferGroup) dispatch_group_wait(s->_xferGroup, DISPATCH_TIME_FOREVER);
             dispatch_sync(s->_decodeQueue, ^{
-                if (s->_vkSession) {
-                    rn_vk_video_session_destroy(s->_vkSession);
-                    s->_vkSession = NULL;
-                }
+                rn_vt_destroy_backend(s);
             });
         }
     }
@@ -1342,7 +1350,7 @@ static OSStatus hook_VTDecompressionSessionWaitForAsynchronousFrames(VTDecompres
 #endif
 
 static OSStatus rn_vt_session_finish_delayed(RedNaviVTSession *s) {
-    if (atomic_load(&s->_invalidated) || !s->_vkSession) return kVTInvalidSessionErr;
+    if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
     if (dispatch_get_specific(&g_xfer_queue_key) == (__bridge void *)s) return noErr;
     __block OSStatus status = kVTInvalidSessionErr;
     void (^flushWork)(void) = ^{ status = rn_vt_drain_on_queue(s); };

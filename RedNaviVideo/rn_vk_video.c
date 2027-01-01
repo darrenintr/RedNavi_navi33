@@ -237,6 +237,7 @@ typedef struct {
     void (*av_frame_free)(AVFrame **frame);
     void (*av_frame_unref)(AVFrame *frame);
     void (*av_frame_move_ref)(AVFrame *dst, AVFrame *src);
+    AVBufferRef *(*av_buffer_alloc)(size_t size);
     AVBufferRef *(*av_buffer_create)(uint8_t *data, size_t size,
                                      void (*free)(void *opaque, uint8_t *data),
                                      void *opaque, int flags);
@@ -363,8 +364,6 @@ struct rn_vk_video_session {
     AVFrame             *sw_frame;
     rn_vk_video_picture_fn picture_output;
     void                *picture_ctx;
-    uint8_t             *pkt_buf;
-    size_t               pkt_cap;
 
     // Dedicated transfer state (independent of decode lock for decode/download overlap)
     pthread_mutex_t       xfer_lock;
@@ -553,6 +552,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     RN_RESOLVE_AV(ff->lavu, av_frame_free);
     RN_RESOLVE_AV(ff->lavu, av_frame_unref);
     RN_RESOLVE_AV(ff->lavu, av_frame_move_ref);
+    RN_RESOLVE_AV(ff->lavu, av_buffer_alloc);
     RN_RESOLVE_AV(ff->lavu, av_buffer_create);
     RN_RESOLVE_AV(ff->lavu, av_buffer_ref);
     RN_RESOLVE_AV(ff->lavu, av_buffer_unref);
@@ -1456,8 +1456,6 @@ void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
         if (session->hw_frame) ctx->ff.av_frame_free(&session->hw_frame);
         if (session->sw_frame) ctx->ff.av_frame_free(&session->sw_frame);
     }
-    free(session->pkt_buf);
-    session->pkt_buf = NULL;
     pthread_mutex_unlock(&session->lock);
     pthread_mutex_destroy(&session->lock);
     rn_video_xfer_report(session);
@@ -2591,77 +2589,76 @@ static int rn_drain_frames_locked(rn_vk_video_session_t *s,
     }
 }
 
-int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
-                              const uint8_t *sample_data, size_t sample_size,
-                              bool is_keyframe, int64_t pts, int64_t dts,
-                              void *frame_opaque,
-                              rn_vk_video_opaque_release_fn opaque_release,
-                              rn_vk_video_emit_fn emit_cb,
-                              void *user_ctx) {
-    if (!session || !session->avctx || !sample_data || sample_size == 0 || sample_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+int rn_vk_video_packet_alloc(rn_vk_video_ctx_t *ctx, size_t size,
+                             rn_vk_video_packet_t **out, uint8_t **bytes) {
+    if (!out || !bytes) return -EINVAL;
+    *out = NULL;
+    *bytes = NULL;
+    if (!ctx || !ctx->ff.loaded || !size || size >= INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+        return -EINVAL;
+    AVBufferRef *buf = ctx->ff.av_buffer_alloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!buf) return -ENOMEM;
+    memset(buf->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    *out = buf;
+    *bytes = buf->data;
+    return 0;
+}
+
+void rn_vk_video_packet_release(rn_vk_video_ctx_t *ctx, rn_vk_video_packet_t *packet) {
+    if (packet) ctx->ff.av_buffer_unref(&packet);
+}
+
+int rn_vk_video_decode_submit_packet(rn_vk_video_session_t *session,
+                                      rn_vk_video_packet_t *packet,
+                                      bool is_keyframe, int64_t pts, int64_t dts,
+                                      void *frame_opaque, rn_vk_video_opaque_release_fn opaque_release,
+                                      rn_vk_video_emit_fn emit_cb, void *user_ctx) {
+    if (!session || !session->avctx || !packet || !packet->data ||
+        packet->size <= AV_INPUT_BUFFER_PADDING_SIZE || packet->size >= INT_MAX) {
         if (opaque_release) opaque_release(frame_opaque);
         return -EINVAL;
     }
-
     rn_vk_video_ctx_t *ctx = session->ctx;
     pthread_mutex_lock(&session->lock);
-
-    size_t need = sample_size + AV_INPUT_BUFFER_PADDING_SIZE;
-    if (need > session->pkt_cap) {
-        size_t grow = session->pkt_cap > 0 ? session->pkt_cap : 65536u;
-        while (grow < need) {
-            if (grow > SIZE_MAX / 2u) { grow = need; break; }
-            grow *= 2u;
-        }
-        if (grow <= SIZE_MAX - 4095u) grow = (grow + 4095u) & ~(size_t)4095u;
-        uint8_t *nb = (uint8_t *)realloc(session->pkt_buf, grow);
-        if (!nb) {
-            pthread_mutex_unlock(&session->lock);
-            if (opaque_release) opaque_release(frame_opaque);
-            return -ENOMEM;
-        }
-        session->pkt_buf = nb;
-        session->pkt_cap = grow;
-    }
-    memcpy(session->pkt_buf, sample_data, sample_size);
-    memset(session->pkt_buf + sample_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-
-    ctx->ff.av_packet_unref(session->pkt);
-    session->pkt->data = session->pkt_buf;
-    session->pkt->size = (int)sample_size;
-    session->pkt->pts = pts;
-    session->pkt->dts = dts;
-    if (is_keyframe) session->pkt->flags |= AV_PKT_FLAG_KEY;
-
+    AVPacket *pkt = session->pkt;
     if (frame_opaque || opaque_release) {
         rn_opaque_box_t *box = (rn_opaque_box_t *)calloc(1, sizeof(*box));
         if (!box) {
-            ctx->ff.av_packet_unref(session->pkt);
             pthread_mutex_unlock(&session->lock);
             if (opaque_release) opaque_release(frame_opaque);
             return -ENOMEM;
         }
         box->frame_opaque = frame_opaque;
         box->release_fn = opaque_release;
-        session->pkt->opaque_ref =
+        pkt->opaque_ref =
             ctx->ff.av_buffer_create((uint8_t *)box, sizeof(*box), rn_opaque_box_free, NULL, 0);
-        if (!session->pkt->opaque_ref) {
+        if (!pkt->opaque_ref) {
             free(box);
-            ctx->ff.av_packet_unref(session->pkt);
             pthread_mutex_unlock(&session->lock);
             if (opaque_release) opaque_release(frame_opaque);
             return -ENOMEM;
         }
     }
 
-    int rc = ctx->ff.avcodec_send_packet(session->avctx, session->pkt);
+    // The queue/history owns this reference throughout send and any retry.
+    // avcodec_send_packet takes its own reference before retaining the bytes.
+    // Attach only after setup succeeds and detach before resetting the packet.
+    pkt->buf = packet;
+    pkt->data = packet->data;
+    pkt->size = (int)(packet->size - AV_INPUT_BUFFER_PADDING_SIZE);
+    pkt->pts = pts;
+    pkt->dts = dts;
+    if (is_keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
+
+    int rc = ctx->ff.avcodec_send_packet(session->avctx, pkt);
     if (rc == AVERROR(EAGAIN)) {
         rc = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
         if (rc == 0) {
-            rc = ctx->ff.avcodec_send_packet(session->avctx, session->pkt);
+            rc = ctx->ff.avcodec_send_packet(session->avctx, pkt);
         }
     }
-    ctx->ff.av_packet_unref(session->pkt);
+    pkt->buf = NULL;
+    ctx->ff.av_packet_unref(pkt); // releases opaque_ref and resets timestamps/flags
 
     if (rc < 0) {
         pthread_mutex_unlock(&session->lock);
@@ -2670,6 +2667,28 @@ int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
 
     rc = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
     pthread_mutex_unlock(&session->lock);
+    return rc;
+}
+
+int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
+                              const uint8_t *sample_data, size_t sample_size,
+                              bool is_keyframe, int64_t pts, int64_t dts,
+                              void *frame_opaque,
+                              rn_vk_video_opaque_release_fn opaque_release,
+                              rn_vk_video_emit_fn emit_cb,
+                              void *user_ctx) {
+    AVBufferRef *buf;
+    uint8_t *bytes;
+    rn_vk_video_ctx_t *ctx = session && session->avctx ? session->ctx : NULL;
+    int rc = sample_data ? rn_vk_video_packet_alloc(ctx, sample_size, &buf, &bytes) : -EINVAL;
+    if (rc < 0) {
+        if (opaque_release) opaque_release(frame_opaque);
+        return rc;
+    }
+    memcpy(bytes, sample_data, sample_size);
+    rc = rn_vk_video_decode_submit_packet(session, buf, is_keyframe, pts, dts, frame_opaque,
+                                          opaque_release, emit_cb, user_ctx);
+    rn_vk_video_packet_release(ctx, buf);
     return rc;
 }
 
@@ -2844,6 +2863,28 @@ int rn_vk_video_decode_frame(rn_vk_video_session_t *session,
                              rn_vk_video_frame_out_t *out_frame) {
     (void)session; (void)sample_data; (void)sample_size; (void)is_keyframe; (void)pts_ns; (void)out_frame;
     return -ENOTSUP;
+}
+
+int rn_vk_video_packet_alloc(rn_vk_video_ctx_t *ctx, size_t size,
+                             rn_vk_video_packet_t **out, uint8_t **bytes) {
+    (void)ctx; (void)size;
+    if (out) *out = NULL;
+    if (bytes) *bytes = NULL;
+    return -ENOTSUP;
+}
+
+void rn_vk_video_packet_release(rn_vk_video_ctx_t *ctx, rn_vk_video_packet_t *packet) {
+    (void)ctx; (void)packet;
+}
+
+int rn_vk_video_decode_submit_packet(rn_vk_video_session_t *session,
+                                      rn_vk_video_packet_t *packet,
+                                      bool is_keyframe, int64_t pts, int64_t dts,
+                                      void *frame_opaque, rn_vk_video_opaque_release_fn opaque_release,
+                                      rn_vk_video_emit_fn emit_cb, void *user_ctx) {
+    (void)packet;
+    return rn_vk_video_decode_submit_timed(session, NULL, 0, is_keyframe, pts, dts,
+                                            frame_opaque, opaque_release, emit_cb, user_ctx);
 }
 
 int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
