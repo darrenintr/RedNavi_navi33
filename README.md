@@ -196,7 +196,9 @@ decoder, and hands H.264 to the system's software decoder. Set
 `RN_VT_DECODER_REGISTER=0` in a process, or create
 `/Users/Shared/rednavi-vt-decoder-off` (unsandboxed processes only), to keep
 VideoToolbox's own choice. `make test-vt-decoder` compares the VCN decoder
-against the software decoder bit for bit on the card.
+against the software decoder bit for bit on the card. See the
+[decoder packet audit and benchmarks](docs/architecture/decoder-packets.md)
+for host tests and the Navi 33 validation procedure.
 
 ## Credits & Contributors
 - **Helemen7** — Project founder, kernel display architecture, Metal/RADV translation layer.

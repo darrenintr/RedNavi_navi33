@@ -224,7 +224,24 @@ static void test_xfer_profile(void) {
     free(p);
 }
 
+static void count_release(void *opaque) {
+    ++*(int *)opaque;
+}
+
+static void test_packet_stubs(void) {
+    rn_vk_video_packet_t *packet;
+    uint8_t *data;
+    int releases = 0;
+    assert(rn_vk_video_packet_alloc(NULL, 7, &packet, &data) == -ENOTSUP);
+    assert(!packet && !data);
+    assert(rn_vk_video_decode_submit_packet(NULL, packet, false, 0, 0, &releases,
+                                             count_release, NULL, NULL) == -ENOTSUP);
+    assert(releases == 1);
+    rn_vk_video_packet_release(NULL, packet);
+}
+
 int main(void) {
+    test_packet_stubs();
     test_plane_copy();
     test_xfer_profile();
     test_import_span();

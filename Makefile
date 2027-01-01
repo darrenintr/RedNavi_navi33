@@ -381,7 +381,7 @@ $(OUT)/libvulkan.1.dylib: mesa-bridge/tools/rn_vk_loader_shim.c mesa-bridge/tool
 .PHONY: vk-loader-shim
 vk-loader-shim: $(OUT)/libvulkan.1.dylib
 
-RN_VIDEO_HEADERS := RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_cm_video_format.h \
+RN_VIDEO_HEADERS := RedNaviVideo/rn_cm_video_packet.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_cm_video_format.h \
 	RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h
 
 $(MTLBUNDLE): Makefile $(OUT)/libvulkan.1.dylib $(RN_FFMPEG_LIBS) RedNaviMTL/plugin.m RedNaviMTL/compute.m $(wildcard RedNaviMTL/rn_mtl3*.inc RedNaviMTL/rn_mtl4*.inc RedNaviMTL/rn_vk*.inc) RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_video_encode.h RedNaviVideo/rn_venc_csc_spv.h $(RN_VIDEO_HEADERS) $(wildcard RedNaviMTL/*.h) RedNavi/rn_uapi.h $(wildcard RedNaviMTL/licenses/*.txt) RedNaviMTL/Info.plist RedNaviMTL/allowlist.txt $(wildcard $(RN_RADV_DYLIB) $(addprefix $(RN_AIR_DIR)/,$(RN_AIR_FILES) $(RN_AIR_LEGACY_FILES)))
@@ -825,6 +825,34 @@ HOST_SHIM_FLAGS := -dynamiclib
 HOST_SHIM_NM := nm -gU
 HOST_SHIM_PREFIX := _
 endif
+
+# Packet lifetime tests use real native libavcodec/libavutil in a host-only
+# fixture. Production continues to load the replaceable libraries via dlopen.
+PACKET_FF := $(RN_FFMPEG_DIR)
+ifeq ($(HOST_OS)-$(shell uname -m),Darwin-x86_64)
+ifeq ($(wildcard $(PACKET_FF)/include/libavcodec/avcodec.h),)
+PACKET_FF := $(abspath prebuilt/vcn-macos-x86_64/ffmpeg)
+endif
+endif
+ifeq ($(HOST_OS),Linux)
+PACKET_LIBS := $(wildcard $(PACKET_FF)/lib/libavcodec.so $(PACKET_FF)/lib/libavutil.so)
+PACKET_ENV := LD_LIBRARY_PATH="$(PACKET_FF)/lib$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"
+else
+PACKET_LIBS := $(wildcard $(PACKET_FF)/lib/libavcodec.??.dylib $(PACKET_FF)/lib/libavutil.??.dylib)
+PACKET_ENV := DYLD_LIBRARY_PATH="$(PACKET_FF)/lib"
+endif
+PACKET_FLAGS := -std=c11 -O2 -Wall -Wextra $(HOST_VK_HEADERS) -DRN_HAVE_FFMPEG_HEADERS=1 \
+    -I$(PACKET_FF)/include -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo
+.PHONY: test-video-packets
+ifeq ($(words $(PACKET_LIBS)),2)
+test: test-video-packets
+endif
+test-video-packets:
+	@test "$(words $(PACKET_LIBS))" = 2 || { echo 'Set RN_FFMPEG_DIR to a native FFmpeg prefix'; exit 1; }
+	@mkdir -p build
+	$(CC) $(PACKET_FLAGS) -Itests/host/packet_stubs $(CFLAGS) tests/host/rn_video_packet_test.c \
+		$(PACKET_LIBS) -pthread -ldl -o build/rn_video_packet_test
+	$(PACKET_ENV) ./build/rn_video_packet_test
 
 .PHONY: test-display-host test-display-sanitize
 # Standalone host contracts require no device, firmware or Vulkan SDK.
@@ -1297,7 +1325,7 @@ test-vt-encoder-system: build/rn_vt_encoder_test
 	$< --system
 
 # MP4 input via AVAssetReader passthrough. Redirect stdout to a raw reference file.
-build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(RN_FFMPEG_LIBS)
+build/rn_decode_vector: tests/video/rn_decode_vector.m RedNaviVideo/rn_cm_video_packet.h RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video.h RedNaviVideo/rn_cv_video.h RedNaviVideo/rn_video_layout.h RedNaviVideo/rn_video_shared_surface.h RedNaviVideo/rn_video_xfer_profile.h $(RN_FFMPEG_LIBS)
 	@mkdir -p build
 	clang -fobjc-arc -Wno-deprecated-declarations $(MTL_VIDEO_CFLAGS) -Ibuild/toolchain/vulkan-headers/include -IRedNaviVideo \
 	  tests/video/rn_decode_vector.m RedNaviVideo/rn_vk_video.c -framework AVFoundation -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOSurface -o $@
