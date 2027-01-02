@@ -285,6 +285,13 @@ def verify_bundle(
             elif sources.is_file() and hashlib.sha256(sources.read_bytes()).hexdigest() != source_hash:
                 errors.append("rn-m2v source manifest SHA256 mismatch")
             runtime_hash = info.get("RNMetalRuntimeSHA256")
+            # Older bundles predate the RADV manifest. Check the packaged ICD
+            # independently of the external Metal runtime when present.
+            if "RNMetalRADVSHA256" in info or "RNMetalRADVUUID" in info:
+                radv = vk_dir / "libvulkan_radeon.dylib"
+                if radv.is_file() and not radv.is_symlink():
+                    if info.get("RNMetalRADVSHA256") != hashlib.sha256(radv.read_bytes()).hexdigest():
+                        errors.append("rn-m2v RADV SHA256 mismatch")
             if external.is_file() and not external.is_symlink():
                 if runtime_hash != hashlib.sha256(external.read_bytes()).hexdigest():
                     errors.append("rn-m2v runtime SHA256 mismatch")

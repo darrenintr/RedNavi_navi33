@@ -20,6 +20,14 @@ unsigned rn_target_native_count(const struct rn_target_link *);
 int rn_target_begin_wide(struct rn_target_link *, uint32_t id, const uint64_t *addresses, struct rn_target_ticket *);
 int rn_target_begin_native(struct rn_target_link *, uint32_t id, const uint64_t *addresses, struct rn_target_ticket *);
 int rn_target_finish(struct rn_target_link *, struct rn_target_ticket, uint32_t seed, int publish);
+// A comparison may be refused without refusing the write lease. In that
+// case reference == RN_TARGET_MAX_SLOTS and the existing finish path applies.
+#define RN_TARGET_DAMAGE_ABI 1
+#define RN_TARGET_DAMAGE_LIMIT 1024u
+int rn_target_begin_compare(struct rn_target_link *, uint32_t id, const uint64_t *addresses,
+                            struct rn_target_ticket *, unsigned *reference);
+int rn_target_finish_compared(struct rn_target_link *, struct rn_target_ticket, uint32_t seed,
+                              unsigned changed);
 void rn_target_close(struct rn_target_link *);
 #ifdef __cplusplus
 }

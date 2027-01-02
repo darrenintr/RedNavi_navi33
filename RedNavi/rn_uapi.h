@@ -54,6 +54,7 @@ enum {
     RN_UC_SYNCOBJ_IMPORT_FENCE = 36, // in rn_uc_syncobj_fence_import
     RN_UC_SMU_TELEMETRY = 37,        // optional in rn_uc_smu_telemetry_req, out rn_uc_smu_telemetry (read-only SMU 13.0.7 telemetry)
     RN_UC_SMU_DPM_SET = 38,          // admin-only: in rn_uc_smu_dpm_set_req, out rn_uc_smu_dpm_set_resp (live GFXCLK soft range)
+    RN_UC_RESIDENCY = 39, // optional hot handles and per-connection residency counters
     RN_UC_COUNT
 };
 
@@ -121,6 +122,7 @@ struct rn_uc_info {
 #define RN_CAP_DCN_ASYNC_FENCE 256u // RN_UC_DCN_FINISH accepts RN_DCN_FINISH_PENDING_GPU (EOP-armed async flip)
 #define RN_CAP_VA_MTYPE_UC 512u    // RN_UC_VA_MAP honors RN_VA_MAP_MTYPE_UC (default host GTT is MTYPE_NC)
 #define RN_CAP_COMPUTE_CHAIN 1024u // RN_UC_SUBMIT accepts ib_count 1..RN_UC_SUBMIT_MAX_IB on compute queue
+#define RN_CAP_RESIDENCY 32768u // private, GPU-only, movable VRAM and RN_UC_RESIDENCY
 #define RN_CAP_SDMA 2048u          // RN_UC_SUBMIT accepts RN_SUBMIT_SDMA on SDMA 6.0.2 ring 0 (opt-in via rednavi_navi33_sdma_user=1)
 
 struct rn_uc_caps {
@@ -184,6 +186,7 @@ struct rn_uc_dcn_acquire {
 #define RN_CAP_DCN_TARGETS 4096u
 #define RN_CAP_DCN_HOST_TARGETS 8192u // accepts the coherent variant on the control connection
 #define RN_CAP_DCN_WIDE_TARGETS 16384u // coherent 72-byte input, six private destinations
+#define RN_CAP_DCN_DAMAGE 65536u // optional extended six-slot ACQUIRE response
 #define RN_DCN_TARGET_COUNT 6u
 #define RN_DCN_TARGET_HOST_VALID 1u   // targets.reserved: READY always has a complete host image
 #define RN_DCN_TARGET_BGRA8 0x42475241u
@@ -201,6 +204,16 @@ struct rn_uc_dcn_lease {
     uint64_t token;
     uint32_t surface, reserved;
 };
+// Only requested by a negotiated coherent six-slot client. A nonzero
+// reference is a read lease on another slot in the same pool until FINISH.
+// No physical address or host memory crosses this interface.
+struct rn_uc_dcn_comparison {
+    struct rn_uc_dcn_lease lease;
+    uint32_t reference, pad;
+};
+// Only for a READY with a read lease. reserved is 0 (unknown or large)
+// or 1 + the exact changed BGRA word count after the display filter.
+#define RN_DCN_DAMAGE_LIMIT 1024u
 // rn_uc_dcn_finish.ready values
 #define RN_DCN_FINISH_ABORT       0u   // release failed transfer without presenting
 #define RN_DCN_FINISH_READY       1u   // GPU copy is already complete; presentable immediately
@@ -210,9 +223,24 @@ struct rn_uc_dcn_finish {
     uint32_t surface, seed, ready, reserved;
 };
 
+// RN_BO_MOVABLE is a creation modifier for RN_BO_VRAM. The returned flags
+// stay RN_BO_VRAM and gpu_va is zero. Use only client VA mappings, never an
+// MC offset. System backing remains GPU-only, including after export.
+#define RN_BO_MOVABLE 4u
+#define RN_RESIDENCY_MAX 128u
+#define RN_RESIDENCY_SET_LIMIT 1u // optional private working-set target, zero restores automatic
+struct rn_uc_residency {
+    uint32_t count, flags;
+    uint64_t limit_bytes;
+    uint32_t handles[RN_RESIDENCY_MAX]; // advisory, most recently used
+};
+struct rn_uc_residency_result {
+    uint64_t local_bytes, system_bytes, bytes_moved, evictions, promotions, limit_bytes;
+};
+
 struct rn_uc_bo_create {
     uint64_t size;             // bytes, rounded up to 4 KB
-    uint32_t flags;            // 0, RN_BO_VRAM or RN_BO_VRAM_VISIBLE
+    uint32_t flags;            // 0, RN_BO_VRAM (optionally | RN_BO_MOVABLE), RN_BO_VRAM_VISIBLE or RN_BO_SCANOUT
     uint32_t pad;
 };
 
@@ -430,6 +458,10 @@ typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 // flags are only set when the VMID changed since the last job, so the context of the first job was gone. The frame came out empty.
 #define RN_UC_SUBMIT_MAX_IB 4
 
+// On Navi 33 map CPU-rewritten host IBs (including chains) with
+// RN_VA_MAP_MTYPE_UC after checking RN_CAP_VA_MTYPE_UC. A completed fence
+// permits reuse but does not make a cached command fetch see new CPU writes.
+// Ordinary payload mappings can keep their default memory type.
 struct rn_uc_submit {
     uint64_t ib_va;            // inside one mapping of this connection
     uint32_t ib_dwords;

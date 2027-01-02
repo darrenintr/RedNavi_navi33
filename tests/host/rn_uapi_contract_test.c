@@ -32,6 +32,9 @@ _Static_assert(RN_CAP_GPU_CLOCK == 1 && RN_CAP_PRT == 2 && RN_CAP_SHARE == 4 &&
 _Static_assert(RN_SUBMIT_GFX == 1 && RN_SUBMIT_VCN == 2 && RN_SUBMIT_SDMA == 4, "Submit ring flags");
 _Static_assert(RN_VA_MAP_PRT == 1 && RN_VA_MAP_REPLACE == 2 &&
                RN_VA_MAP_CLEAR == 4 && RN_VA_MAP_MTYPE_UC == 8, "VA map flags");
+_Static_assert(RN_CAP_DCN_DAMAGE == 65536u && RN_DCN_DAMAGE_LIMIT == 1024u, "DCN comparison contract");
+_Static_assert(sizeof(struct rn_uc_dcn_lease) == 16 && sizeof(struct rn_uc_dcn_comparison) == 24 &&
+               sizeof(struct rn_uc_dcn_finish) == 24, "DCN lease layouts");
 _Static_assert(RN_DCN_FINISH_ABORT == 0 && RN_DCN_FINISH_READY == 1 &&
                RN_DCN_FINISH_PENDING_GPU == 2, "DCN finish states");
 _Static_assert(RN_SHARED_SURFACE_GRANT_TAG == ((1ull << 62) | (1ull << 61)), "Hardened shared-surface grant tag");
@@ -46,6 +49,9 @@ CHECK_LAYOUT(rn_uc_info_request, 4, flags, 0);
 CHECK_LAYOUT(rn_uc_info, 120, version, 0);
 CHECK_LAYOUT(rn_uc_info, 120, fb_surfaces, 112);
 CHECK_LAYOUT(rn_uc_caps, 32, reserved, 8);
+_Static_assert(RN_UC_RESIDENCY == 39 && RN_CAP_RESIDENCY == 32768 && RN_BO_MOVABLE == 4, "Residency ABI");
+CHECK_LAYOUT(rn_uc_residency, 528, handles, 16);
+CHECK_LAYOUT(rn_uc_residency_result, 48, limit_bytes, 40);
 CHECK_LAYOUT(drm_amdgpu_info, 32, query, 12);
 CHECK_LAYOUT(drm_amdgpu_info, 32, query_fw.fw_type, 16);
 CHECK_LAYOUT(rn_uc_bo_create, 16, flags, 8);

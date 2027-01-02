@@ -14,6 +14,30 @@
 #include <vulkan/vulkan.h>
 
 #include "rn_vk_video_encode.h"
+#include "rn_vt_cbr.h"
+
+static void testCbrFiller(void) {
+    for (unsigned hevc = 0; hevc < 2; ++hevc) {
+        int64_t balance = 0;
+        size_t bytes = 0;
+        for (unsigned i = 0; i < 60; ++i) {
+            size_t written = i ? 300u : 39000u; // recover from a large IDR
+            size_t pad = rn_vt_cbr_padding(&balance, 4000000, 60, written, hevc);
+            assert(!pad || pad >= 6 + hevc);
+            bytes += written + pad;
+        }
+        assert(bytes == 500000 && balance == 0);
+        assert(!rn_vt_cbr_padding(&balance, 48000, 60, 95, hevc));
+        assert(rn_vt_cbr_padding(&balance, 48000, 60, 95, hevc) == 10);
+        uint8_t data[12] = {0};
+        assert(!rn_vt_write_filler(data, 9, 10, hevc));
+        assert(!rn_vt_write_filler(data, 12, 5 + hevc, hevc));
+        assert(rn_vt_write_filler(data, 12, 10, hevc));
+        assert(!data[0] && !data[1] && !data[2] && data[3] == 6);
+        assert(data[4] == (hevc ? 76 : 12) && data[5] == (hevc ? 1 : 255));
+        assert(data[8] == 255 && data[9] == 128 && !data[10]);
+    }
+}
 
 static void testConfigValidation(void) {
     rn_vk_venc_config_t in, out;
@@ -57,6 +81,27 @@ static void testConfigValidation(void) {
     in.low_latency = true; // forces B-frames off
     assert(rn_vk_venc_validate_config(&in, &out) == 0);
     assert(!out.allow_frame_reordering && out.max_b_frames == 0u);
+}
+
+static void testHighLevels(void) {
+    rn_vk_venc_config_t c = {.codec = RN_VENC_H264, .bit_depth = 8, .width = 1280, .height = 720,
+                            .fps_num = 60000, .fps_den = 1001, .rc_mode = RN_VENC_RC_VBR,
+                            .max_bitrate_bps = 12000000};
+    assert(!rn_vk_venc_h264_high_fits(&c, 31));
+    assert(rn_vk_venc_h264_high_fits(&c, 32));
+    c.width = 1920;
+    c.height = 1080;
+    assert(!rn_vk_venc_h264_high_fits(&c, 41));
+    assert(rn_vk_venc_h264_high_fits(&c, 42));
+    c.max_bitrate_bps = 62500001;
+    assert(!rn_vk_venc_h264_high_fits(&c, 42));
+    c.width = 3840;
+    c.height = 2160;
+    assert(!rn_vk_venc_h264_high_fits(&c, 51));
+    assert(rn_vk_venc_h264_high_fits(&c, 52));
+    assert(!rn_vk_venc_h264_high_fits(&c, 53));
+    c.codec = RN_VENC_HEVC;
+    assert(!rn_vk_venc_h264_high_fits(&c, 52));
 }
 
 static void testGopAndRateControl(void) {
@@ -193,6 +238,7 @@ static struct {
     uint32_t begin_rc_frames;
     uint32_t rc_control_calls;
     uint64_t last_rc_avg_bps;
+    VkVideoEncodeRateControlModeFlagBitsKHR last_rate_mode;
     uint64_t last_rc_max_bps;
     uint32_t last_rc_fps_num;
     uint32_t last_rc_gop;
@@ -206,6 +252,8 @@ static struct {
     bool h265_had_rps;
     uint16_t h265_rps_delta_minus1;
     bool saw_h264_params;
+    StdVideoH264ProfileIdc h264_profile;
+    StdVideoH264LevelIdc h264_level;
     uint32_t h264_last_frame_num;
     uint32_t h264_last_ref_frame_num;
     int32_t h264_last_poc;
@@ -412,6 +460,8 @@ static VkResult VKAPI_CALL mockCreateParams(VkDevice d, const VkVideoSessionPara
         assert(sps->log2_max_frame_num_minus4 == 4u && sps->log2_max_pic_order_cnt_lsb_minus4 == 4u);
         assert(sps->flags.vui_parameters_present_flag == 1u && sps->pSequenceParameterSetVui != NULL);
         g_mock_av1.saw_h264_params = true;
+        g_mock_av1.h264_profile = sps->profile_idc;
+        g_mock_av1.h264_level = sps->level_idc;
     }
     *out = (VkVideoSessionParametersKHR)(uintptr_t)0x3001u;
     return VK_SUCCESS;
@@ -630,6 +680,7 @@ static void VKAPI_CALL mockCmdControlVideo(VkCommandBuffer cb, const VkVideoCodi
     const VkVideoEncodeRateControlInfoKHR *rc = (const VkVideoEncodeRateControlInfoKHR *)ci->pNext;
     assert(rc && rc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
     g_mock_av1.rc_control_calls++;
+    g_mock_av1.last_rate_mode = rc->rateControlMode;
     if (rc->layerCount > 0u && rc->pLayers) {
         g_mock_av1.last_rc_avg_bps = rc->pLayers[0].averageBitrate;
         g_mock_av1.last_rc_max_bps = rc->pLayers[0].maxBitrate;
@@ -648,6 +699,12 @@ static void VKAPI_CALL mockCmdControlVideo(VkCommandBuffer cb, const VkVideoCodi
         g_mock_av1.last_rc_gop = hrc->gopFrameCount;
     } else if (g_mock_av1.active_codec_op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) {
         const VkVideoEncodeH264RateControlInfoKHR *hrc = (const VkVideoEncodeH264RateControlInfoKHR *)rc->pNext;
+        if (!hrc) {
+            assert(rc->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR);
+            assert(!rc->layerCount && !rc->pLayers);
+            g_mock_av1.last_rc_gop = 0;
+            return;
+        }
         assert(hrc && hrc->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR);
         assert(hrc->temporalLayerCount == 1u);
         g_mock_av1.last_rc_gop = hrc->gopFrameCount;
@@ -965,6 +1022,9 @@ static void testHevcAndH264MockEncode(void) {
     assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess != NULL);
     assert(g_mock_av1.saw_h265_params && g_mock_av1.h265_ctb_diff == 3u && g_mock_av1.h265_tb_diff == 3u);
     assert(rn_vk_venc_set_constant_qp(sess, 25) == -ENOTSUP);
+    assert(!rn_vk_venc_supports_external_qp(NULL));
+    assert(!rn_vk_venc_supports_external_qp(sess));
+    assert(rn_vk_venc_begin_external_qp(sess, 25, 0) == -ENOTSUP);
 
     uint8_t *y_plane = (uint8_t *)calloc(256u * 128u, 1u);
     uint8_t *uv_plane = (uint8_t *)calloc(256u * 64u, 1u);
@@ -1020,9 +1080,66 @@ static void testHevcAndH264MockEncode(void) {
         }
     }
 
+    assert(rn_vk_venc_begin_external_qp(sess, 30, 0) == -EBUSY);
+    assert(rn_vk_venc_begin_cbr(sess, 4000000) == -EBUSY);
+    rn_vk_venc_session_destroy(sess);
+
+    assert(!rn_vk_venc_session_create(ctx, &cfg, &sess));
+    assert(rn_vk_venc_cbr_limit(sess) == 100000000);
+    assert(rn_vk_venc_begin_cbr(sess, 0) == -EINVAL);
+    assert(rn_vk_venc_begin_cbr(sess, 100000001) == -EINVAL);
+    assert(!rn_vk_venc_begin_cbr(sess, 8000000));
+    assert(!rn_vk_venc_supports_external_qp(sess));
+    assert(rn_vk_venc_begin_external_qp(sess, 27, 0) == -ENOTSUP);
+    assert(rn_vk_venc_encode_nonref_avc(sess, &fin, NULL, &fout) == -EINVAL);
+    assert(!rn_vk_venc_encode_frame(sess, &fin, &fout) && fout.is_keyframe);
+    assert(g_mock_av1.last_rate_mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR);
+    assert(g_mock_av1.last_rc_avg_bps == 8000000 && g_mock_av1.last_rc_max_bps == 8000000);
+    assert(g_mock_av1.h264_last_qp == 0);
+    assert(rn_vk_venc_update_rate_control(sess, 4000000, 6000000, 30, 1, 0) == -EINVAL);
+    assert(!rn_vk_venc_update_rate_control(sess, 4000000, 0, 30, 1, 0));
+    for (uint32_t i = 1; i <= 2; i++) {
+        assert(!rn_vk_venc_encode_nonref_avc(sess, &fin, NULL, &fout));
+        assert(!g_mock_av1.h264_last_is_ref && g_mock_av1.h264_last_poc == (int32_t)i * 2);
+        assert(g_mock_av1.h264_last_frame_num == 1 && g_mock_av1.h264_last_ref_frame_num == 0);
+    }
+    assert(g_mock_av1.last_rc_avg_bps == 4000000 && g_mock_av1.last_rc_max_bps == 4000000);
+    assert(g_mock_av1.last_rc_fps_num == 30);
+    assert(!rn_vk_venc_encode_frame(sess, &fin, &fout));
+    assert(g_mock_av1.h264_last_is_ref && g_mock_av1.h264_last_poc == 6);
+    assert(g_mock_av1.h264_last_frame_num == 1 && g_mock_av1.h264_last_ref_frame_num == 0);
+    assert(!rn_vk_venc_encode_frame(sess, &fin, &fout));
+    assert(g_mock_av1.h264_last_frame_num == 2 && g_mock_av1.h264_last_ref_frame_num == 1);
+    rn_vk_venc_session_destroy(sess);
+
+    // The mock GPU supports High through 5.1. Refuse 5.2 without silently
+    // changing the SPS, and leave the next default Main session untouched.
+    cfg.gop_length = 5;
+    assert(rn_vk_venc_session_create_h264_high(ctx, &cfg, 52, &sess) == -ENOTSUP && !sess);
+    assert(!rn_vk_venc_session_create_h264_high(ctx, &cfg, 42, &sess) && sess);
+    assert(g_mock_av1.h264_profile == STD_VIDEO_H264_PROFILE_IDC_HIGH);
+    assert(g_mock_av1.h264_level == STD_VIDEO_H264_LEVEL_IDC_4_2);
+    assert(rn_vk_venc_begin_external_qp(sess, 0, 0) == -EINVAL);
+    assert(rn_vk_venc_begin_external_qp(sess, 52, 0) == -EINVAL);
+    assert(rn_vk_venc_supports_external_qp(sess));
+    assert(!rn_vk_venc_begin_external_qp(sess, 27, 0));
+    assert(rn_vk_venc_supports_external_qp(sess));
+    assert(rn_vk_venc_begin_cbr(sess, 4000000) == -ENOTSUP);
+    for (uint32_t i = 0; i < 261; i++) {
+        uint32_t qp = i ? 1 + i % 51 : 27;
+        if (i) assert(!rn_vk_venc_set_constant_qp(sess, qp));
+        fin.force_keyframe = i == 3;
+        assert(!rn_vk_venc_encode_frame(sess, &fin, &fout));
+        assert(g_mock_av1.last_rc_gop == 0 && g_mock_av1.h264_last_qp == (int32_t)qp);
+        assert(fout.is_keyframe == (i == 0 || i == 3));
+    }
+    assert(!rn_vk_venc_update_rate_control(sess, 0, 0, 0, 0, 2));
+    assert(!rn_vk_venc_encode_frame(sess, &fin, &fout) && !fout.is_keyframe);
+    assert(!rn_vk_venc_encode_frame(sess, &fin, &fout) && fout.is_keyframe);
     rn_vk_venc_session_destroy(sess);
     cfg.rc_mode = RN_VENC_RC_DISABLED;
     assert(rn_vk_venc_session_create(ctx, &cfg, &sess) == 0 && sess);
+    assert(g_mock_av1.h264_profile == STD_VIDEO_H264_PROFILE_IDC_MAIN);
     assert(rn_vk_venc_set_constant_qp(NULL, 26) == -EINVAL);
     for (uint32_t i = 0; i < 3; ++i) {
         uint32_t qp = 1 + 25 * i;
@@ -1212,7 +1329,9 @@ static void testBFramesMultiRefAndGpuCsc(void) {
 }
 
 int main(void) {
+    testCbrFiller();
     testConfigValidation();
+    testHighLevels();
     testGopAndRateControl();
     testBitstreamConversion();
     testInvalidSharedDevice();

@@ -151,6 +151,15 @@ class VerifyNavi33DeployTest(unittest.TestCase):
             self.assertTrue(any("source manifest SHA256" in e for e in errors()))
             sources.write_bytes(b"{}")
             self.assertEqual(errors(), [])
+            radv = vk / "libvulkan_radeon.dylib"
+            original = radv.read_bytes()
+            info["RNMetalRADVSHA256"] = hashlib.sha256(original).hexdigest()
+            plist.write_bytes(plistlib.dumps(info))
+            self.assertEqual(errors(), [])
+            radv.write_bytes(b"other ICD")
+            self.assertTrue(any("RADV SHA256 mismatch" in e for e in errors()))
+            radv.write_bytes(original)
+            self.assertEqual(errors(), [])
             stream = mac / "librn_venc.dylib"
             stream.write_bytes(b"encoder")
             self.assertTrue(any("without signed user" in e for e in errors()))

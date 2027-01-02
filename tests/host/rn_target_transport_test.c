@@ -12,7 +12,8 @@ static uint64_t token = 77;
 static int truncate_response, deny_bridge, deny_direct, extra_output;
 static unsigned bridge_opens, direct_opens, releases, fail_op;
 static const uint64_t va[] = {111,222,333};
-static int expect_wide;
+static int expect_wide, compare;
+static unsigned expected_damage;
 static const uint64_t six[] = {111,222,333,444,555,666};
 static void (*on_finish)(void);
 
@@ -48,7 +49,8 @@ static kern_return_t dispatch(io_connect_t control, uint32_t op, const void *inp
             const struct rn_uc_dcn_wide_targets *q = input;
             assert(len == sizeof(*q) && !memcmp(q->extra_va,six+3,sizeof(q->extra_va)));
         }
-        assert(len == (expect_wide ? 72 : 48) && *size == sizeof(struct rn_uc_dcn_lease));
+        assert(len == (expect_wide ? 72 : 48) && *size == (compare ? 24 : 16));
+        if (compare) ((struct rn_uc_dcn_comparison *)output)->reference = RN_DCN_TARGET_FIRST;
         const struct rn_uc_dcn_targets *req = input;
         assert(req->iosurface_id == 17 && req->format == RN_DCN_TARGET_BGRA8);
         // The caller chooses exclusive or coherent, independently of whether
@@ -60,7 +62,7 @@ static kern_return_t dispatch(io_connect_t control, uint32_t op, const void *inp
     } else {
         assert(op == RN_UC_DCN_FINISH && len == sizeof(struct rn_uc_dcn_finish) && !*size && !output);
         const struct rn_uc_dcn_finish *f = input;
-        assert(f->token == token && f->surface == slot && f->reserved == 0);
+        assert(f->token == token && f->surface == slot && f->reserved == expected_damage);
         assert((f->ready == RN_DCN_FINISH_READY && f->seed == 15) ||
                (f->ready == RN_DCN_FINISH_ABORT && !f->seed));
         ++finishes;
@@ -215,6 +217,30 @@ int main(void) {
     assert(rn_target_finish(link,ticket,15,1));
     ++slot;
     assert(!rn_target_begin_wide(link,17,six,&ticket));
+    rn_target_close(link);
+    --slot;
+    unsigned reference=0;
+    link=rn_target_open();
+    assert(rn_target_begin_compare(link,17,six,&ticket,&reference));
+    assert(reference==RN_TARGET_MAX_SLOTS);
+    assert(!rn_target_finish_compared(link,ticket,15,0));
+    assert(rn_target_finish(link,ticket,15,1));
+    rn_target_close(link);
+    capabilities |= RN_CAP_DCN_DAMAGE;
+    link=rn_target_open();
+    compare=1;
+    assert(rn_target_begin_compare(link,17,six,&ticket,&reference) && reference==0);
+    assert(!rn_target_finish_compared(link,ticket,15,1025));
+    expected_damage=1;
+    assert(rn_target_finish_compared(link,ticket,15,0));
+    assert(!rn_target_finish_compared(link,ticket,15,0));
+    ++token;
+    assert(rn_target_begin_compare(link,17,six,&ticket,&reference));
+    expected_damage=1025;
+    assert(rn_target_finish_compared(link,ticket,15,1024));
+    compare=expected_damage=0;
+    assert(rn_target_begin_wide(link,17,six,&ticket));
+    assert(rn_target_finish(link,ticket,15,1));
     rn_target_close(link);
     puts("DCN target transport role, request layout, lease epoch and finish validation passed");
     return 0;

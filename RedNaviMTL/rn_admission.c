@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L // glibc exposes O_NOFOLLOW, O_CLOEXEC and fdopen under this feature macro
 #endif
 #include "rn_admission.h"
+#include "rn_game_app.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -107,17 +108,7 @@ bool rn_is_boot_critical_daemon(const char *process) {
 }
 
 bool rn_is_game_category(const char *category) {
-    static const char prefix[] = "public.app-category.";
-    static const char *const games[] = {
-        "games", "action-games", "adventure-games", "arcade-games", "board-games",
-        "card-games", "casino-games", "dice-games", "educational-games", "family-games",
-        "kids-games", "music-games", "puzzle-games", "racing-games", "role-playing-games",
-        "simulation-games", "sports-games", "strategy-games", "trivia-games", "word-games",
-    };
-    if (!category || strncmp(category, prefix, sizeof(prefix) - 1)) return false;
-    for (size_t i = 0; i < sizeof(games) / sizeof(games[0]); ++i)
-        if (!strcmp(category + sizeof(prefix) - 1, games[i])) return true;
-    return false;
+    return rn_game_category(category);
 }
 
 // Chromium starts its GPU process with the argument "--type=gpu-process", and

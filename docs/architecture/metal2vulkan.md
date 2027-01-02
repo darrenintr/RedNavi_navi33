@@ -1,6 +1,7 @@
 # Metal2Vulkan build and verification
 
-RedNavi can stage an external LGPL adapter from `../rn-m2v` on Intel macOS.
+On Intel macOS the default build looks for the external LGPL adapter under
+`../rn-air2spirv/rn-m2v` and then `../rn-m2v`. An explicit `RN_M2V_DIR` wins.
 The adapter owns the Metal objects, Rust ABI and pinned upstream checkout.
 The BSD driver tree provides build selection, the optional standalone video
 decoder and verification. The two plug-ins use different translator ABIs.
@@ -8,29 +9,31 @@ Keep the complete bundles together with the runtime from their own build.
 
 ## Source checkout
 
-The adapter is in the `rn-m2v/` directory of the
-[`translator(darren)` branch](https://github.com/Helemen7/rn-air2spirv/tree/translator%28darren%29/rn-m2v).
-To use a sibling checkout from the RedNavi root, set the adapter path explicitly.
-Use a local steelbrain/metal2vulkan checkout containing the pinned revision.
+Metal 0.0.94 uses the [rn-m2v adapter at `aac4b52`](https://github.com/darrenintr/rn-air2spirv/tree/aac4b52bfe789699a09e0c72db8f001a0f582b23/rn-m2v).
+It pins steelbrain/metal2vulkan to `8ae20d2a`. Pair it with the Darwin RADV
+queue teardown fix in this tree. From the RedNavi root, use a local
+metal2vulkan checkout that contains the pinned revision.
 
 ```sh
-git clone --single-branch --branch 'translator(darren)' https://github.com/Helemen7/rn-air2spirv.git ../rn-air2spirv
+git clone --single-branch --branch 'experimental/rn33-video-20261229' https://github.com/darrenintr/rn-air2spirv.git ../rn-air2spirv
+git -C ../rn-air2spirv checkout --detach aac4b52bfe789699a09e0c72db8f001a0f582b23
 export RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"
 python3 -I "$RN_M2V_DIR/tools/upstream.py" prepare --source ../metal2vulkan
 make test-m2v
 ```
 
-If the translator checkout already exists, use its matching branch and skip the
-clone. The root Cargo package of rn-air2spirv builds the separate AIR C ABI.
+If you already have the matching adapter revision, skip the clone and checkout
+commands. The root Cargo package of rn-air2spirv builds the separate AIR C ABI.
 
 ## Inputs and outputs
 
 Use `RN_M2V_DIR` for a different adapter location. The adapter needs the
 macOS 26 SDK, a Rust toolchain and cached dependencies for an offline locked
 build. Its `tools/upstream.py check` verifies the translator, AIR and runtime
-sources against one clean commit. For 0.0.50 this is
-`dd023e0effed020921639f3ac2a0729971b63fd1`. If the snapshot is missing,
-run `python3 -I tools/upstream.py prepare --source /path/to/metal2vulkan` in
+sources against one clean commit. Read the active revision with
+`python3 -I "$RN_M2V_DIR/tools/upstream.py" pin` from the RedNavi root.
+If the snapshot is missing, run
+`python3 -I tools/upstream.py prepare --source /path/to/metal2vulkan` in
 the external adapter with a local Git checkout containing that commit.
 
 Set `SPIRV_VAL` to the path of a trusted SPIRV-Tools validator for full offline
@@ -89,7 +92,7 @@ the full three-certificate chain, runtime imports, exports and digest.
 
 ```sh
 (cd build/Release/m2v/signed && shasum -a 256 -c SHA256SUMS)
-python3 -I ../rn-m2v/tools/source_manifest.py check \
+python3 -I "$RN_M2V_DIR/tools/source_manifest.py" check \
   build/Release/m2v/signed/source-manifest.json "$PWD"
 python3 tools/rn_verify_navi33_deploy.py --require-anchor-ca \
   --bundle build/Release/m2v/signed/RedNaviMTLDriver.bundle
@@ -154,10 +157,36 @@ ICBs require device support and inherited raster state. Mesh ICBs, tile
 execution, ray tracing, sparse mapping, counters, tensors, cross-process
 shared events, some GPU IDs, binary archives and private SPI remain incomplete.
 
-The desktop adapter checks the RedNavi accelerator, gate 2, executable and
-shared controls. It accepts the system compositor and, for a decoder build,
-the eligible Chrome GPU helper. `RN_VT_DECODER_REGISTER=0` disables that helper
-path. Adapters with `plugin/game_client.h` also admit the non-root main player at
+### Desktop process admission
+
+Starting with M2V 0.0.93, RedNaviAccel2 gate 2 admits ordinary login apps
+without a per-app entry. The desktop bundle checks the accelerator and gate at
+discovery, actual device creation and explicit decoder registration. Chromium,
+Electron and CEF GPU helpers use `--type=gpu-process` to select the Mac GPU
+profile. Renderer and utility children stay outside the GPU path. Services
+including WindowServer, simulator workers and VT encoder hosts retain their
+dedicated rules. The general path grants no scanout or encoder privileges.
+
+* `/Users/Shared/rednavi-off` disables both Metal and decoder admission.
+* List executable basenames in `/Users/Shared/rednavi-deny`, or use
+  `!Name` in `/Users/Shared/rednavi-on`. A matching exclusion overrides a
+  positive entry. Use `*` in the deny list or `!*` in the on list for all names.
+* General clients read the current lists at admission. Sandboxed clients with
+  metadata access only use exclusion digests bound to the original files.
+  If the files change, those clients need a rebuilt profile before admission.
+  Relaunch affected applications after changes. Existing devices and registered
+  VT factories live for the lifetime of their processes.
+* `RN_VT_DECODER_REGISTER=0`, `RN_VIDEO_DISABLE`, `RN_VT_BRIDGE_DISABLE`,
+  `--disable-accelerated-video-decode` and `/Users/Shared/rednavi-vt-decoder-off`
+  suppress decoding independently of ordinary Metal access. The separate
+  `rednavi-chrome-off` switch still disables Chrome GPU helper admission.
+
+The decoder probes physical queue support, codecs and formats asynchronously.
+The VT factory opens a separate Vulkan device on first use. WindowServer never
+registers these decoders. Verify the negotiated codec mask, actual hardware
+session and decoded output independently.
+
+Adapters with `plugin/game_client.h` admit the non-root main player at
 `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` after checking its running
 code against the Apple signing anchor, identifier `com.roblox.RobloxPlayer`
 and team `2CFABCH843`. Both class registration and device creation check the

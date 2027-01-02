@@ -21,8 +21,10 @@
 #import <IOKit/IOKitLib.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 typedef OSStatus (*decomp_create_fn)(CFAllocatorRef, CMVideoFormatDescriptionRef, CFDictionaryRef, CFDictionaryRef,
@@ -92,7 +94,7 @@ static BOOL encode_stream(CMVideoCodecType codec, int w, int h, int frames, BOOL
 
 typedef struct {
     __unsafe_unretained NSMutableDictionary *frames;   // PTS value -> NV12 bytes, packed rows
-    int errors;
+    atomic_int errors;
 } Collector;
 
 static void decoded(void *refCon, void *frameRefCon, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
@@ -128,10 +130,48 @@ static BOOL received(NSMutableDictionary *frames, NSUInteger target) {
     return NO;
 }
 
+// Non-owning compressed input. Leave a gap between the two segments so
+// CoreMedia cannot silently coalesce them. Poison both immediately on return.
+static OSStatus decode_borrowed(VTDecompressionSessionRef dec, CMSampleBufferRef original,
+                                VTDecodeFrameFlags flags, BOOL split, NSMutableArray *owners) {
+    CMBlockBufferRef src = CMSampleBufferGetDataBuffer(original), block = NULL;
+    size_t n = src ? CMBlockBufferGetDataLength(src) : 0;
+    if (!n || n == SIZE_MAX) return kVTParameterErr;
+    size_t first = split && n > 1 ? n / 2 : n;
+    NSMutableData *storage = [NSMutableData dataWithLength:n + 1];
+    if (!storage) return kVTAllocationFailedErr;
+    [owners addObject:storage]; // keep poisoned bytes mapped until invalidation
+    uint8_t *p = storage.mutableBytes;
+    OSStatus st = CMBlockBufferCopyDataBytes(src, 0, first, p);
+    if (!st) st = CMBlockBufferCreateWithMemoryBlock(NULL, p, first, kCFAllocatorNull, NULL,
+                                                      0, first, 0, &block);
+    if (!st && first < n) {
+        st = CMBlockBufferCopyDataBytes(src, first, n - first, p + first + 1);
+        if (!st) st = CMBlockBufferAppendMemoryBlock(block, p + first + 1, n - first,
+                                                      kCFAllocatorNull, NULL, 0, n - first, 0);
+    }
+    CMSampleTimingInfo timing;
+    CMSampleBufferRef sb = NULL;
+    if (!st) st = CMSampleBufferGetSampleTimingInfo(original, 0, &timing);
+    if (!st) st = CMSampleBufferCreateReady(NULL, block, g_format, 1, 1, &timing, 1, &n, &sb);
+    if (!st) {
+        NSArray *srcAttrs = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(original, false);
+        NSArray *dstAttrs = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sb, true);
+        if (srcAttrs.count) [(NSMutableDictionary *)dstAttrs.firstObject addEntriesFromDictionary:srcAttrs.firstObject];
+        st = p_decode(dec, sb, flags, NULL, NULL);
+        memset(p, 0xa5, n + 1);
+    }
+    if (sb) CFRelease(sb);
+    if (block) CFRelease(block);
+    return st;
+}
+
 // Mode 0 uses temporal processing, mode 1 waits after every sample. Mode 2
 // mimics a browser. It supplies no timing or NotSync attachments, pauses
 // inside a GOP and expects the last callback before it asks VT to wait.
 // Mode 3 closes a short preview with asynchronous frames still pending.
+// Modes 4 and 5 reuse external packet memory. Mode 5 also seeks back to the
+// initial keyframe after draining the first seventeen access units.
 static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, int *errors) {
     NSMutableDictionary *frames = [NSMutableDictionary dictionary];   // keeps the dictionary the callbacks fill alive
     Collector c = {.frames = frames, .errors = 0};
@@ -151,12 +191,20 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
     *usedHardware = p_copy_property(dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw) == noErr &&
                     hw && CFBooleanGetValue(hw);
     if (hw) CFRelease(hw);
-    const VTDecodeFrameFlags flags = mode == 0
+    const VTDecodeFrameFlags flags = mode == 0 || mode >= 4
         ? (kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing)
         : kVTDecodeFrame_EnableAsynchronousDecompression;
     NSUInteger submitted = 0;
-    for (id sample in g_samples) {
-        CMSampleBufferRef original = (__bridge CMSampleBufferRef)sample;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *owners = [NSMutableArray array];
+    BOOL seek = mode == 5;
+    for (NSUInteger i = 0; i < g_samples.count; ++i) {
+        if (seek && i == 17) {
+            if (p_wait(dec) || frames.count != i) { ++c.errors; break; }
+            [frames removeAllObjects];
+            seek = NO;
+            i = 0;
+        }
+        CMSampleBufferRef original = (__bridge CMSampleBufferRef)g_samples[i];
         CMSampleBufferRef bare = NULL;
         if (mode == 2 || mode == 3) {
             size_t size = CMSampleBufferGetTotalSampleSize(original);
@@ -166,12 +214,13 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
                 break;
             }
         }
-        st = p_decode(dec, bare ? bare : original, flags, bare ? (void *)original : NULL, NULL);
+        st = mode >= 4 ? decode_borrowed(dec, original, flags, i % 2, owners)
+                       : p_decode(dec, bare ? bare : original, flags, bare ? (void *)original : NULL, NULL);
         if (bare) CFRelease(bare);
         if (st) c.errors++;
         ++submitted;
         if (mode == 3 && submitted == 7) break;
-        if (mode == 1) p_wait(dec);
+        if (mode == 1 && p_wait(dec)) ++c.errors;
         if (mode == 2 && (submitted == 17 || submitted == g_samples.count) && !received(frames, submitted)) {
             printf("  callback timeout after %lu samples before explicit drain\n", (unsigned long)submitted);
             ++c.errors;
@@ -185,7 +234,7 @@ static NSDictionary *decode_stream(BOOL hardware, int mode, BOOL *usedHardware, 
         alarm(0);
         if (submitted != 7 || frames.count != submitted) ++c.errors;
     } else {
-        p_wait(dec);
+        if (p_wait(dec)) ++c.errors;
         p_invalidate(dec);
     }
     CFRelease(dec);
@@ -270,6 +319,19 @@ static int run_codec(CMVideoCodecType codec, const char *name, BOOL reorder) {
     printf("  VCN submissions for browser pause and resume: %llu\n", (unsigned long long)extra);
     if (!hw2 || err2 || !extra || extra > 2 * g_samples.count) fail = 1;
     fail |= compare("hardware, callbacks without VT drain", ref, got2, g_samples.count);
+    int results[2] = {0};
+    int *status = results;
+    uint64_t start = vcn_submits();
+    dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        @autoreleasepool {
+            BOOL hw = NO;
+            int errors = 0;
+            NSDictionary *got = decode_stream(YES, 4 + (int)i, &hw, &errors);
+            status[i] = compare(i ? "borrowed input with seek" : "borrowed input", ref, got, g_samples.count);
+            if (!hw || errors) status[i] = 1;
+        }
+    });
+    if (vcn_submits() <= start || results[0] || results[1]) fail = 1;
     if (after == before) { printf("  no VCN submission was counted\n"); fail = 1; }
     printf("%s: %s\n", name, fail ? "FAIL" : "ok");
     return fail;

@@ -3,7 +3,7 @@
 // application-side session emulation. Explicit registration is local to the
 // caller. Loading the bundle alone never changes the client's encoder list.
 #import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
+#include "rn_vt_accelerator.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <os/log.h>
 #include <errno.h>
@@ -13,6 +13,12 @@
 #include <vulkan/vulkan_core.h>
 #include "rn_vk.h"
 #include "rn_vk_video_encode.h"
+#include "rn_vt_cbr.h"
+#ifdef RN_VT_LOCAL_CONTROL
+#include "rn_vt_local.h"
+#define RNVCNVideoEncoder RNLocalVCNVideoEncoder
+#define RedNaviVCNEncoderCreate RNLocalVCNEncoderCreate
+#endif
 
 #if !defined(__x86_64__)
 #error The encoder class interface has only been qualified on Intel macOS.
@@ -85,38 +91,35 @@ static CFStringRef profileLevel(const RNEncoderFormat *encoding) {
                                             : kVTProfileLevel_H264_Main_AutoLevel;
 }
 
-// RADV opens RedNaviProbe, whereas Metal reports the RedNaviAccel2 entry.
-// Advertise a GPU ID only when both services identify the same PCI device.
-static io_service_t uniqueService(const char *name) {
-    io_iterator_t it = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(name), &it) != KERN_SUCCESS)
-        return IO_OBJECT_NULL;
-    io_service_t first = IOIteratorNext(it);
-    io_service_t extra = IOIteratorNext(it);
-    if (extra || !IOIteratorIsValid(it)) {
-        if (extra) IOObjectRelease(extra);
-        if (first) IOObjectRelease(first);
-        first = IO_OBJECT_NULL;
-    }
-    IOObjectRelease(it);
-    return first;
+static NSDictionary<NSString *, NSNumber *> *highLevels(void) {
+    return @{
+        (__bridge NSString *)kVTProfileLevel_H264_High_3_1: @31,
+        (__bridge NSString *)kVTProfileLevel_H264_High_3_2: @32,
+        (__bridge NSString *)kVTProfileLevel_H264_High_4_0: @40,
+        (__bridge NSString *)kVTProfileLevel_H264_High_4_1: @41,
+        (__bridge NSString *)kVTProfileLevel_H264_High_4_2: @42,
+        (__bridge NSString *)kVTProfileLevel_H264_High_5_0: @50,
+        (__bridge NSString *)kVTProfileLevel_H264_High_5_1: @51,
+        (__bridge NSString *)kVTProfileLevel_H264_High_5_2: @52,
+    };
 }
 
-static uint64_t acceleratorID(void) {
-    io_service_t probe = uniqueService("RedNaviProbe"), gpu = uniqueService("RedNaviAccel2");
-    io_registry_entry_t a = IO_OBJECT_NULL, b = IO_OBJECT_NULL;
-    uint64_t rid = 0;
-    if (probe && gpu &&
-        IORegistryEntryGetParentEntry(probe, kIOServicePlane, &a) == KERN_SUCCESS &&
-        IORegistryEntryGetParentEntry(gpu, kIOServicePlane, &b) == KERN_SUCCESS &&
-        IOObjectIsEqualTo(a, b) && IOObjectConformsTo(a, "IOPCIDevice")) {
-        if (IORegistryEntryGetRegistryEntryID(gpu, &rid) != KERN_SUCCESS) rid = 0;
-    }
-    if (a) IOObjectRelease(a);
-    if (b) IOObjectRelease(b);
-    if (probe) IOObjectRelease(probe);
-    if (gpu) IOObjectRelease(gpu);
-    return rid;
+// Only use hints that VT delivers to a selected encoder. The driver never
+// changes the caller's encoder specification or installs an API replacement.
+typedef struct {
+    BOOL realTime, speed, zeroLookAhead, lowLatency, explicitInterval;
+    int32_t maxDelay;
+    uint32_t interval;
+    double seconds;
+} RNVCNTiming;
+
+static uint32_t frameInterval(RNVCNTiming timing) {
+    // A positive application limit always wins. Zero delegates placement
+    // to the encoder. Share the local controller's no-periodic-IDR policy
+    // with interactive sessions, keeping ordinary sessions at 60 pictures.
+    if (timing.interval) return timing.interval;
+    BOOL immediate = timing.realTime && !timing.maxDelay && (timing.speed || timing.zeroLookAhead);
+    return timing.lowLatency || immediate ? UINT32_MAX : 60u;
 }
 
 @interface RNVCNVideoEncoder : NSObject {
@@ -130,14 +133,27 @@ static uint64_t acceleratorID(void) {
     CMVideoFormatDescriptionRef format;
     const RNEncoderFormat *encoding;
     uint64_t gpuID;
-    BOOL closed, failed, realTime, logged;
+    RNVCNTiming timing;
+    CMTime lastKeyPTS;
+    BOOL closed, failed, logged, externalQP, specifiedFPS;
+    BOOL specifiedAverage;
+    BOOL twoLayers, nextEnhancement;
+    uint64_t pictures;
+    int64_t cbrCredit;
+    NSString *selectedProfile;
+    uint8_t highLevel;
 }
 - (OSStatus)open:(Session)vt dimensions:(CMVideoDimensions)d;
+- (OSStatus)selectProfile:(NSString *)profile config:(rn_vk_venc_config_t)requested;
 - (OSStatus)compress:(CVPixelBufferRef)image pts:(CMTime)pts duration:(CMTime)duration
-               force:(BOOL)force sample:(CMSampleBufferRef *)out;
+               force:(BOOL)force qp:(uint32_t)qp nonref:(BOOL)requested sample:(CMSampleBufferRef *)out;
 @end
 
 static NSString *driverDirectory(void) {
+#ifdef RN_VT_LOCAL_CONTROL
+    if (rn_vt_check_installation()) return nil;
+    return @"/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk";
+#else
     NSBundle *bundle = [NSBundle bundleForClass:[RNVCNVideoEncoder class]];
     if (!bundle.resourcePath || bundle == NSBundle.mainBundle) return nil;
     NSString *local = [bundle.resourcePath stringByAppendingPathComponent:@"vk"];
@@ -157,6 +173,7 @@ static NSString *driverDirectory(void) {
         ![parent.lastPathComponent isEqualToString:@"RedNaviMTLDriver.bundle"]) return nil;
     NSString *shared = [resources stringByAppendingPathComponent:@"vk"];
     return !lstat(shared.fileSystemRepresentation, &st) && S_ISDIR(st.st_mode) ? shared : nil;
+#endif
 }
 
 static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_venc_codec_t type,
@@ -191,8 +208,8 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
     // Use the packaged ICD directory explicitly.
     NSString *directory = driverDirectory();
     if (!directory) return kVTCouldNotFindVideoEncoderErr;
-    uint64_t current = acceleratorID();
-    if (gpuID && gpuID != current) return kVTCouldNotFindVideoEncoderErr;
+    uint64_t current = rn_vt_paired_accelerator(false);
+    if (!current || (gpuID && gpuID != current)) return kVTCouldNotFindVideoEncoderErr;
     gpuID = current;
     char error[256] = {0};
     vk = rn_vk_open(directory.fileSystemRepresentation, error, sizeof(error));
@@ -217,9 +234,13 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
         (uint32_t)d.width > caps.max_width[type] || (uint32_t)d.height > caps.max_height[type])
         return kVTCouldNotFindVideoEncoderErr;
     uint64_t bps = MIN(60000000ull, MAX(4000000ull, (uint64_t)d.width * d.height * 60 / 8));
+    timing.realTime = YES;
+#ifdef RN_VT_LOCAL_CONTROL
+    timing.lowLatency = YES;
+#endif
     cfg = (rn_vk_venc_config_t){
         .codec = type, .width = d.width, .height = d.height, .bit_depth = 8,
-        .fps_num = 60, .fps_den = 1, .gop_length = 60, .low_latency = true,
+        .fps_num = 60, .fps_den = 1, .gop_length = frameInterval(timing), .low_latency = true,
         .rc_mode = RN_VENC_RC_VBR, .target_bitrate_bps = bps, .max_bitrate_bps = bps * 3 / 2,
     };
     if (rn_vk_venc_session_create(ctx, &cfg, &encoder)) return kVTCouldNotFindVideoEncoderErr;
@@ -241,8 +262,62 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
     return noErr;
 }
 
+- (OSStatus)selectProfile:(NSString *)profile config:(rn_vk_venc_config_t)requested {
+    if (encoding->backend != RN_VENC_H264 || logged || failed || externalQP)
+        return kVTPropertyNotSupportedErr;
+    NSDictionary *levels = highLevels();
+    uint8_t level = [levels[profile] unsignedCharValue];
+    if ([profile isEqual:(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel]) {
+        for (NSNumber *candidate in [levels.allValues sortedArrayUsingSelector:@selector(compare:)]) {
+            if (rn_vk_venc_h264_high_fits(&requested, candidate.unsignedCharValue)) {
+                level = candidate.unsignedCharValue;
+                break;
+            }
+        }
+        if (!level) return kVTParameterErr;
+    } else if (level) {
+        // A controller may communicate the level before sending a frame rate
+        // (e.g. 4K30 at 5.1). Only the driver's initial 60 Hz hint may change.
+        if (!specifiedFPS && !rn_vk_venc_h264_high_fits(&requested, level))
+            requested.fps_num = 30;
+    } else if (![profile isEqual:(__bridge NSString *)profileLevel(encoding)]) {
+        return kVTPropertyNotSupportedErr;
+    }
+    // The profile is part of the Vulkan session and its images. Replace the
+    // session only once the hardware returned the requested SPS and format.
+    rn_vk_venc_session_t *next = NULL;
+    int rc = level ? rn_vk_venc_session_create_h264_high(ctx, &requested, level, &next)
+                   : rn_vk_venc_session_create(ctx, &requested, &next);
+    if (rc) return rc == -EINVAL ? kVTParameterErr : kVTPropertyNotSupportedErr;
+    if (requested.rc_mode == RN_VENC_RC_CBR &&
+        rn_vk_venc_begin_cbr(next, requested.target_bitrate_bps)) {
+        rn_vk_venc_session_destroy(next);
+        return kVTPropertyNotSupportedErr;
+    }
+    CMVideoFormatDescriptionRef desc = NULL;
+    const uint8_t *sps = NULL;
+    size_t length = 0;
+    if (createFormatDescription(next, RN_VENC_H264, &desc) || !desc ||
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, 0, &sps, &length, NULL, NULL) ||
+        !sps || length < 4 || (sps[0] & 31) != 7 || sps[1] != (level ? 100 : 77) ||
+        (level && sps[3] != level) ||
+        (rn_vk_venc_session_uses_gpu_csc(encoder) && !rn_vk_venc_session_uses_gpu_csc(next))) {
+        if (desc) CFRelease(desc);
+        rn_vk_venc_session_destroy(next);
+        return kVTPropertyNotSupportedErr;
+    }
+    CFRelease(format);
+    rn_vk_venc_session_destroy(encoder);
+    encoder = next;
+    format = desc;
+    cfg = requested;
+    highLevel = level;
+    selectedProfile = [profile copy];
+    return noErr;
+}
+
 - (OSStatus)compress:(CVPixelBufferRef)image pts:(CMTime)pts duration:(CMTime)duration
-               force:(BOOL)force sample:(CMSampleBufferRef *)out {
+               force:(BOOL)force qp:(uint32_t)qp nonref:(BOOL)requested sample:(CMSampleBufferRef *)out {
     if (!session || closed) return kVTInvalidSessionErr;
     if (failed) return kVTVideoEncoderMalfunctionErr;
     if (!image || !CMTIME_IS_NUMERIC(pts) || CVPixelBufferGetWidth(image) != cfg.width ||
@@ -255,7 +330,34 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
     } else if (pixel != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                CVPixelBufferGetPlaneCount(image) != 2 || CVPixelBufferGetBytesPerRowOfPlane(image, 0) < cfg.width ||
                CVPixelBufferGetBytesPerRowOfPlane(image, 1) < cfg.width) return kVTParameterErr;
+    // The controller supplies BaseFrameQP on each input. A missing QP must
+    // never reuse the previous picture's value, or switch a running VBR GOP.
+    if ((externalQP && !qp) || (logged && !externalQP && qp) ||
+        (qp && cfg.rc_mode == RN_VENC_RC_CBR)) return kVTParameterErr;
+    // Enforce the time ceiling on the source timeline, including variable
+    // frame rates. A forced or periodic IDR starts the next time window.
+    if (pictures && timing.seconds > 0) {
+        double elapsed = pts.epoch == lastKeyPTS.epoch ? CMTimeGetSeconds(CMTimeSubtract(pts, lastKeyPTS)) : NAN;
+        if (!isfinite(elapsed) || elapsed < 0 || elapsed >= timing.seconds) force = YES;
+    }
+    // The system controller owns the layer schedule when it supplies QPs.
+    // Direct sessions can instead request a 1:2 base-to-total frame rate.
+    BOOL idr = !pictures || force || (cfg.gop_length && !(pictures % cfg.gop_length));
+    if (requested && (idr || encoding->backend != RN_VENC_H264)) return kVTParameterErr;
+    BOOL disposable = requested || (!qp && twoLayers && nextEnhancement && !idr);
     if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) return kVTParameterErr;
+    if (qp) {
+        uint32_t interval = timing.interval;
+        int result = externalQP ? rn_vk_venc_set_constant_qp(encoder, qp)
+                                : rn_vk_venc_begin_external_qp(encoder, qp, interval);
+        if (result) {
+            CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+            return kVTParameterErr;
+        }
+        externalQP = YES;
+        cfg.gop_length = interval;
+        cfg.rc_mode = RN_VENC_RC_DISABLED;
+    }
     int rc;
     if (bgra) {
         rn_vk_venc_rgb_frame_in_t frame = {
@@ -263,14 +365,16 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
             .rgb_plane = CVPixelBufferGetBaseAddress(image), .rgb_stride = CVPixelBufferGetBytesPerRow(image),
             .pts = pts.value, .force_keyframe = force,
         };
-        rc = rn_vk_venc_encode_frame_rgb(encoder, &frame, &packet);
+        rc = disposable ? rn_vk_venc_encode_nonref_avc(encoder, NULL, &frame, &packet)
+                        : rn_vk_venc_encode_frame_rgb(encoder, &frame, &packet);
     } else {
         rn_vk_venc_frame_in_t frame = {
             .width = cfg.width, .height = cfg.height, .bit_depth = 8, .pts = pts.value, .force_keyframe = force,
             .y_plane = CVPixelBufferGetBaseAddressOfPlane(image, 0), .y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0),
             .uv_plane = CVPixelBufferGetBaseAddressOfPlane(image, 1), .uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1),
         };
-        rc = rn_vk_venc_encode_frame(encoder, &frame, &packet);
+        rc = disposable ? rn_vk_venc_encode_nonref_avc(encoder, &frame, NULL, &packet)
+                        : rn_vk_venc_encode_frame(encoder, &frame, &packet);
     }
     CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
     if (rc || !packet.bitstream_size || packet.pts != pts.value) return kVTVideoEncoderMalfunctionErr;
@@ -281,26 +385,56 @@ static OSStatus createFormatDescription(rn_vk_venc_session_t *encoder, rn_vk_ven
     if (!bytes) return kVTAllocationFailedErr;
     int n = rn_vk_venc_annexb_to_length_prefixed_vcl(packet.bitstream, packet.bitstream_size, cfg.codec,
                                                      bytes, cap, NULL);
+    if (disposable && (n < 5 || (bytes[4] & 0x7f) != 1)) {
+        free(bytes);
+        return kVTVideoEncoderMalfunctionErr;
+    }
+    if (n > 0 && cfg.rc_mode == RN_VENC_RC_CBR) {
+        bool hevc = cfg.codec == RN_VENC_HEVC;
+        size_t pad = rn_vt_cbr_padding(&cbrCredit, cfg.target_bitrate_bps, cfg.fps_num, (size_t)n, hevc);
+        if (pad) {
+            if (pad > INT_MAX - (size_t)n) { free(bytes); return kVTAllocationFailedErr; }
+            if ((size_t)n + pad > cap) {
+                cap = (size_t)n + pad;
+                uint8_t *grown = realloc(bytes, cap);
+                if (!grown) { free(bytes); return kVTAllocationFailedErr; }
+                bytes = grown;
+            }
+            if (!rn_vt_write_filler(bytes + n, cap - n, pad, hevc)) {
+                free(bytes);
+                return kVTVideoEncoderMalfunctionErr;
+            }
+            n += (int)pad;
+        }
+    }
     CMBlockBufferRef block = NULL;
     if (n <= 0 || CMBlockBufferCreateWithMemoryBlock(NULL, bytes, cap, kCFAllocatorMalloc, NULL, 0, n, 0, &block)) {
         free(bytes);
         return kVTVideoEncoderMalfunctionErr;
     }
-    CMSampleTimingInfo timing = {duration, pts, pts};
+    CMSampleTimingInfo sampleTiming = {duration, pts, pts};
     size_t size = n;
-    OSStatus status = CMSampleBufferCreateReady(NULL, block, format, 1, 1, &timing, 1, &size, out);
+    OSStatus status = CMSampleBufferCreateReady(NULL, block, format, 1, 1, &sampleTiming, 1, &size, out);
     CFRelease(block);
     if (status) return status;
-    if (!packet.is_keyframe) {
-        CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(*out, true);
-        if (!a || !CFArrayGetCount(a)) {
-            CFRelease(*out);
-            *out = NULL;
-            return kVTAllocationFailedErr;
-        }
-        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(a, 0);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+    // The rate controller inspects the sample attachments before forwarding
+    // even an IDR. A buffer-level attachment does not create this dictionary.
+    CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(*out, true);
+    if (!a || CFArrayGetCount(a) != 1) {
+        CFRelease(*out);
+        *out = NULL;
+        return kVTAllocationFailedErr;
     }
+    CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(a, 0);
+    if (packet.is_keyframe)
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanFalse);
+    else
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+    if (disposable)
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_IsDependedOnByOthers, kCFBooleanFalse);
+    if (packet.is_keyframe) lastKeyPTS = pts;
+    nextEnhancement = !disposable;
+    ++pictures;
     return noErr;
 }
 @end
@@ -338,15 +472,42 @@ static OSStatus properties(Instance instance, CFDictionaryRef *out) {
     if (!s) return kVTInvalidSessionErr;
     NSDictionary *number = property(kVTPropertyType_Number, YES);
     NSMutableDictionary *profile = [property(kVTPropertyType_Enumeration, YES) mutableCopy];
-    profile[(__bridge NSString *)kVTPropertySupportedValueListKey] = @[(__bridge NSString *)profileLevel(s->encoding)];
-    *out = (__bridge_retained CFDictionaryRef)@{
+    NSArray *levels = @[(__bridge NSString *)profileLevel(s->encoding)];
+    if (s->encoding->backend == RN_VENC_H264) {
+        levels = [levels arrayByAddingObject:(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel];
+        levels = [levels arrayByAddingObjectsFromArray:highLevels().allKeys];
+    }
+    profile[(__bridge NSString *)kVTPropertySupportedValueListKey] = levels;
+    NSMutableDictionary *lookAhead = [number mutableCopy];
+    lookAhead[(__bridge NSString *)kVTPropertySupportedValueListKey] = @[@0];
+    NSMutableDictionary *props = [@{
         KEY(UsingHardwareAcceleratedVideoEncoder): property(kVTPropertyType_Boolean, NO),
+        KEY(SupportsBaseFrameQP): property(kVTPropertyType_Boolean, NO),
         KEY(UsingGPURegistryID): property(kVTPropertyType_Number, NO),
+        @"MetalRegistryID": number,
+        @"LowLatencyMode": property(kVTPropertyType_Boolean, YES),
         KEY(RealTime): property(kVTPropertyType_Boolean, YES),
+        KEY(PrioritizeEncodingSpeedOverQuality): property(kVTPropertyType_Boolean, YES),
         KEY(AllowFrameReordering): property(kVTPropertyType_Boolean, YES),
+        KEY(AllowOpenGOP): property(kVTPropertyType_Boolean, YES),
+        KEY(SuggestedLookAheadFrameCount): lookAhead,
+        KEY(MaxFrameDelayCount): number,
+        KEY(MaxKeyFrameIntervalDuration): number,
         KEY(ProfileLevel): profile,
         KEY(AverageBitRate): number, KEY(ExpectedFrameRate): number, KEY(MaxKeyFrameInterval): number,
-    };
+    } mutableCopy];
+    @synchronized (s) {
+        if (rn_vk_venc_cbr_limit(s->encoder)) props[KEY(ConstantBitRate)] = number;
+    }
+    if (s->encoding->backend == RN_VENC_H264) {
+        NSMutableDictionary *entropy = [property(kVTPropertyType_Enumeration, YES) mutableCopy];
+        entropy[(__bridge NSString *)kVTPropertySupportedValueListKey] = @[(__bridge NSString *)kVTH264EntropyMode_CABAC];
+        props[KEY(H264EntropyMode)] = entropy;
+        NSMutableDictionary *layers = [number mutableCopy];
+        layers[(__bridge NSString *)kVTPropertySupportedValueListKey] = @[@0.5, @1.0];
+        props[KEY(BaseLayerFrameRateFraction)] = layers;
+    }
+    *out = CFBridgingRetain(props);
     return noErr;
 }
 
@@ -360,20 +521,51 @@ static OSStatus copyProperty(Instance instance, CFStringRef name, CFAllocatorRef
         NSString *key = (__bridge NSString *)name;
         id value = nil;
         if ([key isEqual:KEY(UsingHardwareAcceleratedVideoEncoder)]) value = s->session ? @YES : @NO;
-        else if ([key isEqual:KEY(UsingGPURegistryID)]) {
+        // The controller must supply BaseFrameQP from the first picture.
+        // A running VBR session cannot switch to per-picture QPs.
+        else if ([key isEqual:KEY(SupportsBaseFrameQP)])
+            value = (!s->logged || s->externalQP) && rn_vk_venc_supports_external_qp(s->encoder) ? @YES : @NO;
+        else if ([key isEqual:KEY(UsingGPURegistryID)] || [key isEqual:@"MetalRegistryID"]) {
             *out = s->session && s->gpuID ? CFBridgingRetain(@(s->gpuID)) : NULL;
             return noErr;
         }
-        else if ([key isEqual:KEY(RealTime)]) value = s->realTime ? @YES : @NO;
-        else if ([key isEqual:KEY(AllowFrameReordering)]) value = @NO;
-        else if ([key isEqual:KEY(ProfileLevel)]) value = (__bridge NSString *)profileLevel(s->encoding);
-        else if ([key isEqual:KEY(AverageBitRate)]) value = @(s->cfg.target_bitrate_bps);
+        else if ([key isEqual:KEY(RealTime)]) value = @(s->timing.realTime);
+        else if ([key isEqual:@"LowLatencyMode"]) value = @(s->timing.lowLatency);
+        else if ([key isEqual:KEY(PrioritizeEncodingSpeedOverQuality)]) value = @(s->timing.speed);
+        else if ([key isEqual:KEY(AllowFrameReordering)] || [key isEqual:KEY(AllowOpenGOP)]) value = @NO;
+        else if ([key isEqual:KEY(SuggestedLookAheadFrameCount)]) value = @0;
+        else if ([key isEqual:KEY(MaxFrameDelayCount)]) value = @(s->timing.maxDelay);
+        else if ([key isEqual:KEY(MaxKeyFrameIntervalDuration)]) value = @(s->timing.seconds);
+        else if ([key isEqual:KEY(ProfileLevel)]) value = s->selectedProfile;
+        else if (s->encoding->backend == RN_VENC_H264 && [key isEqual:KEY(H264EntropyMode)])
+            value = (__bridge NSString *)kVTH264EntropyMode_CABAC;
+        else if (s->encoding->backend == RN_VENC_H264 && [key isEqual:KEY(BaseLayerFrameRateFraction)])
+            value = s->twoLayers ? @0.5 : @1.0;
+        else if ([key isEqual:KEY(ConstantBitRate)] && rn_vk_venc_cbr_limit(s->encoder))
+            value = @(s->cfg.rc_mode == RN_VENC_RC_CBR ? s->cfg.target_bitrate_bps : 0);
+        else if ([key isEqual:KEY(AverageBitRate)])
+            value = @(s->cfg.rc_mode == RN_VENC_RC_CBR ? 0 : s->cfg.target_bitrate_bps);
         else if ([key isEqual:KEY(ExpectedFrameRate)]) value = @(s->cfg.fps_num);
-        else if ([key isEqual:KEY(MaxKeyFrameInterval)]) value = @(s->cfg.gop_length);
+        else if ([key isEqual:KEY(MaxKeyFrameInterval)])
+            value = @(s->timing.explicitInterval ? s->timing.interval : s->cfg.gop_length);
         else return kVTPropertyNotSupportedErr;
         *out = CFBridgingRetain(value);
         return noErr;
     }
+}
+
+// Called under the session lock. An update to the hardware must succeed
+// before the associated property can be observed by the client.
+static OSStatus setTiming(RNVCNVideoEncoder *s, RNVCNTiming next) {
+    uint32_t interval = frameInterval(next);
+    if (s->externalQP && !next.interval) interval = s->cfg.gop_length ? UINT32_MAX : 0;
+    if (interval != s->cfg.gop_length) {
+        if (rn_vk_venc_update_rate_control(s->encoder, 0, 0, 0, 0, interval))
+            return kVTVideoEncoderMalfunctionErr;
+        s->cfg.gop_length = interval;
+    }
+    s->timing = next;
+    return noErr;
 }
 
 static OSStatus setProperty(Instance instance, CFStringRef name, CFTypeRef value) {
@@ -381,32 +573,103 @@ static OSStatus setProperty(Instance instance, CFStringRef name, CFTypeRef value
     RNVCNVideoEncoder *s = state(instance);
     if (!s) return kVTInvalidSessionErr;
     @synchronized (s) {
-        if (s->closed || !s->session) return kVTInvalidSessionErr;
+        if (s->closed) return kVTInvalidSessionErr;
         NSString *key = (__bridge NSString *)name;
-        if ([key isEqual:KEY(ProfileLevel)])
-            return CFEqual(value, profileLevel(s->encoding)) ? noErr : kVTPropertyNotSupportedErr;
-        if ([key isEqual:KEY(RealTime)] || [key isEqual:KEY(AllowFrameReordering)]) {
+        // VT can supply the target before start(). The factory is already
+        // bound to one accelerator. Never retarget it or accept a stale ID.
+        if ([key isEqual:@"MetalRegistryID"]) {
+            if (CFGetTypeID(value) != CFNumberGetTypeID() || CFNumberIsFloatType(value))
+                return kVTParameterErr;
+            return s->gpuID && CFEqual(value, (__bridge CFNumberRef)@(s->gpuID)) ? noErr :
+                   kVTCouldNotFindVideoEncoderErr;
+        }
+        if (!s->session) return kVTInvalidSessionErr;
+        if ([key isEqual:KEY(SupportsBaseFrameQP)]) return kVTPropertyReadOnlyErr;
+        if ([key isEqual:KEY(ProfileLevel)]) {
+            if (CFGetTypeID(value) != CFStringGetTypeID()) return kVTParameterErr;
+            if ([s->selectedProfile isEqual:(__bridge NSString *)value]) return noErr;
+            return [s selectProfile:(__bridge NSString *)value config:s->cfg];
+        }
+        if (s->encoding->backend == RN_VENC_H264 && [key isEqual:KEY(H264EntropyMode)])
+            return CFEqual(value, kVTH264EntropyMode_CABAC) ? noErr : kVTPropertyNotSupportedErr;
+        RNVCNTiming next = s->timing;
+        if ([key isEqual:@"LowLatencyMode"] || [key isEqual:KEY(RealTime)] ||
+            [key isEqual:KEY(PrioritizeEncodingSpeedOverQuality)] ||
+            [key isEqual:KEY(AllowFrameReordering)] || [key isEqual:KEY(AllowOpenGOP)]) {
             if (CFGetTypeID(value) != CFBooleanGetTypeID()) return kVTParameterErr;
-            // Allowing reordering does not require the use of B pictures.
-            if ([key isEqual:KEY(RealTime)]) s->realTime = CFBooleanGetValue(value);
-            return noErr;
+            if ([key isEqual:@"LowLatencyMode"]) next.lowLatency = CFBooleanGetValue(value);
+            else if ([key isEqual:KEY(RealTime)]) next.realTime = CFBooleanGetValue(value);
+            else if ([key isEqual:KEY(PrioritizeEncodingSpeedOverQuality)]) next.speed = CFBooleanGetValue(value);
+            else return noErr; // Permission to reorder or open a GOP is optional. VCN always closes it.
+            return setTiming(s, next);
+        }
+        if ([key isEqual:KEY(MaxFrameDelayCount)]) {
+            // This is a ceiling. VCN emits frame N before encode(N) returns,
+            // so the same synchronous implementation meets every valid bound.
+            if (CFGetTypeID(value) != CFNumberGetTypeID()) return kVTParameterErr;
+            double limit = [(__bridge NSNumber *)value doubleValue];
+            if (!isfinite(limit) || limit < kVTUnlimitedFrameDelayCount ||
+                limit > INT32_MAX || limit != floor(limit)) return kVTParameterErr;
+            next.maxDelay = (int32_t)limit;
+            return setTiming(s, next);
+        }
+        if ([key isEqual:KEY(SuggestedLookAheadFrameCount)] || [key isEqual:KEY(MaxKeyFrameInterval)] ||
+            [key isEqual:KEY(MaxKeyFrameIntervalDuration)]) {
+            if (CFGetTypeID(value) != CFNumberGetTypeID()) return kVTParameterErr;
+            double n = [(__bridge NSNumber *)value doubleValue];
+            if (!isfinite(n) || n < 0) return kVTParameterErr;
+            if ([key isEqual:KEY(MaxKeyFrameIntervalDuration)]) next.seconds = n;
+            else if (n > INT32_MAX || n != floor(n)) return kVTParameterErr;
+            else if ([key isEqual:KEY(MaxKeyFrameInterval)]) {
+                next.interval = (uint32_t)n;
+                next.explicitInterval = YES;
+            } else {
+                if (n != 0) return kVTParameterErr;
+                next.zeroLookAhead = YES;
+            }
+            return setTiming(s, next);
         }
         if (CFGetTypeID(value) != CFNumberGetTypeID()) return kVTPropertyNotSupportedErr;
         double n = [(__bridge NSNumber *)value doubleValue];
+        if ([key isEqual:KEY(BaseLayerFrameRateFraction)]) {
+            if (s->encoding->backend != RN_VENC_H264) return kVTPropertyNotSupportedErr;
+            if ((n != 0.5 && n != 1.0) || s->externalQP) return kVTParameterErr;
+            s->twoLayers = n == 0.5;
+            return noErr;
+        }
         if (!isfinite(n) || n < 1 || n > 200000000) return kVTParameterErr;
         rn_vk_venc_config_t cfg = s->cfg;
-        if ([key isEqual:KEY(AverageBitRate)]) {
+        if ([key isEqual:KEY(ConstantBitRate)]) {
+            if (!rn_vk_venc_cbr_limit(s->encoder)) return kVTPropertyNotSupportedErr;
+            if (s->specifiedAverage || s->externalQP || floor(n) != n ||
+                n > rn_vk_venc_cbr_limit(s->encoder) || (s->logged && cfg.rc_mode != RN_VENC_RC_CBR))
+                return kVTParameterErr;
+            cfg.rc_mode = RN_VENC_RC_CBR;
+            cfg.target_bitrate_bps = cfg.max_bitrate_bps = (uint64_t)n;
+        } else if ([key isEqual:KEY(AverageBitRate)]) {
+            if (cfg.rc_mode == RN_VENC_RC_CBR) return kVTParameterErr;
             cfg.target_bitrate_bps = (uint64_t)n;
             cfg.max_bitrate_bps = cfg.target_bitrate_bps * 3 / 2;
         } else if ([key isEqual:KEY(ExpectedFrameRate)]) {
             if (n > 240) return kVTParameterErr;
             cfg.fps_num = (uint32_t)lround(n);
-        } else if ([key isEqual:KEY(MaxKeyFrameInterval)]) {
-            cfg.gop_length = (uint32_t)n;
         } else return kVTPropertyNotSupportedErr;
-        if (rn_vk_venc_update_rate_control(s->encoder, cfg.target_bitrate_bps, cfg.max_bitrate_bps,
-                                           cfg.fps_num, cfg.fps_den, cfg.gop_length))
+        BOOL resetBudget = cfg.target_bitrate_bps != s->cfg.target_bitrate_bps ||
+                           cfg.fps_num != s->cfg.fps_num;
+        if (s->highLevel && !rn_vk_venc_h264_high_fits(&cfg, s->highLevel)) {
+            if (s->logged || ![s->selectedProfile isEqual:(__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel])
+                return kVTParameterErr;
+            OSStatus status = [s selectProfile:s->selectedProfile config:cfg];
+            if (status) return status;
+        } else if (cfg.rc_mode == RN_VENC_RC_CBR && s->cfg.rc_mode != RN_VENC_RC_CBR) {
+            if (rn_vk_venc_begin_cbr(s->encoder, cfg.target_bitrate_bps)) return kVTPropertyNotSupportedErr;
+        } else if (rn_vk_venc_update_rate_control(s->encoder, cfg.target_bitrate_bps, cfg.max_bitrate_bps,
+                                                  cfg.fps_num, cfg.fps_den, cfg.gop_length)) {
             return kVTVideoEncoderMalfunctionErr;
+        }
+        if (resetBudget) s->cbrCredit = 0;
+        if ([key isEqual:KEY(AverageBitRate)]) s->specifiedAverage = YES;
+        if ([key isEqual:KEY(ExpectedFrameRate)]) s->specifiedFPS = YES;
         s->cfg = cfg;
         return noErr;
     }
@@ -424,10 +687,29 @@ static OSStatus encode(Instance instance, Frame frame, CVPixelBufferRef image, C
     RNVCNVideoEncoder *s = state(instance);
     if (!frame || !s) return kVTInvalidSessionErr;
     BOOL force = options && CFDictionaryGetValue(options, kVTEncodeFrameOptionKey_ForceKeyFrame) == kCFBooleanTrue;
+    uint32_t qp = 0;
+    CFTypeRef baseQP = options ? CFDictionaryGetValue(options, kVTEncodeFrameOptionKey_BaseFrameQP) : NULL;
+    CFTypeRef nonref = options ? CFDictionaryGetValue(options, CFSTR("RequestNonReferenceFrame")) : NULL;
+    BOOL disposable = nonref == kCFBooleanTrue;
+    if (nonref && CFGetTypeID(nonref) != CFBooleanGetTypeID()) {
+        double value;
+        if (CFGetTypeID(nonref) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(nonref, kCFNumberDoubleType, &value) || (value != 0 && value != 1))
+            return kVTParameterErr;
+        disposable = value == 1;
+    }
+    if (baseQP) {
+        double value;
+        if (s->encoding->backend != RN_VENC_H264 || CFGetTypeID(baseQP) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(baseQP, kCFNumberDoubleType, &value) ||
+            !isfinite(value) || value < 1 || value > 51 || floor(value) != value) return kVTParameterErr;
+        qp = (uint32_t)value;
+    }
     @autoreleasepool {
         CMSampleBufferRef sample = NULL;
         @synchronized (s) {
-            OSStatus rc = [s compress:image pts:pts duration:duration force:force sample:&sample];
+            OSStatus rc = [s compress:image pts:pts duration:duration force:force qp:qp
+                               nonref:disposable sample:&sample];
             if (rc) {
                 // A coded reference picture might have been lost. Do not
                 // continue using the same reference chain after an error.
@@ -478,6 +760,7 @@ OSStatus RedNaviVCNEncoderCreate(FourCharCode type, CFAllocatorRef allocator, In
     RNVCNVideoEncoder *s = [RNVCNVideoEncoder new];
     if (!s) return kVTAllocationFailedErr;
     s->encoding = encoding;
+    s->selectedProfile = (__bridge NSString *)profileLevel(encoding);
     Instance instance = NULL;
     OSStatus rc = CMDerivedObjectCreate(allocator, &table, VTVideoEncoderGetClassID(), &instance);
     if (rc || !instance) {
@@ -494,12 +777,54 @@ OSStatus RedNaviVCNEncoderCreate(FourCharCode type, CFAllocatorRef allocator, In
 // A process-local registration refers to one live device. Reject a new
 // session if that device has gone away since the registration.
 static _Atomic uint64_t registeredID;
+#ifdef RN_VT_LOCAL_CONTROL
+static _Thread_local bool localSelection;
+void rn_vt_local_selection(bool active) { localSelection = active; }
+#endif
 static OSStatus registeredFactory(FourCharCode type, CFAllocatorRef allocator, Instance *out) {
+#ifdef RN_VT_LOCAL_CONTROL
+    // VT may enumerate the low-priority factory again for a different
+    // session. Only this thread's explicit retry may open it.
+    if (!localSelection) {
+        if (out) *out = NULL;
+        return kVTCouldNotFindVideoEncoderErr;
+    }
+#endif
     OSStatus status = RedNaviVCNEncoderCreate(type, allocator, out);
     if (!status) state(*out)->gpuID = atomic_load_explicit(&registeredID, memory_order_acquire);
     return status;
 }
 
+#ifdef RN_VT_LOCAL_CONTROL
+OSStatus rn_vt_register_local_codec(CMVideoCodecType type, uint64_t rid) {
+    const RNEncoderFormat *encoding = formatForType(type);
+    if (!encoding || !rid || rn_vt_check_installation() || rn_vt_paired_accelerator(true) != rid)
+        return kVTCouldNotFindVideoEncoderErr;
+    static unsigned registered;
+    @synchronized ([RNVCNVideoEncoder class]) {
+        if (registered && atomic_load_explicit(&registeredID, memory_order_acquire) != rid)
+            return kVTCouldNotFindVideoEncoderErr;
+        unsigned bit = 1u << encoding->backend;
+        if (registered & bit) return noErr;
+        BOOL avc = type == kCMVideoCodecType_H264;
+        NSString *title = avc ? @"RedNavi local H.264" : @"RedNavi local HEVC";
+        NSDictionary *matching = @{@"VTCodecType": @(encoding->sampleEntry),
+                                    @"VTIsHardwareAccelerated": @YES, @"VTRating": @(-1000)};
+        NSMutableDictionary *info = [matching mutableCopy];
+        [info addEntriesFromDictionary:@{
+            @"CMClassID": @"com.apple.videotoolbox.videoencoder",
+            @"CMClassImplementationID": avc ? @RN_LOCAL_AVC : @RN_LOCAL_HEVC,
+            @"CMClassImplementationName": title, @"CMClassImplementationVersion": @1,
+            @"CMMatchingInfo": matching, @"VTEncoderName": title, @"VTCodecName": @(encoding->name),
+            @"VTEncoderMetalRegistryID": @(rid)
+        }];
+        atomic_store_explicit(&registeredID, rid, memory_order_release);
+        OSStatus rc = VTRegisterVideoEncoderWithInfo(type, (__bridge CFDictionaryRef)info, registeredFactory);
+        if (!rc) registered |= bit;
+        return rc;
+    }
+}
+#else
 // Only the registration caller changes this state. A framework callback can
 // create an encoder while registration is in progress and needs only the ID.
 static atomic_flag registrationInProgress = ATOMIC_FLAG_INIT;
@@ -521,7 +846,7 @@ static NSDictionary *registrationInfo(const RNEncoderFormat *encoding, NSArray *
 
 static OSStatus registerEncoders(void) {
     if (registrationComplete) return noErr;
-    uint64_t rid = acceleratorID();
+    uint64_t rid = rn_vt_paired_accelerator(false);
     NSString *directory = driverDirectory();
     if (!rid || !directory ||
         (registeredCodecs && rid != atomic_load_explicit(&registeredID, memory_order_relaxed)))
@@ -567,3 +892,4 @@ OSStatus RedNaviVTRegisterEncoders(void) {
     atomic_flag_clear_explicit(&registrationInProgress, memory_order_release);
     return result;
 }
+#endif

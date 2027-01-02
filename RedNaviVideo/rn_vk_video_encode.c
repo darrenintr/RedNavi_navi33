@@ -55,6 +55,45 @@ int rn_vk_venc_validate_config(const rn_vk_venc_config_t *cfg, rn_vk_venc_config
     return 0;
 }
 
+// H.264 Annex A limits for progressive 4:2:0 High, one reference picture.
+// Vulkan uses an enum index while the AVC SPS uses a decimal level byte.
+static StdVideoH264LevelIdc high_level(const rn_vk_venc_config_t *cfg, uint8_t idc) {
+    static const struct {
+        uint8_t idc;
+        StdVideoH264LevelIdc level;
+        uint32_t max_fs, max_mbps, high_kbps;
+    } limits[] = {
+        {31, STD_VIDEO_H264_LEVEL_IDC_3_1,  3600,  108000,  17500},
+        {32, STD_VIDEO_H264_LEVEL_IDC_3_2,  5120,  216000,  25000},
+        {40, STD_VIDEO_H264_LEVEL_IDC_4_0,  8192,  245760,  25000},
+        {41, STD_VIDEO_H264_LEVEL_IDC_4_1,  8192,  245760,  62500},
+        {42, STD_VIDEO_H264_LEVEL_IDC_4_2,  8704,  522240,  62500},
+        {50, STD_VIDEO_H264_LEVEL_IDC_5_0, 22080,  589824, 168750},
+        {51, STD_VIDEO_H264_LEVEL_IDC_5_1, 36864,  983040, 300000},
+        {52, STD_VIDEO_H264_LEVEL_IDC_5_2, 36864, 2073600, 300000},
+    };
+    if (!cfg || cfg->codec != RN_VENC_H264 || cfg->bit_depth != 8 || cfg->max_b_frames ||
+        !cfg->fps_num || !cfg->fps_den || cfg->width < 64 || cfg->height < 64 ||
+        (cfg->width & 1) || (cfg->height & 1) ||
+        cfg->width > 4096 || cfg->height > 4096) return STD_VIDEO_H264_LEVEL_IDC_INVALID;
+    const uint64_t w = (cfg->width + 15u) / 16u, h = (cfg->height + 15u) / 16u;
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        if (limits[i].idc != idc) continue;
+        const uint64_t fs = limits[i].max_fs;
+        if (w * h > fs || w * w > fs * 8 || h * h > fs * 8 ||
+            w * h * cfg->fps_num > (uint64_t)limits[i].max_mbps * cfg->fps_den ||
+            (cfg->rc_mode != RN_VENC_RC_DISABLED &&
+             (cfg->max_bitrate_bps > limits[i].high_kbps * 1000ull ||
+              cfg->target_bitrate_bps > limits[i].high_kbps * 1000ull))) break;
+        return limits[i].level;
+    }
+    return STD_VIDEO_H264_LEVEL_IDC_INVALID;
+}
+
+bool rn_vk_venc_h264_high_fits(const rn_vk_venc_config_t *cfg, uint8_t idc) {
+    return high_level(cfg, idc) != STD_VIDEO_H264_LEVEL_IDC_INVALID;
+}
+
 void rn_vk_venc_gop_init_ex(rn_vk_venc_gop_t *gop, uint32_t gop_length,
                             uint32_t max_dpb_slots, uint32_t max_b_frames) {
     if (!gop) return;
@@ -658,6 +697,12 @@ struct rn_vk_venc_ctx {
 struct rn_vk_venc_session {
     rn_vk_venc_ctx_t *ctx;
     rn_vk_venc_config_t cfg;
+    StdVideoH264ProfileIdc h264_profile;
+    bool external_qp;
+    bool can_disable_rc;
+    bool explicit_cbr;
+    uint64_t cbr_limit;
+    unsigned nonref_count;
     VkFormat pic_fmt;
     uint32_t img_w;
     uint32_t img_h;
@@ -730,7 +775,7 @@ static int find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t ty
     return -1;
 }
 
-static void probe_codec_profile(rn_vk_venc_ctx_t *c, rn_vk_venc_codec_t codec) {
+static void probe_codec_profile(rn_vk_venc_ctx_t *c, rn_vk_venc_codec_t codec, bool high) {
     if (!c->pfnGetVideoCaps) return;
     VkVideoProfileInfoKHR prof;
     memset(&prof, 0, sizeof(prof));
@@ -760,7 +805,7 @@ static void probe_codec_profile(rn_vk_venc_ctx_t *c, rn_vk_venc_codec_t codec) {
     if (codec == RN_VENC_H264) {
         prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
         h264_prof.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR;
-        h264_prof.stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        h264_prof.stdProfileIdc = high ? STD_VIDEO_H264_PROFILE_IDC_HIGH : STD_VIDEO_H264_PROFILE_IDC_MAIN;
         prof.pNext = &h264_prof;
         h264_caps.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
         enc_caps.pNext = &h264_caps;
@@ -984,13 +1029,13 @@ rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shar
 
     if ((enc_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) &&
         has_ext(shared, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME))
-        probe_codec_profile(c, RN_VENC_H264);
+        probe_codec_profile(c, RN_VENC_H264, false);
     if ((enc_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) &&
         has_ext(shared, VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME))
-        probe_codec_profile(c, RN_VENC_HEVC);
+        probe_codec_profile(c, RN_VENC_HEVC, false);
     if ((enc_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) &&
         has_ext(shared, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME))
-        probe_codec_profile(c, RN_VENC_AV1);
+        probe_codec_profile(c, RN_VENC_AV1, false);
 
     for (uint32_t i = 0; i < RN_VENC_CODEC_COUNT; i++) {
         if ((c->caps.codecs_mask & (1u << i)) && c->caps.max_dpb_slots[i] >= 3u) {
@@ -1117,7 +1162,7 @@ static void fill_video_profile(const rn_vk_venc_session_t *s,
     if (s->cfg.codec == RN_VENC_H264) {
         prof->videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
         h264_prof->sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR;
-        h264_prof->stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        h264_prof->stdProfileIdc = s->h264_profile;
         prof->pNext = h264_prof;
     } else if (s->cfg.codec == RN_VENC_HEVC) {
         prof->videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
@@ -1348,8 +1393,8 @@ fail:
     return -ENOMEM;
 }
 
-int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg_in,
-                              rn_vk_venc_session_t **out_session) {
+static int create_session(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg_in,
+                          uint8_t high_idc, rn_vk_venc_session_t **out_session) {
     if (!ctx || !cfg_in || !out_session) return -EINVAL;
     *out_session = NULL;
     if (!ctx->caps.has_encode_queue || !ctx->pfnCreateSession || !ctx->pfnCmdEncodeVideo)
@@ -1360,18 +1405,44 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
     if (rc != 0) return rc;
     if (!(ctx->caps.codecs_mask & (1u << cfg.codec))) return -ENOTSUP;
 
+    // Keep Main capabilities intact for other sessions on this shared device.
+    rn_vk_venc_ctx_t high;
+    const rn_vk_venc_ctx_t *profile = ctx;
+    StdVideoH264LevelIdc level = STD_VIDEO_H264_LEVEL_IDC_5_1;
+    if (high_idc) {
+        level = high_level(&cfg, high_idc);
+        if (level == STD_VIDEO_H264_LEVEL_IDC_INVALID) return -EINVAL;
+        memset(&high, 0, sizeof(high));
+        high.phys = ctx->phys;
+        high.pfnGetVideoCaps = ctx->pfnGetVideoCaps;
+        probe_codec_profile(&high, RN_VENC_H264, true);
+        if (high.h264_max_level < level || high.caps.max_width[cfg.codec] < cfg.width ||
+            high.caps.max_height[cfg.codec] < cfg.height || high.caps.max_dpb_slots[cfg.codec] < 2)
+            return -ENOTSUP;
+        profile = &high;
+    } else if (ctx->h264_max_level && ctx->h264_max_level < level) {
+        level = ctx->h264_max_level;
+    }
+
     rn_vk_venc_session_t *s = (rn_vk_venc_session_t *)calloc(1, sizeof(*s));
     if (!s) return -ENOMEM;
     s->ctx = ctx;
     s->cfg = cfg;
-    s->active_rc = rn_vk_venc_select_rc(cfg.rc_mode, ctx->caps.rc_modes_mask[cfg.codec]);
-    const bool want_bframes = (cfg.max_b_frames > 0u && ctx->caps.max_dpb_slots[cfg.codec] >= 3u);
+    s->h264_profile = high_idc ? STD_VIDEO_H264_PROFILE_IDC_HIGH : STD_VIDEO_H264_PROFILE_IDC_MAIN;
+    uint32_t modes = profile->caps.rc_modes_mask[cfg.codec];
+    s->active_rc = rn_vk_venc_select_rc(cfg.rc_mode, modes);
+    s->can_disable_rc = (modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) != 0;
+    if ((modes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) &&
+        cfg.low_latency && !cfg.max_b_frames && cfg.codec != RN_VENC_AV1)
+        s->cbr_limit = profile->caps.max_bitrate[cfg.codec];
+    uint32_t slots = profile->caps.max_dpb_slots[cfg.codec];
+    const bool want_bframes = (cfg.max_b_frames > 0u && slots >= 3u);
     if (!want_bframes) {
         s->cfg.max_b_frames = 0u;
         s->cfg.allow_frame_reordering = false;
-        s->dpb_slots = (ctx->caps.max_dpb_slots[cfg.codec] >= 2u) ? 2u : 1u;
+        s->dpb_slots = (slots >= 2u) ? 2u : 1u;
     } else {
-        s->dpb_slots = (ctx->caps.max_dpb_slots[cfg.codec] >= 4u) ? 4u : 3u;
+        s->dpb_slots = (slots >= 4u) ? 4u : 3u;
     }
     rn_vk_venc_gop_init_ex(&s->gop, cfg.gop_length, s->dpb_slots, s->cfg.max_b_frames);
 
@@ -1401,7 +1472,7 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
     if (cfg.codec == RN_VENC_H264) {
         prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
         h264_prof.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR;
-        h264_prof.stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        h264_prof.stdProfileIdc = s->h264_profile;
         prof.pNext = &h264_prof;
         snprintf(std_hdr.extensionName, sizeof(std_hdr.extensionName), "%s",
                  VK_STD_VULKAN_VIDEO_CODEC_H264_ENCODE_EXTENSION_NAME);
@@ -1507,9 +1578,8 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
         vui.matrix_coefficients = 1u; // BT.709
         vui.max_num_reorder_frames = s->cfg.max_b_frames;
         vui.max_dec_frame_buffering = s->cfg.max_b_frames ? (s->cfg.max_b_frames + 2u) : 1u;
-        sps.profile_idc = STD_VIDEO_H264_PROFILE_IDC_MAIN;
-        sps.level_idc = (ctx->h264_max_level != 0 && ctx->h264_max_level < STD_VIDEO_H264_LEVEL_IDC_5_1)
-                      ? ctx->h264_max_level : STD_VIDEO_H264_LEVEL_IDC_5_1;
+        sps.profile_idc = s->h264_profile;
+        sps.level_idc = level;
         sps.chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
         sps.log2_max_frame_num_minus4 = 4u;        // MaxFrameNum = 256
         sps.pic_order_cnt_type = STD_VIDEO_H264_POC_TYPE_0;
@@ -1774,8 +1844,8 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
     prof_list.profileCount = 1u;
     prof_list.pProfiles = &prof;
 
-    const uint32_t aw = ctx->align_w[cfg.codec] ? ctx->align_w[cfg.codec] : 1u;
-    const uint32_t ah = ctx->align_h[cfg.codec] ? ctx->align_h[cfg.codec] : 1u;
+    const uint32_t aw = profile->align_w[cfg.codec] ? profile->align_w[cfg.codec] : 1u;
+    const uint32_t ah = profile->align_h[cfg.codec] ? profile->align_h[cfg.codec] : 1u;
     s->img_w = ((cfg.width + aw - 1u) / aw) * aw;
     s->img_h = ((cfg.height + ah - 1u) / ah) * ah;
     if (s->img_w & 1u) s->img_w++;
@@ -1841,6 +1911,18 @@ int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *
 
     *out_session = s;
     return 0;
+}
+
+int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg,
+                              rn_vk_venc_session_t **out) {
+    return create_session(ctx, cfg, 0, out);
+}
+
+int rn_vk_venc_session_create_h264_high(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg,
+                                        uint8_t idc, rn_vk_venc_session_t **out) {
+    if (out) *out = NULL;
+    if (!idc) return -EINVAL;
+    return create_session(ctx, cfg, idc, out);
 }
 
 void rn_vk_venc_session_destroy(rn_vk_venc_session_t *s) {
@@ -1909,6 +1991,38 @@ uint8_t rn_vk_venc_session_av1_level(const rn_vk_venc_session_t *s) {
     return (s && s->av1_level_idx) ? s->av1_level_idx : (uint8_t)STD_VIDEO_AV1_LEVEL_5_1;
 }
 
+uint64_t rn_vk_venc_cbr_limit(const rn_vk_venc_session_t *s) {
+    return s ? s->cbr_limit : 0;
+}
+
+int rn_vk_venc_begin_cbr(rn_vk_venc_session_t *s, uint64_t bps) {
+    if (!s || !bps) return -EINVAL;
+    if (!s->cbr_limit || s->external_qp) return -ENOTSUP;
+    if (bps > s->cbr_limit) return -EINVAL;
+    if (s->initialized_coding || s->gop.frame_index || s->ring_in_flight || s->pending_count)
+        return -EBUSY;
+    s->cfg.target_bitrate_bps = s->cfg.max_bitrate_bps = bps;
+    s->cfg.rc_mode = s->active_rc = RN_VENC_RC_CBR;
+    s->explicit_cbr = true;
+    return 0;
+}
+
+bool rn_vk_venc_supports_external_qp(const rn_vk_venc_session_t *s) {
+    return s && s->can_disable_rc && !s->explicit_cbr && s->cfg.codec == RN_VENC_H264 &&
+           s->cfg.low_latency && !s->cfg.max_b_frames;
+}
+
+int rn_vk_venc_begin_external_qp(rn_vk_venc_session_t *s, uint32_t qp, uint32_t key_interval) {
+    if (!s || !qp || qp > 51) return -EINVAL;
+    if (!rn_vk_venc_supports_external_qp(s)) return -ENOTSUP;
+    if (s->gop.frame_index || s->ring_in_flight || s->pending_count) return -EBUSY;
+    s->external_qp = true;
+    s->cfg.rc_mode = s->active_rc = RN_VENC_RC_DISABLED;
+    s->cfg.constant_qp = (int32_t)qp;
+    s->cfg.gop_length = s->gop.gop_length = key_interval;
+    return 0;
+}
+
 int rn_vk_venc_set_constant_qp(rn_vk_venc_session_t *s, uint32_t qp) {
     if (!s || !qp || qp > 51) return -EINVAL;
     if (s->active_rc != RN_VENC_RC_DISABLED || s->cfg.codec == RN_VENC_AV1 ||
@@ -1925,6 +2039,11 @@ int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *s,
                                    uint32_t fps_den,
                                    uint32_t gop_length) {
     if (!s) return -EINVAL;
+    if (s->explicit_cbr) {
+        uint64_t target = target_bitrate_bps ? target_bitrate_bps : s->cfg.target_bitrate_bps;
+        if (target > s->cbr_limit || (max_bitrate_bps && max_bitrate_bps != target)) return -EINVAL;
+        max_bitrate_bps = target;
+    }
     bool changed = false;
     if (target_bitrate_bps > 0ull && target_bitrate_bps != s->cfg.target_bitrate_bps) {
         s->cfg.target_bitrate_bps = target_bitrate_bps;
@@ -1953,7 +2072,7 @@ int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *s,
         s->gop.gop_length = gop_length;
         changed = true;
     }
-    if (changed) s->rc_dirty = true;
+    if (changed && !s->external_qp) s->rc_dirty = true;
     return 0;
 }
 
@@ -2492,7 +2611,7 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
         h264_rc_info.idrPeriod = s->cfg.gop_length;
         h264_rc_info.consecutiveBFrameCount = s->cfg.max_b_frames;
         h264_rc_info.temporalLayerCount = 1u;
-        rc_info.pNext = &h264_rc_info;
+        if (!s->external_qp) rc_info.pNext = &h264_rc_info;
         if (rc_info.layerCount) {
             h264_rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_LAYER_INFO_KHR;
             rc_layer.pNext = &h264_rc_layer;
@@ -2666,7 +2785,7 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
         h264_slice.slice_type = plan.is_keyframe ? STD_VIDEO_H264_SLICE_TYPE_I :
                                 is_b ? STD_VIDEO_H264_SLICE_TYPE_B : STD_VIDEO_H264_SLICE_TYPE_P;
         h264_nalu.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR;
-        h264_nalu.constantQp = s->cfg.constant_qp;
+        h264_nalu.constantQp = s->explicit_cbr ? 0 : s->cfg.constant_qp;
         h264_nalu.pStdSliceHeader = &h264_slice;
 
         h264_pic.flags.IdrPicFlag = plan.is_keyframe ? 1u : 0u;
@@ -2741,7 +2860,7 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
                                 is_b ? STD_VIDEO_H265_SLICE_TYPE_B : STD_VIDEO_H265_SLICE_TYPE_P;
         h265_slice.MaxNumMergeCand = 5u;
         h265_nalu.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_NALU_SLICE_SEGMENT_INFO_KHR;
-        h265_nalu.constantQp = s->cfg.constant_qp;
+        h265_nalu.constantQp = s->explicit_cbr ? 0 : s->cfg.constant_qp;
         h265_nalu.pStdSliceSegmentHeader = &h265_slice;
 
         h265_pic.flags.is_reference = plan.is_reference ? 1u : 0u;
@@ -2927,7 +3046,7 @@ static int reap_slot(rn_vk_venc_session_t *s, uint32_t slot_idx, rn_vk_venc_fram
     slot->in_flight = false;
 
     if (slot->plan.setup_slot >= 0 && slot->plan.setup_slot < 4)
-        s->dpb_slot_active[slot->plan.setup_slot] = true;
+        s->dpb_slot_active[slot->plan.setup_slot] = slot->plan.is_reference;
 
     struct { uint32_t offset; uint32_t bytes; uint32_t status; } qres = {0, 0, 0};
     if (c->pfnGetQueryResults(c->device, s->query_pool, slot_idx, 1u, sizeof(qres), &qres, sizeof(qres),
@@ -3099,9 +3218,29 @@ static int encode_reordered_yuv(rn_vk_venc_session_t *s, uint8_t *owned_yuv,
     return (got < 0) ? got : 0;
 }
 
-int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
-                            const rn_vk_venc_frame_in_t *in_frame,
-                            rn_vk_venc_frame_out_t *out_frame) {
+// Keep frame_num, the reference POC and the next reconstruction slot at
+// the last anchor while display order advances. Vulkan still needs a real
+// setup slot for the disposable picture, even though it won't become a ref.
+static rn_vk_venc_frame_plan_t plan_picture(rn_vk_venc_session_t *s, bool force, bool nonref) {
+    if (!nonref && !s->nonref_count) return rn_vk_venc_gop_next(&s->gop, force);
+    rn_vk_venc_gop_t next = s->gop;
+    rn_vk_venc_frame_plan_t p = rn_vk_venc_gop_next(&next, force);
+    if (!p.is_keyframe) p.poc += (int32_t)s->nonref_count * 2;
+    if (nonref) {
+        p.is_reference = false;
+        s->gop.frame_index = next.frame_index;
+        s->gop.coding_index = next.coding_index;
+        ++s->nonref_count;
+    } else {
+        next.poc = p.poc;
+        s->gop = next;
+        s->nonref_count = 0;
+    }
+    return p;
+}
+
+static int encode_planar(rn_vk_venc_session_t *s, const rn_vk_venc_frame_in_t *in_frame,
+                         rn_vk_venc_frame_out_t *out_frame, bool nonref) {
     if (!s || !in_frame || !out_frame || !in_frame->y_plane || !in_frame->uv_plane || !out_frame->bitstream)
         return -EINVAL;
     if (in_frame->width != s->cfg.width || in_frame->height != s->cfg.height ||
@@ -3117,7 +3256,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
 
     rn_vk_venc_ring_slot_t *slot = &s->slots[0];
     pack_nv12_to_buf(s, in_frame, (uint8_t *)slot->upload_ptr);
-    const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
+    const rn_vk_venc_frame_plan_t plan = plan_picture(s, in_frame->force_keyframe, nonref);
 
     int rc = submit_slot_work(s, 0u, &plan, NULL, in_frame->pts, in_frame->pts);
     if (rc != 0) return rc;
@@ -3125,9 +3264,8 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     return (got < 0) ? got : 0;
 }
 
-int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s,
-                                const rn_vk_venc_rgb_frame_in_t *in_frame,
-                                rn_vk_venc_frame_out_t *out_frame) {
+static int encode_packed(rn_vk_venc_session_t *s, const rn_vk_venc_rgb_frame_in_t *in_frame,
+                         rn_vk_venc_frame_out_t *out_frame, bool nonref) {
     if (!s || !in_frame || !out_frame || !in_frame->rgb_plane || !out_frame->bitstream)
         return -EINVAL;
     if (in_frame->width != s->cfg.width || in_frame->height != s->cfg.height ||
@@ -3149,7 +3287,7 @@ int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s,
         cpu_rgb_to_yuv_into_buf(s, in_frame, (uint8_t *)slot->upload_ptr);
     }
 
-    const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
+    const rn_vk_venc_frame_plan_t plan = plan_picture(s, in_frame->force_keyframe, nonref);
     int rc = submit_slot_work(s, 0u, &plan, disp.enabled ? &disp : NULL, in_frame->pts, in_frame->pts);
     if (rc != 0) {
         clear_slot_tmp_import(s->ctx, slot);
@@ -3157,6 +3295,29 @@ int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s,
     }
     int got = reap_slot(s, 0u, out_frame);
     return (got < 0) ? got : 0;
+}
+
+int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s, const rn_vk_venc_frame_in_t *input,
+                            rn_vk_venc_frame_out_t *out) {
+    return encode_planar(s, input, out, false);
+}
+
+int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *s, const rn_vk_venc_rgb_frame_in_t *input,
+                                rn_vk_venc_frame_out_t *out) {
+    return encode_packed(s, input, out, false);
+}
+
+int rn_vk_venc_encode_nonref_avc(rn_vk_venc_session_t *s, const rn_vk_venc_frame_in_t *nv12,
+                                 const rn_vk_venc_rgb_frame_in_t *rgb, rn_vk_venc_frame_out_t *out) {
+    if (!s || !out || !!nv12 == !!rgb || (nv12 ? nv12->force_keyframe : rgb->force_keyframe))
+        return -EINVAL;
+    if (!s->cfg.low_latency || s->cfg.codec != RN_VENC_H264 || s->cfg.max_b_frames ||
+        s->dpb_slots < 2) return -ENOTSUP;
+    if (s->pending_count || s->ring_in_flight) return -EBUSY;
+    // A reference POC delta must stay below half of the 8-bit POC range.
+    if (s->nonref_count >= 62 || s->gop.active_ref_slot < 0 ||
+        (s->gop.gop_length && !(s->gop.frame_index % s->gop.gop_length))) return -EINVAL;
+    return nv12 ? encode_planar(s, nv12, out, true) : encode_packed(s, rgb, out, true);
 }
 
 static int async_ring_prepare_slot(rn_vk_venc_session_t *s,
@@ -3198,7 +3359,7 @@ int rn_vk_venc_submit_frame_async(rn_vk_venc_session_t *s,
 
     rn_vk_venc_ring_slot_t *slot = &s->slots[slot_idx];
     pack_nv12_to_buf(s, in_frame, (uint8_t *)slot->upload_ptr);
-    const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
+    const rn_vk_venc_frame_plan_t plan = plan_picture(s, in_frame->force_keyframe, false);
     rc = submit_slot_work(s, slot_idx, &plan, NULL, in_frame->pts, in_frame->pts);
     if (rc != 0) return rc;
 
@@ -3229,7 +3390,7 @@ int rn_vk_venc_submit_frame_rgb_async(rn_vk_venc_session_t *s,
     if (prepare_rgb_csc_input(s, slot, in_frame, &disp) != 0) {
         cpu_rgb_to_yuv_into_buf(s, in_frame, (uint8_t *)slot->upload_ptr);
     }
-    const rn_vk_venc_frame_plan_t plan = rn_vk_venc_gop_next(&s->gop, in_frame->force_keyframe);
+    const rn_vk_venc_frame_plan_t plan = plan_picture(s, in_frame->force_keyframe, false);
     rc = submit_slot_work(s, slot_idx, &plan, disp.enabled ? &disp : NULL, in_frame->pts, in_frame->pts);
     if (rc != 0) {
         clear_slot_tmp_import(s->ctx, slot);

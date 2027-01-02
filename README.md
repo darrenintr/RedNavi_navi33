@@ -20,9 +20,9 @@ sh scripts/bootstrap.sh && make && make navi33-p4 && make test
 
 ## Metal builds
 
-On macOS, `make mtl` selects the external LGPL adapter when
-`../rn-m2v/tools/build-display.sh` exists. Use `RN_M2V_DIR` to select a different
-checkout. The in-tree AIR backend remains available with `make mtl-legacy`.
+On macOS, `make mtl` looks for the external LGPL adapter's
+`tools/build-display.sh` in `../rn-air2spirv/rn-m2v` first and then in
+`../rn-m2v`. Set `RN_M2V_DIR` to override discovery. The in-tree AIR backend remains available with `make mtl-legacy`.
 The offscreen and caret test flags select that backend by default.
 
 | Target | Release output or check |
@@ -37,8 +37,10 @@ Each external build also stages a side probe, checksums, `metal-coverage.json`,
 Use `RN_M2V_COVERAGE=1 make test-m2v` for an LLVM host coverage report.
 The targets leave the running driver alone. Desktop adapters with
 `plugin/game_client.h` admit the signed Roblox player in `/Applications` with
-MetalFX and the Metal HUD off. WindowServer and the eligible Chrome GPU helper
-in decoder builds retain their own admission checks.
+MetalFX and the Metal HUD off. At gate 2, M2V 0.0.94 enables Metal for ordinary
+login applications and VCN decoding in decoder builds, including Electron GPU
+processes. The shared deny list and global off switch take precedence.
+WindowServer and dedicated services retain their own checks.
 See [Metal2Vulkan integration and verification](docs/architecture/metal2vulkan.md)
 for dependencies, coverage boundaries and signing.
 

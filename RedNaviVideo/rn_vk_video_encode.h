@@ -213,7 +213,22 @@ const rn_vk_venc_caps_t *rn_vk_venc_caps(const rn_vk_venc_ctx_t *ctx);
 
 int rn_vk_venc_session_create(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg,
                               rn_vk_venc_session_t **out_session);
+// Explicit 8-bit AVC High profile. level_idc is the SPS byte (42 for 4.2).
+// The default constructor and existing configuration ABI remain unchanged.
+bool rn_vk_venc_h264_high_fits(const rn_vk_venc_config_t *cfg, uint8_t level_idc);
+int rn_vk_venc_session_create_h264_high(rn_vk_venc_ctx_t *ctx, const rn_vk_venc_config_t *cfg,
+                                        uint8_t level_idc, rn_vk_venc_session_t **out_session);
 void rn_vk_venc_session_destroy(rn_vk_venc_session_t *session);
+
+// Before the first picture only. The external AVC controller supplies every
+// picture QP. No periodic IDRs unless the client also specified a ceiling.
+bool rn_vk_venc_supports_external_qp(const rn_vk_venc_session_t *session);
+int rn_vk_venc_begin_external_qp(rn_vk_venc_session_t *session, uint32_t qp, uint32_t key_interval);
+
+// Explicit low-delay CBR requires hardware support on the active profile.
+// Select it before submitting a picture. Subsequent changes use update_rate_control.
+uint64_t rn_vk_venc_cbr_limit(const rn_vk_venc_session_t *session);
+int rn_vk_venc_begin_cbr(rn_vk_venc_session_t *session, uint64_t bitrate_bps);
 
 // A synchronous caller driving rate control itself may select the next
 // H.264/HEVC slice QP without resetting references or recreating the session.
@@ -245,6 +260,13 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *session,
 int rn_vk_venc_encode_frame_rgb(rn_vk_venc_session_t *session,
                                 const rn_vk_venc_rgb_frame_in_t *in_frame,
                                 rn_vk_venc_frame_out_t *out_frame);
+
+// A synchronous AVC enhancement picture may be dropped by the receiver.
+// Pass exactly one input. The next base picture still uses the last anchor.
+int rn_vk_venc_encode_nonref_avc(rn_vk_venc_session_t *session,
+                                 const rn_vk_venc_frame_in_t *nv12,
+                                 const rn_vk_venc_rgb_frame_in_t *rgb,
+                                 rn_vk_venc_frame_out_t *output);
 
 // Pipelined multi-slot async submission (for max_b_frames == 0 streams):
 // submits in_frame to the next ring slot without blocking on VCN4 completion,
